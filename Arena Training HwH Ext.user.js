@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.34.0
+// @version      1.34.3
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.34.0';
+    const EXTENSION_VERSION = '1.34.3';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -346,6 +346,14 @@
             .filter((id) => id > 0 && id < 6000)
             .slice(0, 5);
         return `${heroes.join(',')}|${Number(pet) || 0}|${Number(banner) || 0}`;
+    }
+
+    function buildTitanComboKey(titanIds) {
+        const titans = (Array.isArray(titanIds) ? titanIds : [])
+            .map(Number)
+            .filter((id) => id >= TITAN_ID_MIN && id < TITAN_ID_MAX + 1000)
+            .slice(0, 5);
+        return `titan:${titans.join(',')}`;
     }
 
     function pickFavor(heroIds, arenaFavor = {}) {
@@ -768,6 +776,39 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
     const TITAN_ID_MIN = 4000;
     const TITAN_ID_MAX = 4999;
     const DEFAULT_TITAN_DEMO_SIMULATIONS = 10;
+    const MAX_TITAN_FUSION_COMBOS = 36;
+    const TITAN_FUSION_LAB_SIMS = 5;
+    const TITAN_TEAM_LAB_SIMS = 8;
+    const MY_TITAN_ATTACK_TEAM_SPECS = [
+        { id: 'gw', label: 'Guild War · AoC', teamKey: 'clan_pvp_titan', mechanic: 'clan_pvp_titan' },
+        { id: 'cow', label: 'CoW titans', teamKey: 'clan_global_pvp_titan', mechanic: 'clan_global_pvp_titan' },
+        { id: 'toe', label: 'Titan Arena (ToE)', teamKey: 'titan_arena', mechanic: 'clan_pvp_titan' },
+    ];
+
+    function filterFiveTitans(raw) {
+        return (raw || [])
+            .map(Number)
+            .filter((id) => id >= TITAN_ID_MIN)
+            .slice(0, 5);
+    }
+
+    function listConfiguredTitanAttackTeams(teams) {
+        const out = [];
+        const seen = new Set();
+        for (const spec of MY_TITAN_ATTACK_TEAM_SPECS) {
+            const titans = filterFiveTitans(teams?.[spec.teamKey]);
+            if (titans.length !== 5) continue;
+            const sig = titans.join(',');
+            if (seen.has(sig)) continue;
+            seen.add(sig);
+            out.push({ ...spec, titans: titans.slice() });
+        }
+        return out;
+    }
+
+    function titanDemoResultKey(attackTeamId, defenseId) {
+        return `${attackTeamId || 'default'}:${defenseId || 'unknown'}`;
+    }
 
     function isTitanUnitId(id) {
         const n = Number(id);
@@ -879,14 +920,224 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         return null;
     }
 
-    function buildTitanSpiritArgs(attackIds, defenceIds, ownedById, lib, attackMaxUpgrade, defenceMaxUpgrade) {
+    function getTitanSpiritSkillsRoot(lib) {
+        return lib?.getData?.('titanSpirit') || lib?.data?.titanSpirit;
+    }
+
+    function indexSpiritSkillsByElement(lib) {
+        const skills = getTitanSpiritSkillsRoot(lib)?.skills
+            || getTitanSpiritSkillsRoot(lib)
+            || {};
+        const byEl = {};
+        const ensure = (el) => {
+            if (!byEl[el]) byEl[el] = { elementals: [], primals: [] };
+            return byEl[el];
+        };
+        for (const [rawId, skill] of Object.entries(skills)) {
+            const id = Number(rawId);
+            if (!Number.isFinite(id)) continue;
+            const el = String(skill?.element || skill?.totemElement || skill?.spiritElement || '')
+                .trim()
+                .toLowerCase();
+            if (!el) continue;
+            const bucket = ensure(el);
+            const kind = titanSpiritSkillKind(id, lib);
+            if (kind === 'elemental') bucket.elementals.push(id);
+            else if (kind === 'primal') bucket.primals.push(id);
+        }
+        return byEl;
+    }
+
+    function collectOwnedSpiritSkillIdsForElement(element, ownedById, lib) {
+        const elementals = new Set();
+        const primals = new Set();
+        for (const unit of Object.values(ownedById || {})) {
+            if (getTitanElementById(unit?.id, lib) !== element) continue;
+            for (const entry of unit?.elementSpiritSkills || []) {
+                const id = Number(entry?.skillId ?? entry?.id);
+                if (!Number.isFinite(id) || id <= 0) continue;
+                const kind = titanSpiritSkillKind(id, lib);
+                if (kind === 'elemental') elementals.add(id);
+                else if (kind === 'primal') primals.add(id);
+            }
+        }
+        return { elementals: [...elementals], primals: [...primals] };
+    }
+
+    function spiritSkillPairsForElement(element, ownedById, lib, ownedOnly) {
+        let elementals = [];
+        let primals = [];
+        if (ownedOnly) {
+            const owned = collectOwnedSpiritSkillIdsForElement(element, ownedById, lib);
+            elementals = owned.elementals;
+            primals = owned.primals;
+        } else {
+            const indexed = indexSpiritSkillsByElement(lib)[element] || {};
+            elementals = indexed.elementals || [];
+            primals = indexed.primals || [];
+        }
+        const pairs = [];
+        for (const elemental of elementals) {
+            for (const primal of primals) {
+                if (elemental && primal) pairs.push({ elemental, primal });
+            }
+        }
+        return pairs;
+    }
+
+    function resolveSpiritSkillIdByName(name, lib, cheats) {
+        const target = String(name || '').trim().toLowerCase();
+        if (!target) return null;
+        const skills = getTitanSpiritSkillsRoot(lib)?.skills
+            || getTitanSpiritSkillsRoot(lib)
+            || {};
+        for (const [rawId, skill] of Object.entries(skills)) {
+            const id = Number(rawId);
+            if (!Number.isFinite(id)) continue;
+            const labels = [
+                skill?.name,
+                skill?.title,
+                skill?.id,
+                typeof cheats?.translate === 'function' ? cheats.translate(skill?.name) : null,
+            ];
+            for (const label of labels) {
+                const text = String(label || '').trim().toLowerCase();
+                if (text && text === target) return id;
+                if (text && (text.includes(target) || target.includes(text))) return id;
+            }
+        }
+        return null;
+    }
+
+    function orderSpiritPair(idA, idB, lib) {
+        const a = Number(idA);
+        const b = Number(idB);
+        if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+        const kindA = titanSpiritSkillKind(a, lib);
+        const kindB = titanSpiritSkillKind(b, lib);
+        let elemental = a;
+        let primal = b;
+        if (kindA === 'primal' && kindB === 'elemental') {
+            elemental = b;
+            primal = a;
+        } else if (kindA === 'elemental' && kindB === 'primal') {
+            elemental = a;
+            primal = b;
+        } else if (kindA !== 'elemental' && kindB === 'elemental') {
+            elemental = b;
+            primal = a;
+        }
+        return { elemental, primal };
+    }
+
+    function defenseSpiritPairsFromFusionList(defenseIds, defenseEntry, lib, cheats) {
+        const ranked = rankTitanElements(defenseIds, lib).slice(0, 2);
+        const names = Array.isArray(defenseEntry?.fusion_skills) ? defenseEntry.fusion_skills : [];
+        const pairs = [];
+        for (let i = 0; i < ranked.length; i += 1) {
+            const el = ranked[i];
+            let pair = null;
+            const nameA = names[i * 2];
+            const nameB = names[i * 2 + 1];
+            if (nameA && nameB) {
+                const idA = resolveSpiritSkillIdByName(nameA, lib, cheats);
+                const idB = resolveSpiritSkillIdByName(nameB, lib, cheats);
+                if (idA && idB) pair = orderSpiritPair(idA, idB, lib);
+            }
+            if (!pair) {
+                const libPairs = spiritSkillPairsForElement(el, {}, lib, false);
+                pair = libPairs[0] || null;
+            }
+            pairs.push({ element: el, pair });
+        }
+        return pairs;
+    }
+
+    function buildExplicitSpiritArgs(attackRanked, defenseRanked, attackSlots, defenseSlots) {
+        const args = {};
+        const putSlot = (prefix, ranked, slots) => {
+            const keys = prefix === 'attack'
+                ? [['firstSpiritElement', 'firstSpiritSkills'], ['secondSpiritElement', 'secondSpiritSkills']]
+                : [['defenceFirstSpiritElement', 'defenceFirstSpiritSkills'], ['defenceSecondSpiritElement', 'defenceSecondSpiritSkills']];
+            for (let i = 0; i < ranked.length; i += 1) {
+                const element = ranked[i];
+                const [elementKey, skillsKey] = keys[i] || [];
+                if (!elementKey) break;
+                args[elementKey] = element;
+                const pair = slots?.[i]?.pair || slots?.[i];
+                if (pair?.elemental && pair?.primal) {
+                    args[skillsKey] = { elemental: pair.elemental, primal: pair.primal };
+                } else {
+                    args[skillsKey] = {};
+                }
+            }
+        };
+        putSlot('attack', attackRanked, attackSlots);
+        putSlot('defense', defenseRanked, defenseSlots);
+        return args;
+    }
+
+    function enumerateAttackFusionCombos(attackIds, ownedById, lib, options = {}) {
+        const maxCombos = Number(options.maxCombos) > 0 ? Number(options.maxCombos) : MAX_TITAN_FUSION_COMBOS;
+        const ownedOnly = options.ownedOnly !== false;
+        const ranked = rankTitanElements(attackIds, lib).slice(0, 2);
+        const slotPairs = ranked.map((el) => {
+            const pairs = spiritSkillPairsForElement(el, ownedById, lib, ownedOnly);
+            if (!pairs.length) {
+                const equipped = skillsForTitanElement(el, attackIds, ownedById, lib);
+                return equipped ? [equipped] : [{ elemental: 0, primal: 0 }];
+            }
+            return pairs;
+        });
+        const combos = [];
+        const slot0 = slotPairs[0] || [{ elemental: 0, primal: 0 }];
+        if (slotPairs.length < 2) {
+            for (const p0 of slot0) {
+                combos.push([{ element: ranked[0], pair: p0 }]);
+                if (combos.length >= maxCombos) break;
+            }
+            return combos.slice(0, maxCombos);
+        }
+        const slot1 = slotPairs[1]?.length
+            ? slotPairs[1]
+            : [{ elemental: 0, primal: 0 }];
+        for (const p0 of slot0) {
+            for (const p1 of slot1) {
+                combos.push([
+                    { element: ranked[0], pair: p0 },
+                    { element: ranked[1], pair: p1 },
+                ]);
+                if (combos.length >= maxCombos) return combos;
+            }
+        }
+        return combos.slice(0, maxCombos);
+    }
+
+    function formatFusionComboLabel(attackSlots, lib, cheats) {
+        const skills = getTitanSpiritSkillsRoot(lib)?.skills || {};
+        const nameFor = (id) => {
+            const skill = skills[id] || skills[String(id)];
+            const raw = skill?.name || String(id);
+            return typeof cheats?.translate === 'function' ? (cheats.translate(raw) || raw) : raw;
+        };
+        return (attackSlots || [])
+            .map((slot) => {
+                const pair = slot?.pair;
+                if (!pair?.elemental || !pair?.primal) return `${slot?.element || '?'}:{}`;
+                return `${slot.element}:${nameFor(pair.elemental)}+${nameFor(pair.primal)}`;
+            })
+            .join(' · ');
+    }
+
+    function buildTitanSpiritArgs(attackIds, defenceIds, ownedById, lib, attackMaxUpgrade, defenceMaxUpgrade, options = {}) {
+        const clearSpiritsWhenMaxUpgrade = options.clearSpiritsWhenMaxUpgrade !== false;
         const atkRanked = rankTitanElements(attackIds, lib).slice(0, 2);
         const defRanked = rankTitanElements(defenceIds, lib).slice(0, 2);
         const args = {};
         const put = (elementKey, skillsKey, element, maxUpgrade, resolveSkills) => {
             if (!element) return;
             args[elementKey] = element;
-            if (maxUpgrade) {
+            if (maxUpgrade && clearSpiritsWhenMaxUpgrade) {
                 args[skillsKey] = {};
                 return;
             }
@@ -962,14 +1213,16 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         const total = Math.max(1, count);
         const attackMaxUpgrade = battleOptions.attackMaxUpgrade === true;
         const defenceMaxUpgrade = battleOptions.defenceMaxUpgrade !== false;
-        const spiritArgs = buildTitanSpiritArgs(
-            atk,
-            def,
-            ownedTitansById,
-            lib,
-            attackMaxUpgrade,
-            defenceMaxUpgrade
-        );
+        const spiritArgs = battleOptions.spiritArgsOverride
+            || buildTitanSpiritArgs(
+                atk,
+                def,
+                ownedTitansById,
+                lib,
+                attackMaxUpgrade,
+                defenceMaxUpgrade,
+                battleOptions
+            );
 
         const args = {
             mechanic,
@@ -3549,7 +3802,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 }
             },
 
-            async loadOwnedTitans() {
+            async loadOwnedTitans(options = {}) {
                 const response = await Send({
                     calls: [
                         { name: 'titanGetAll', args: {}, ident: 'titanGetAll' },
@@ -3564,11 +3817,27 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 for (const t of list) {
                     if (t?.id != null) ownedById[t.id] = t;
                 }
-                const attack = (teams.titan_arena || teams.clan_pvp_titan || [])
-                    .map(Number)
-                    .filter((id) => id >= TITAN_ID_MIN)
-                    .slice(0, 5);
-                return { ownedById, attackTitans: attack };
+                const clanPvp = filterFiveTitans(teams.clan_pvp_titan);
+                const cow = filterFiveTitans(teams.clan_global_pvp_titan);
+                const toe = filterFiveTitans(teams.titan_arena);
+                const attackTeams = listConfiguredTitanAttackTeams(teams);
+                let attack = [];
+                if (options.preferClanPvpTitan) {
+                    attack = clanPvp.length === 5 ? clanPvp : (cow.length === 5 ? cow : toe);
+                } else {
+                    attack = toe.length === 5 ? toe : (clanPvp.length === 5 ? clanPvp : cow);
+                }
+                if (attack.length !== 5 && attackTeams[0]) {
+                    attack = attackTeams[0].titans;
+                }
+                return {
+                    ownedById,
+                    attackTitans: attack,
+                    clanPvpTitans: clanPvp,
+                    cowTitans: cow,
+                    toeTitans: toe,
+                    attackTeams,
+                };
             },
 
             getHwdailyTitanDefenses() {
@@ -3582,10 +3851,24 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 const sims = Number(options.simulationsPerCombo) > 0
                     ? Number(options.simulationsPerCombo)
                     : DEFAULT_TITAN_DEMO_SIMULATIONS;
-                const { ownedById, attackTitans } = options.attackContext
-                    || await this.loadOwnedTitans();
+                const attackContext = options.attackContext
+                    || await this.loadOwnedTitans({ preferClanPvpTitan: options.preferClanPvpTitan === true });
+                const { ownedById, attackTeams } = attackContext;
+                let attackTitans = (options.attackTitans || []).map(Number).filter((id) => id >= TITAN_ID_MIN);
+                let mechanic = options.mechanic || TITAN_DEMO_MECHANIC;
+                let attackTeamId = options.attackTeamId || null;
+                if (attackTitans.length !== 5 && attackTeamId) {
+                    const pick = (attackTeams || []).find((row) => row.id === attackTeamId);
+                    if (pick) {
+                        attackTitans = pick.titans;
+                        mechanic = pick.mechanic || mechanic;
+                    }
+                }
                 if (attackTitans.length !== 5) {
-                    throw new Error('Configure titan_arena team (5 titans) in-game first');
+                    attackTitans = filterFiveTitans(attackContext.attackTitans);
+                }
+                if (attackTitans.length !== 5) {
+                    throw new Error('Set Guild War, CoW, or Titan Arena team (5 titans) in-game first');
                 }
                 const summary = await runLocalSeededTitanDemo({
                     send: Send,
@@ -3595,9 +3878,12 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     attackTitans,
                     defenceTitans: defenseEntry.titans,
                     count: sims,
+                    mechanic,
                     battleOptions: {
                         attackMaxUpgrade: options.attackMaxUpgrade === true,
                         defenceMaxUpgrade: options.defenceMaxUpgrade !== false,
+                        clearSpiritsWhenMaxUpgrade: options.clearSpiritsWhenMaxUpgrade,
+                        spiritArgsOverride: options.spiritArgsOverride,
                     },
                     log: (msg) => console.log(msg),
                     setProgress: (msg) => HWHFuncs.setProgress?.(msg, true),
@@ -3611,7 +3897,191 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     label: defenseEntry.label,
                     note: defenseEntry.note,
                     totems: defenseEntry.totems,
+                    attackTeamId,
+                    mechanic,
+                    attackTitans,
                     ...summary,
+                };
+            },
+
+            /**
+             * Max→max: fixed attack titans, sweep fusion (spirit) pairs on your totem elements.
+             */
+            async runTitanFusionLab(defenseEntry, options = {}) {
+                if (!defenseEntry?.titans?.length) throw new Error('Invalid titan defense');
+                const attackContext = options.attackContext
+                    || await this.loadOwnedTitans({ preferClanPvpTitan: options.preferClanPvpTitan === true });
+                const { ownedById, attackTeams } = attackContext;
+                let attackTitans = filterFiveTitans(options.attackTitans);
+                let mechanic = options.mechanic || TITAN_DEMO_MECHANIC;
+                const attackTeamId = options.attackTeamId || null;
+                if (attackTitans.length !== 5 && attackTeamId) {
+                    const pick = (attackTeams || []).find((row) => row.id === attackTeamId);
+                    if (pick) {
+                        attackTitans = pick.titans;
+                        mechanic = pick.mechanic || mechanic;
+                    }
+                }
+                if (attackTitans.length !== 5) {
+                    attackTitans = filterFiveTitans(attackContext.attackTitans);
+                }
+                if (attackTitans.length !== 5) {
+                    throw new Error('Select an attack team with 5 titans first');
+                }
+                const sims = Number(options.simulationsPerCombo) > 0
+                    ? Number(options.simulationsPerCombo)
+                    : TITAN_FUSION_LAB_SIMS;
+                const combos = enumerateAttackFusionCombos(attackTitans, ownedById, lib, {
+                    maxCombos: options.maxCombos || MAX_TITAN_FUSION_COMBOS,
+                    ownedOnly: options.ownedOnly !== false,
+                });
+                const defRanked = rankTitanElements(defenseEntry.titans, lib).slice(0, 2);
+                const defSlots = defenseSpiritPairsFromFusionList(
+                    defenseEntry.titans,
+                    defenseEntry,
+                    lib,
+                    window.cheats
+                );
+                const atkRanked = rankTitanElements(attackTitans, lib).slice(0, 2);
+                const results = [];
+                let best = null;
+                for (const attackSlots of combos) {
+                    if (stopRequested) break;
+                    await waitWhilePaused();
+                    const spiritArgsOverride = buildExplicitSpiritArgs(
+                        atkRanked,
+                        defRanked,
+                        attackSlots,
+                        defSlots
+                    );
+                    const summary = await runLocalSeededTitanDemo({
+                        send: Send,
+                        battleCalc: BattleCalc,
+                        lib,
+                        ownedTitansById: ownedById,
+                        attackTitans,
+                        defenceTitans: defenseEntry.titans,
+                        count: sims,
+                        mechanic,
+                        battleOptions: {
+                            attackMaxUpgrade: true,
+                            defenceMaxUpgrade: true,
+                            clearSpiritsWhenMaxUpgrade: false,
+                            spiritArgsOverride,
+                        },
+                        log: (msg) => console.log(msg),
+                        setProgress: (msg) => HWHFuncs.setProgress?.(msg, true),
+                        isStopped: () => stopRequested,
+                        waitWhilePaused,
+                        getActionTs,
+                        throwIfSendError,
+                    });
+                    const row = {
+                        kind: 'titan-fusion-lab',
+                        powerMode: 'max→max',
+                        fusionLabel: formatFusionComboLabel(attackSlots, lib, window.cheats),
+                        attackSlots,
+                        defenseSlots: defSlots,
+                        attackTeamId,
+                        attackTitans,
+                        ...summary,
+                    };
+                    results.push(row);
+                    if (!best || row.winRate > best.winRate) best = row;
+                }
+                return {
+                    kind: 'titan-fusion-lab',
+                    powerMode: 'max→max',
+                    defenseId: defenseEntry.id,
+                    label: defenseEntry.label,
+                    combosTested: results.length,
+                    best,
+                    results,
+                };
+            },
+
+            /**
+             * Power→max: sweep configured attack teams (GW / CoW / ToE) with your equipped fusion presets.
+             */
+            async runTitanTeamLab(defenseEntry, options = {}) {
+                if (!defenseEntry?.titans?.length) throw new Error('Invalid titan defense');
+                const attackContext = options.attackContext
+                    || await this.loadOwnedTitans({ preferClanPvpTitan: options.preferClanPvpTitan === true });
+                const { ownedById, attackTeams } = attackContext;
+                const teams = Array.isArray(options.attackTeams) && options.attackTeams.length
+                    ? options.attackTeams
+                    : attackTeams;
+                if (!teams.length) {
+                    throw new Error('Set Guild War, CoW, or Titan Arena team (5 titans) in-game');
+                }
+                const sims = Number(options.simulationsPerCombo) > 0
+                    ? Number(options.simulationsPerCombo)
+                    : TITAN_TEAM_LAB_SIMS;
+                const defRanked = rankTitanElements(defenseEntry.titans, lib).slice(0, 2);
+                const defSlots = defenseSpiritPairsFromFusionList(
+                    defenseEntry.titans,
+                    defenseEntry,
+                    lib,
+                    window.cheats
+                );
+                const results = [];
+                let best = null;
+                for (const team of teams) {
+                    if (stopRequested) break;
+                    await waitWhilePaused();
+                    const atkRanked = rankTitanElements(team.titans, lib).slice(0, 2);
+                    const atkSlots = atkRanked.map((el) => ({
+                        element: el,
+                        pair: skillsForTitanElement(el, team.titans, ownedById, lib),
+                    }));
+                    const spiritArgsOverride = buildExplicitSpiritArgs(
+                        atkRanked,
+                        defRanked,
+                        atkSlots,
+                        defSlots
+                    );
+                    const summary = await runLocalSeededTitanDemo({
+                        send: Send,
+                        battleCalc: BattleCalc,
+                        lib,
+                        ownedTitansById: ownedById,
+                        attackTitans: team.titans,
+                        defenceTitans: defenseEntry.titans,
+                        count: sims,
+                        mechanic: team.mechanic || TITAN_DEMO_MECHANIC,
+                        battleOptions: {
+                            attackMaxUpgrade: false,
+                            defenceMaxUpgrade: true,
+                            clearSpiritsWhenMaxUpgrade: false,
+                            spiritArgsOverride,
+                        },
+                        log: (msg) => console.log(msg),
+                        setProgress: (msg) => HWHFuncs.setProgress?.(msg, true),
+                        isStopped: () => stopRequested,
+                        waitWhilePaused,
+                        getActionTs,
+                        throwIfSendError,
+                    });
+                    const row = {
+                        kind: 'titan-team-lab',
+                        powerMode: 'power→max',
+                        teamLabel: team.label,
+                        attackTeamId: team.id,
+                        attackTitans: team.titans,
+                        mechanic: team.mechanic,
+                        ...summary,
+                    };
+                    results.push(row);
+                    if (!best || row.winRate > best.winRate) best = row;
+                }
+                return {
+                    kind: 'titan-team-lab',
+                    powerMode: 'power→max',
+                    defenseId: defenseEntry.id,
+                    label: defenseEntry.label,
+                    teamsTested: results.length,
+                    best,
+                    results,
                 };
             },
 
@@ -3628,9 +4098,21 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         defs = HWDAILY_TITAN_COUNTER_LIST.slice();
                     }
                 }
-                const attackContext = await this.loadOwnedTitans();
-                if (attackContext.attackTitans.length !== 5) {
-                    throw new Error('Configure titan_arena team (5 titans) in-game first');
+                const attackContext = await this.loadOwnedTitans({
+                    preferClanPvpTitan: options.preferClanPvpTitan === true,
+                });
+                let attackTitans = filterFiveTitans(options.attackTitans);
+                let attackTeamId = options.attackTeamId || null;
+                let mechanic = options.mechanic || null;
+                if (attackTitans.length !== 5 && attackTeamId) {
+                    const pick = (attackContext.attackTeams || []).find((row) => row.id === attackTeamId);
+                    if (pick) {
+                        attackTitans = pick.titans;
+                        mechanic = pick.mechanic;
+                    }
+                }
+                if (attackContext.attackTitans.length !== 5 && attackTitans.length !== 5) {
+                    throw new Error('Set Guild War, CoW, or Titan Arena team (5 titans) in-game first');
                 }
                 const results = [];
                 for (const def of defs) {
@@ -3639,6 +4121,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     results.push(await this.runTitanDemoVsDefense(def, {
                         ...options,
                         attackContext,
+                        attackTitans: attackTitans.length === 5 ? attackTitans : undefined,
+                        attackTeamId,
+                        mechanic: mechanic || undefined,
                     }));
                 }
                 lastResults = { kind: 'titan-demo', attackTitans: attackContext.attackTitans, results };
@@ -3772,7 +4257,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
 
 
     // --- Titan Arena Training page (HWDaily default defenses) ---
-    const TITAN_TRAINING_PAGE_VERSION = '1.34.0';
+    const TITAN_TRAINING_PAGE_VERSION = '1.34.3';
     function initializeTitanArenaTrainingPage({ HWHFuncs, training, cheats, lib }) {
         const HOST_ID = 'ah-titan-arena-training-host';
         document.getElementById(HOST_ID)?.remove();
@@ -3780,6 +4265,8 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         const state = {
             visible: false,
             attackTitans: [],
+            attackTeams: [],
+            selectedAttackId: null,
             selectedId: 'hwd-0',
             simulations: DEFAULT_TITAN_DEMO_SIMULATIONS,
             running: false,
@@ -3836,6 +4323,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     <div class="title">Titan Arena Training</div>
                     <div class="subtitle">Demo battles vs HWDaily meta defenses · no ToE attempts</div>
                     <div class="atk" id="atkLine">Attack: loading…</div>
+                    <div class="list" id="atkTeamPick" style="margin-top:8px;"></div>
                 </header>
                 <div class="section">
                     <div class="section-title">Default counter list (${HWDAILY_TITAN_COUNTER_LIST.length} teams)</div>
@@ -3856,6 +4344,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         const panel = shadow.querySelector('.panel');
         const defList = shadow.getElementById('defList');
         const atkLine = shadow.getElementById('atkLine');
+        const atkTeamPick = shadow.getElementById('atkTeamPick');
         const statusEl = shadow.getElementById('statusEl');
         const simCount = shadow.getElementById('simCount');
         const runOneBtn = shadow.getElementById('runOneBtn');
@@ -3877,7 +4366,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 const btn = document.createElement('button');
                 btn.type = 'button';
                 btn.className = 'row' + (def.id === state.selectedId ? ' selected' : '');
-                const result = state.results.find((r) => r.defenseId === def.id);
+                const atkId = state.selectedAttackId;
+                const result = state.results.find((r) => r.defenseId === def.id
+                    && (atkId == null || r.attackTeamId === atkId || !r.attackTeamId));
                 const rate = result
                     ? `<div class="row-rate">${result.winRate.toFixed(0)}% (${result.wins}W/${result.losses}L)</div>`
                     : '';
@@ -3894,21 +4385,53 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             }
         }
 
+        function renderAttackTeamPick() {
+            atkTeamPick.innerHTML = '';
+            const teams = state.attackTeams || [];
+            if (!teams.length) return;
+            for (const team of teams) {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'row' + (team.id === state.selectedAttackId ? ' selected' : '');
+                btn.innerHTML = `
+                    <div class="row-label">${escapePanelText(team.label)}</div>
+                    <div class="row-meta">${escapePanelText(formatTitanLineup(team.titans, nameFn))}</div>
+                `;
+                btn.addEventListener('click', () => {
+                    state.selectedAttackId = team.id;
+                    state.attackTitans = team.titans;
+                    render();
+                });
+                atkTeamPick.appendChild(btn);
+            }
+        }
+
         function render() {
             panel.hidden = !state.visible;
+            const pick = state.attackTeams.find((t) => t.id === state.selectedAttackId)
+                || state.attackTeams[0];
+            if (pick) {
+                state.selectedAttackId = pick.id;
+                state.attackTitans = pick.titans;
+            }
             atkLine.textContent = state.attackTitans.length === 5
-                ? `Attack: ${formatTitanLineup(state.attackTitans, nameFn)}`
-                : 'Attack: set titan_arena team in-game (need 5 titans)';
+                ? `Attack: ${pick?.label || 'team'} · ${formatTitanLineup(state.attackTitans, nameFn)}`
+                : 'Attack: set Guild War, CoW, or ToE titan team in-game (5 titans)';
             statusEl.textContent = state.message;
-            runOneBtn.disabled = state.running;
-            runAllBtn.disabled = state.running;
+            runOneBtn.disabled = state.running || state.attackTitans.length !== 5;
+            runAllBtn.disabled = state.running || state.attackTitans.length !== 5;
+            renderAttackTeamPick();
             renderList();
         }
 
         async function refreshAttackTeam() {
             try {
-                const { attackTitans } = await training.loadOwnedTitans();
-                state.attackTitans = attackTitans;
+                const ctx = await training.loadOwnedTitans();
+                state.attackTeams = ctx.attackTeams || [];
+                state.attackTitans = ctx.attackTitans || [];
+                state.selectedAttackId = state.attackTeams.find((t) => t.id === 'gw')?.id
+                    || state.attackTeams[0]?.id
+                    || null;
             } catch (error) {
                 state.message = error?.message || String(error);
             }
@@ -3923,9 +4446,15 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             state.message = `Running ${defs.length} demo matchup(s)…`;
             render();
             try {
+                const pick = state.attackTeams.find((t) => t.id === state.selectedAttackId)
+                    || state.attackTeams[0];
                 const payload = await training.runTitanDemoTraining({
                     defenses: defs,
                     simulationsPerCombo: sims,
+                    preferClanPvpTitan: pick?.id === 'gw',
+                    attackTitans: pick?.titans,
+                    attackTeamId: pick?.id,
+                    mechanic: pick?.mechanic,
                 });
                 state.results = payload.results || [];
                 const last = state.results[state.results.length - 1];
@@ -3963,11 +4492,12 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         return { open, refreshAttackTeam };
     }
     // --- Counter Suggest panel (merged from Arena Counter Suggest HwH Ext) ---
-    const COUNTER_SUGGEST_VERSION = '1.34.0';
+    const COUNTER_SUGGEST_VERSION = '1.34.3';
     function initializeCounterSuggestPanel({ HWHClasses, HWHFuncs, Send, cheats, lib, training }) {
         const EXTENSION_NAME = 'Arena Counter Suggest';
         const EXTENSION_VERSION = COUNTER_SUGGEST_VERSION;
         const COUNTER_LIST_LIMIT = 3;
+        const TITAN_HWDLIST_LIMIT = 12;
         const SIMLAB_LIST_LIMIT = 8;
         const PLAYER_CLASS = 'game.model.user.Player';
         const PLAYER_BANNER_DATA_CLASS = 'game.model.user.banner.PlayerBannerData';
@@ -4042,6 +4572,12 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             attacking: false,
             simming: false,
             training: false,
+            /** Titan demo win rates keyed by `${attackTeamId}:${defenseId}` */
+            titanDemoResults: {},
+            titanAttackContext: null,
+            titanAttackTeams: [],
+            selectedTitanAttackId: null,
+            titanLabBest: { fusion: null, team: null },
         };
         const clanDominationEnemyCache = new Map();
         let clanDominationFetchInFlight = new Map();
@@ -4155,6 +4691,29 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         function clearSelection() {
             panelState.selected = null;
             panelState.simBest = null;
+        }
+
+        function resolveTitanAttackForPanel() {
+            const teams = Array.isArray(panelState.titanAttackTeams) ? panelState.titanAttackTeams : [];
+            if (!teams.length) return null;
+            const id = panelState.selectedTitanAttackId;
+            return teams.find((row) => row.id === id) || teams[0];
+        }
+
+        function ensureDefaultTitanAttackSelection() {
+            const teams = panelState.titanAttackTeams || [];
+            if (!teams.length) {
+                panelState.selectedTitanAttackId = null;
+                return;
+            }
+            if (teams.some((row) => row.id === panelState.selectedTitanAttackId)) return;
+            const prefer = teams.find((row) => row.id === 'gw') || teams[0];
+            panelState.selectedTitanAttackId = prefer?.id || null;
+        }
+
+        function titanResultKeyForDefense(defenseId) {
+            const atk = resolveTitanAttackForPanel();
+            return titanDemoResultKey(atk?.id, defenseId);
         }
 
         function clearSimHistory() {
@@ -5354,11 +5913,23 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             const defense = entry.defense || entry.defence || {};
             const unitsMap = defense.units && typeof defense.units === 'object' ? defense.units : {};
             const heroes = [];
+            const titans = [];
             let pet = 0;
             const favor = {};
-            for (const unit of Object.values(unitsMap)) {
+            const unitList = Object.entries(unitsMap)
+                .map(([slot, unit]) => ({ slot: Number(slot), unit }))
+                .filter((row) => row.unit != null)
+                .sort((a, b) => {
+                    if (Number.isFinite(a.slot) && Number.isFinite(b.slot)) return a.slot - b.slot;
+                    return 0;
+                });
+            for (const { unit } of unitList) {
                 const id = Number(unit?.id ?? unit);
                 if (!Number.isFinite(id)) continue;
+                if (id >= TITAN_ID_MIN && id < TITAN_ID_MAX + 1000) {
+                    titans.push(id);
+                    continue;
+                }
                 if (id >= 6000 && id < 7000) {
                     pet = id;
                     continue;
@@ -5371,18 +5942,45 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     }
                 }
             }
-            if (heroes.length !== 5) return null;
 
             const bannerObj = defense.banner || {};
             const banner = Number(bannerObj.id ?? defense.bannerId ?? entry.banner) || 0;
             const bannerStones = normalizeBannerStones(bannerObj.slots || defense.bannerStones);
             const userId = entry.userId ?? entry.user?.id ?? null;
+            const name = entry.user?.name
+                || entry.user?.nickname
+                || entry.name
+                || entry.nick
+                || null;
             if (userId == null) return null;
+
+            if (titans.length === 5) {
+                return {
+                    mode: 'clanDomination',
+                    unitKind: 'titan',
+                    userId,
+                    levelId: levelId != null ? Number(levelId) : null,
+                    name,
+                    titans,
+                    heroes: [],
+                    pet: 0,
+                    banner: 0,
+                    favor: {},
+                    bannerStones: {},
+                    power: defense.powerSum != null ? Number(defense.powerSum) : null,
+                    defenseState: entry.defenseState || entry.defenceState || null,
+                    comboKey: buildTitanComboKey(titans),
+                };
+            }
+            if (heroes.length !== 5) return null;
 
             return {
                 mode: 'clanDomination',
+                unitKind: 'hero',
                 userId,
                 levelId: levelId != null ? Number(levelId) : null,
+                name,
+                titans: [],
                 heroes,
                 pet: pet || 0,
                 banner: banner || 0,
@@ -5392,6 +5990,11 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 defenseState: entry.defenseState || entry.defenceState || null,
                 comboKey: buildComboKey(heroes, pet, banner),
             };
+        }
+
+        function isTitanConquestEnemy(enemy) {
+            return enemy?.unitKind === 'titan'
+                || (Array.isArray(enemy?.titans) && enemy.titans.length === 5);
         }
 
         function readClanDominationTarget() {
@@ -5817,6 +6420,15 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         gap: 8px;
                         align-items: stretch;
                     }
+                    .titan-lab-actions {
+                        display: grid;
+                        grid-template-columns: 1fr 1fr;
+                        gap: 8px;
+                    }
+                    .titan-lab-actions .train-btn {
+                        font-size: 10px;
+                        padding: 8px 6px;
+                    }
                     .attack-btn {
                         margin: 0;
                         padding: 10px 12px;
@@ -5902,6 +6514,10 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                             <button type="button" class="attack-btn" id="attackBtn" disabled>Attack</button>
                             <button type="button" class="train-btn" id="trainBtn" title="Run Arena Training on this defense (demo battles)">Train</button>
                         </div>
+                        <div class="titan-lab-actions" id="titanLabBox" hidden>
+                            <button type="button" class="train-btn" id="fusionLabBtn" title="Max→max: sweep fusion skills on selected attack team">Fusion lab</button>
+                            <button type="button" class="train-btn" id="teamLabBtn" title="Power→max: try each saved attack team with your preset fusions">Team lab</button>
+                        </div>
                         <p class="train-hint" id="trainHint"></p>
                         <div class="note" id="panelNote">Select · Attack · Sim / Train</div>
                     </div>
@@ -5919,15 +6535,20 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             const simSectionCount = shadow.getElementById('simSectionCount');
             const simLabListEl = shadow.getElementById('simLabList');
             const powerSection = shadow.getElementById('powerSection');
+            const powerSectionTitle = powerSection?.querySelector('.section-title');
             const atPowerEl = shadow.getElementById('atPower');
             const atPowerCount = shadow.getElementById('atPowerCount');
             const maxSection = shadow.getElementById('maxSection');
+            const maxSectionTitle = maxSection?.querySelector('.section-title');
             const maxBeatEl = shadow.getElementById('maxBeat');
             const maxBeatCount = shadow.getElementById('maxBeatCount');
             const selectedCard = shadow.getElementById('selectedCard');
             const attackBtn = shadow.getElementById('attackBtn');
             const trainHint = shadow.getElementById('trainHint');
             const trainBtn = shadow.getElementById('trainBtn');
+            const titanLabBox = shadow.getElementById('titanLabBox');
+            const fusionLabBtn = shadow.getElementById('fusionLabBtn');
+            const teamLabBtn = shadow.getElementById('teamLabBtn');
             const panelNote = shadow.getElementById('panelNote');
             const attackBar = shadow.getElementById('attackBar');
 
@@ -5951,6 +6572,26 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     panelState.message = error?.message || String(error);
                     panelState.training = false;
                     stopTrainStatusPolling();
+                    render();
+                });
+            });
+
+            fusionLabBtn?.addEventListener('click', () => {
+                onTitanFusionLabClick().catch((error) => {
+                    console.error(`[${EXTENSION_NAME}] Titan fusion lab failed:`, error);
+                    panelState.status = 'error';
+                    panelState.message = error?.message || String(error);
+                    panelState.training = false;
+                    render();
+                });
+            });
+
+            teamLabBtn?.addEventListener('click', () => {
+                onTitanTeamLabClick().catch((error) => {
+                    console.error(`[${EXTENSION_NAME}] Titan team lab failed:`, error);
+                    panelState.status = 'error';
+                    panelState.message = error?.message || String(error);
+                    panelState.training = false;
                     render();
                 });
             });
@@ -6061,6 +6702,101 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 return wrap;
             }
 
+            function renderMyTitanAttackRow(team) {
+                const wrap = document.createElement('div');
+                wrap.className = 'row-wrap';
+                wrap.style.display = 'grid';
+                wrap.style.gridTemplateColumns = '1fr auto';
+                const selected = panelState.selectedTitanAttackId === team.id;
+                if (selected) wrap.classList.add('selected');
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'row';
+                const enemy = panelState.enemy;
+                const liveKey = enemy?.userId
+                    ? titanDemoResultKey(team.id, `aoc-live-${enemy.userId}`)
+                    : null;
+                const result = liveKey ? panelState.titanDemoResults[liveKey] : null;
+                const rateHtml = result
+                    ? `<span class="row-rate">${result.winRate.toFixed(0)}% vs bridge</span>`
+                    : '';
+                btn.innerHTML = `
+                    <div class="row-main">${escapePanelText(team.label)}</div>
+                    <div class="row-meta">${escapePanelText(formatTitanLineup(team.titans, (id) => resolveTitanName(id, cheats, lib)))} · ${escapePanelText(team.mechanic)}</div>
+                    ${rateHtml}
+                `;
+                btn.title = 'Select attack team for titan demos';
+                btn.disabled = isBusy();
+                btn.addEventListener('click', () => {
+                    panelState.selectedTitanAttackId = team.id;
+                    render(true);
+                });
+                wrap.appendChild(btn);
+                if (enemy?.titans?.length === 5) {
+                    const demoBtn = document.createElement('button');
+                    demoBtn.type = 'button';
+                    demoBtn.className = 'simlab-btn';
+                    demoBtn.textContent = 'Demo';
+                    demoBtn.title = `Demo ${team.label} vs live AoC defense`;
+                    demoBtn.disabled = isBusy();
+                    demoBtn.addEventListener('click', (event) => {
+                        event.stopPropagation();
+                        panelState.selectedTitanAttackId = team.id;
+                        onTrainClick().catch((error) => {
+                            console.error(`[${EXTENSION_NAME}] Titan attack demo failed:`, error);
+                            panelState.status = 'error';
+                            panelState.message = error?.message || String(error);
+                            render();
+                        });
+                    });
+                    wrap.appendChild(demoBtn);
+                } else {
+                    wrap.style.gridTemplateColumns = '1fr';
+                }
+                return wrap;
+            }
+
+            function renderTitanPresetRow(preset) {
+                const wrap = document.createElement('div');
+                wrap.className = 'row-wrap';
+                wrap.style.display = 'grid';
+                wrap.style.gridTemplateColumns = '1fr auto';
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'row';
+                const atk = resolveTitanAttackForPanel();
+                const result = panelState.titanDemoResults[titanDemoResultKey(atk?.id, preset.id)];
+                const rateHtml = result
+                    ? `<span class="row-rate">${result.winRate.toFixed(0)}%</span>`
+                    : '';
+                btn.innerHTML = `
+                    <div class="row-main">${escapePanelText(preset.label)}</div>
+                    <div class="row-meta">${escapePanelText(formatTitanLineup(preset.titans, (id) => resolveTitanName(id, cheats, lib)))}${preset.note ? ` · ${escapePanelText(preset.note)}` : ''}</div>
+                    ${rateHtml}
+                `;
+                btn.disabled = isBusy();
+                const demoBtn = document.createElement('button');
+                demoBtn.type = 'button';
+                demoBtn.className = 'simlab-btn';
+                demoBtn.textContent = 'Demo';
+                demoBtn.title = atk
+                    ? `Titan demo (${atk.label}) vs HWDaily defense`
+                    : 'Titan demo vs this HWDaily defense';
+                demoBtn.disabled = isBusy() || !atk;
+                demoBtn.addEventListener('click', (event) => {
+                    event.stopPropagation();
+                    runTitanDemoFromPanel(preset).catch((error) => {
+                        console.error(`[${EXTENSION_NAME}] Titan preset demo failed:`, error);
+                        panelState.status = 'error';
+                        panelState.message = error?.message || String(error);
+                        render();
+                    });
+                });
+                wrap.appendChild(btn);
+                wrap.appendChild(demoBtn);
+                return wrap;
+            }
+
             function render(force = false) {
                 place();
                 host.style.display = panelState.visible ? 'block' : 'none';
@@ -6071,6 +6807,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
 
                 const enemy = panelState.enemy;
                 const isCd = panelState.mode === 'clanDomination' || enemy?.mode === 'clanDomination';
+                const isTitanEnemy = isTitanConquestEnemy(enemy);
                 const pickerOpponents = Array.isArray(panelState.pickerOpponents)
                     ? panelState.pickerOpponents
                     : [];
@@ -6087,41 +6824,45 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     .slice(0, SIMLAB_LIST_LIMIT);
 
                 // Resolve selection before painting rows so highlight is correct.
-                const listed = [
-                    ...simMatches.map((m) => selectionKey(m, 'simlab')),
-                    ...atPower.slice(0, COUNTER_LIST_LIMIT).map((m) => selectionKey(m, 'power')),
-                    ...maxBeat.slice(0, COUNTER_LIST_LIMIT).map((m) => selectionKey(m, 'max')),
-                ];
-                if (panelState.selected && !listed.includes(panelState.selected.key)) {
+                if (!isTitanEnemy) {
+                    const listed = [
+                        ...simMatches.map((m) => selectionKey(m, 'simlab')),
+                        ...atPower.slice(0, COUNTER_LIST_LIMIT).map((m) => selectionKey(m, 'power')),
+                        ...maxBeat.slice(0, COUNTER_LIST_LIMIT).map((m) => selectionKey(m, 'max')),
+                    ];
+                    if (panelState.selected && !listed.includes(panelState.selected.key)) {
+                        clearSelection();
+                    }
+                    if (!panelState.selected) {
+                        let autoMatch = null;
+                        let autoSource = null;
+                        if (simMatches[0]) {
+                            autoMatch = simMatches[0];
+                            autoSource = 'simlab';
+                        } else if (atPower[0]) {
+                            autoMatch = atPower[0];
+                            autoSource = 'power';
+                        } else if (maxBeat[0]) {
+                            autoMatch = maxBeat[0];
+                            autoSource = 'max';
+                        }
+                        if (autoMatch && autoSource) {
+                            panelState.selected = {
+                                match: autoMatch,
+                                source: autoSource,
+                                key: selectionKey(autoMatch, autoSource),
+                            };
+                            bindSimBestFromHistory(panelState.selected.key, autoMatch, autoSource);
+                        }
+                    } else if (panelState.selected) {
+                        bindSimBestFromHistory(
+                            panelState.selected.key,
+                            panelState.selected.match,
+                            panelState.selected.source
+                        );
+                    }
+                } else {
                     clearSelection();
-                }
-                if (!panelState.selected) {
-                    let autoMatch = null;
-                    let autoSource = null;
-                    if (simMatches[0]) {
-                        autoMatch = simMatches[0];
-                        autoSource = 'simlab';
-                    } else if (atPower[0]) {
-                        autoMatch = atPower[0];
-                        autoSource = 'power';
-                    } else if (maxBeat[0]) {
-                        autoMatch = maxBeat[0];
-                        autoSource = 'max';
-                    }
-                    if (autoMatch && autoSource) {
-                        panelState.selected = {
-                            match: autoMatch,
-                            source: autoSource,
-                            key: selectionKey(autoMatch, autoSource),
-                        };
-                        bindSimBestFromHistory(panelState.selected.key, autoMatch, autoSource);
-                    }
-                } else if (panelState.selected) {
-                    bindSimBestFromHistory(
-                        panelState.selected.key,
-                        panelState.selected.match,
-                        panelState.selected.source
-                    );
                 }
 
                 const signature = [
@@ -6140,18 +6881,28 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     panelState.attacking ? 1 : 0,
                     panelState.simming ? 1 : 0,
                     panelState.training ? 1 : 0,
+                    isTitanEnemy ? 1 : 0,
+                    panelState.selectedTitanAttackId || '',
+                    (panelState.titanAttackTeams || []).map((t) => t.id).join(','),
+                    panelState.titanLabBest?.fusion?.winRate ?? '',
+                    panelState.titanLabBest?.team?.winRate ?? '',
+                    Object.entries(panelState.titanDemoResults || {}).map(([k, v]) => `${k}:${v?.winRate}`).join(';'),
                     atPower.map((m) => selectionKey(m, 'power')).join(';'),
                     maxBeat.map((m) => selectionKey(m, 'max')).join(';'),
                 ].join('|');
                 if (!force && signature === lastRenderSignature) return;
                 lastRenderSignature = signature;
 
-                panelTitle.textContent = isCd ? 'Counter · Domination' : 'Counter Suggest';
+                panelTitle.textContent = isTitanEnemy
+                    ? 'Counter · AoC Titans'
+                    : (isCd ? 'Counter · Domination' : 'Counter Suggest');
                 panelNote.textContent = showPicker && !enemy
                     ? 'Pick a defense · or open Arena gather / CD attack'
-                    : 'Select · Attack · Sim / Train';
+                    : (isTitanEnemy ? 'Fusion lab max→max · Team lab power→max' : 'Select · Attack · Sim / Train');
                 enemyLabel.textContent = enemy
-                    ? `vs ${enemy.name || enemy.userId}${enemy.levelId != null ? ` @${enemy.levelId}` : ''} · ${enemy.heroes.map(heroName).join(', ')}`
+                    ? (isTitanEnemy
+                        ? `vs ${enemy.name || enemy.userId}${enemy.levelId != null ? ` @${enemy.levelId}` : ''} · ${enemy.titans.map((id) => resolveTitanName(id, cheats, lib)).join(', ')}`
+                        : `vs ${enemy.name || enemy.userId}${enemy.levelId != null ? ` @${enemy.levelId}` : ''} · ${enemy.heroes.map(heroName).join(', ')}`)
                     : (isCd
                         ? 'Loading Clan Domination enemy…'
                         : (showPicker
@@ -6163,7 +6914,8 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         : panelState.status === 'pick' ? 'Pick an opponent'
                             : panelState.status === 'attacking' ? 'Attacking…'
                                 : panelState.status === 'simming' ? 'SimLab running…'
-                                    : panelState.status === 'training' ? 'Training this defense…'
+                                    : panelState.status === 'training'
+                                        ? (isTitanEnemy ? 'Titan demo running…' : 'Training this defense…')
                                         : panelState.status === 'bridge_error' ? 'Bridge/DB unavailable'
                                             : ''
                 );
@@ -6203,11 +6955,11 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
 
                 const showCounterSections = !!enemy;
                 powerSection.hidden = !showCounterSections;
-                maxSection.hidden = !showCounterSections;
+                maxSection.hidden = !showCounterSections || (!isTitanEnemy);
                 attackBar.hidden = !showCounterSections;
 
                 simLabListEl.innerHTML = '';
-                if (showCounterSections && simMatches.length) {
+                if (showCounterSections && !isTitanEnemy && simMatches.length) {
                     simSection.hidden = false;
                     simSectionCount.textContent = `${simMatches.length} saved`;
                     for (const match of simMatches) {
@@ -6217,37 +6969,69 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     simSection.hidden = true;
                 }
 
-                atPowerEl.innerHTML = '';
-                atPowerCount.textContent = atPower.length ? `${Math.min(atPower.length, COUNTER_LIST_LIMIT)}` : '';
                 maxBeatEl.innerHTML = '';
-                maxBeatCount.textContent = maxBeat.length ? `${Math.min(maxBeat.length, COUNTER_LIST_LIMIT)}` : '';
-                if (showCounterSections && !atPower.length) {
-                    const empty = document.createElement('div');
-                    empty.className = 'empty';
-                    empty.textContent = panelState.status === 'bridge_error'
-                        ? 'Bridge/DB unavailable'
-                        : 'No at-power wins found';
-                    atPowerEl.appendChild(empty);
-                } else if (showCounterSections) {
-                    for (const match of atPower.slice(0, COUNTER_LIST_LIMIT)) {
-                        atPowerEl.appendChild(renderRow(match, 'power'));
+                if (isTitanEnemy && maxSectionTitle) {
+                    const myTeams = panelState.titanAttackTeams || [];
+                    maxSectionTitle.innerHTML = `My attack teams <span class="count" id="maxBeatCount">${myTeams.length}</span>`;
+                    if (!myTeams.length) {
+                        const empty = document.createElement('div');
+                        empty.className = 'empty';
+                        empty.textContent = 'Set clan_pvp_titan, clan_global_pvp_titan, or titan_arena in-game';
+                        maxBeatEl.appendChild(empty);
+                    } else {
+                        for (const team of myTeams) {
+                            maxBeatEl.appendChild(renderMyTitanAttackRow(team));
+                        }
+                    }
+                } else {
+                    maxBeatCount.textContent = maxBeat.length ? `${Math.min(maxBeat.length, COUNTER_LIST_LIMIT)}` : '';
+                    if (showCounterSections && !maxBeat.length) {
+                        const empty = document.createElement('div');
+                        empty.className = 'empty';
+                        empty.textContent = panelState.status === 'bridge_error'
+                            ? 'Bridge/DB unavailable'
+                            : 'No max-upgrade counter found';
+                        maxBeatEl.appendChild(empty);
+                    } else if (showCounterSections) {
+                        for (const match of maxBeat.slice(0, COUNTER_LIST_LIMIT)) {
+                            maxBeatEl.appendChild(renderRow(match, 'max'));
+                        }
                     }
                 }
-                if (showCounterSections && !maxBeat.length) {
-                    const empty = document.createElement('div');
-                    empty.className = 'empty';
-                    empty.textContent = panelState.status === 'bridge_error'
-                        ? 'Bridge/DB unavailable'
-                        : 'No max-upgrade counter found';
-                    maxBeatEl.appendChild(empty);
-                } else if (showCounterSections) {
-                    for (const match of maxBeat.slice(0, COUNTER_LIST_LIMIT)) {
-                        maxBeatEl.appendChild(renderRow(match, 'max'));
+
+                atPowerEl.innerHTML = '';
+                if (isTitanEnemy && powerSectionTitle) {
+                    const shown = Math.min(HWDAILY_TITAN_COUNTER_LIST.length, TITAN_HWDLIST_LIMIT);
+                    powerSectionTitle.innerHTML = `HWDaily counters <span class="count" id="atPowerCount">${shown}</span>`;
+                    for (const preset of HWDAILY_TITAN_COUNTER_LIST.slice(0, TITAN_HWDLIST_LIMIT)) {
+                        atPowerEl.appendChild(renderTitanPresetRow(preset));
+                    }
+                } else {
+                    if (powerSectionTitle) {
+                        powerSectionTitle.innerHTML = `My power <span class="count" id="atPowerCount"></span>`;
+                    }
+                    const liveAtPowerCount = shadow.getElementById('atPowerCount');
+                    if (liveAtPowerCount) {
+                        liveAtPowerCount.textContent = atPower.length
+                            ? `${Math.min(atPower.length, COUNTER_LIST_LIMIT)}`
+                            : '';
+                    }
+                    if (showCounterSections && !atPower.length) {
+                        const empty = document.createElement('div');
+                        empty.className = 'empty';
+                        empty.textContent = panelState.status === 'bridge_error'
+                            ? 'Bridge/DB unavailable'
+                            : 'No at-power wins found';
+                        atPowerEl.appendChild(empty);
+                    } else if (showCounterSections) {
+                        for (const match of atPower.slice(0, COUNTER_LIST_LIMIT)) {
+                            atPowerEl.appendChild(renderRow(match, 'power'));
+                        }
                     }
                 }
 
                 const selected = panelState.selected;
-                const canAttack = !!(selected?.match && enemy?.userId && !isBusy());
+                const canAttack = !!(selected?.match && enemy?.userId && !isBusy() && !isTitanEnemy);
                 if (selected?.match) {
                     const simBest = panelState.simBest?.key === selected.key ? panelState.simBest : null;
                     const isSimSel = selected.source === 'simlab';
@@ -6270,6 +7054,25 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         </div>
                     `;
                     attackBtn.textContent = panelState.attacking ? 'Attacking…' : 'Attack';
+                } else if (isTitanEnemy) {
+                    const atkPick = resolveTitanAttackForPanel();
+                    const liveId = `aoc-live-${enemy.userId}`;
+                    const live = atkPick
+                        ? panelState.titanDemoResults[titanDemoResultKey(atkPick.id, liveId)]
+                        : null;
+                    selectedCard.className = 'selected-card';
+                    const fusionBest = panelState.titanLabBest?.fusion;
+                    const teamBest = panelState.titanLabBest?.team;
+                    const labBits = [
+                        fusionBest ? `Fusion ${fusionBest.winRate.toFixed(0)}%` : '',
+                        teamBest ? `Teams ${teamBest.winRate.toFixed(0)}% (${teamBest.teamLabel || ''})` : '',
+                    ].filter(Boolean).join(' · ');
+                    selectedCard.innerHTML = atkPick
+                        ? (live
+                            ? `<div class="selected-label">${escapePanelText(atkPick.label)}</div><div class="selected-main">${live.winRate.toFixed(0)}% demo · ${live.wins}W/${live.losses}L${labBits ? ` · ${escapePanelText(labBits)}` : ''}</div>`
+                            : `<div class="selected-label">${escapePanelText(atkPick.label)}</div><div class="selected-main">${escapePanelText(formatTitanLineup(atkPick.titans, (id) => resolveTitanName(id, cheats, lib)))}${labBits ? ` · ${escapePanelText(labBits)}` : ''}</div>`)
+                        : '<div class="selected-label">AoC titans</div><div class="selected-main">Set Guild War / CoW / ToE team in-game</div>';
+                    attackBtn.textContent = 'Attack';
                 } else {
                     selectedCard.className = 'selected-card empty-sel';
                     selectedCard.textContent = 'Select a lineup';
@@ -6277,11 +7080,18 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 }
                 attackBtn.disabled = !canAttack;
 
-                const canTrain = !!(enemy?.userId && Array.isArray(enemy.heroes) && enemy.heroes.length === 5);
+                const atkPick = isTitanEnemy ? resolveTitanAttackForPanel() : null;
+                const canTrain = isTitanEnemy
+                    ? !!(enemy?.userId && Array.isArray(enemy.titans) && enemy.titans.length === 5 && atkPick)
+                    : !!(enemy?.userId && Array.isArray(enemy.heroes) && enemy.heroes.length === 5);
                 if (panelState.training) {
-                    trainHint.textContent = 'Training…';
+                    trainHint.textContent = isTitanEnemy ? 'Titan demo…' : 'Training…';
                 } else if (!canTrain) {
-                    trainHint.textContent = '';
+                    trainHint.textContent = isTitanEnemy
+                        ? 'Set Guild War (clan_pvp_titan) and/or CoW (clan_global_pvp_titan) team'
+                        : '';
+                } else if (isTitanEnemy) {
+                    trainHint.textContent = 'Demo live = quick · Fusion lab = max titans, sweep your spirit pairs · Team lab = your teams vs max defense';
                 } else if (needsTrainingData()) {
                     trainHint.textContent = panelState.counters?.reason === 'opponent_not_found'
                         ? 'No DB data — Train to gather'
@@ -6289,8 +7099,22 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 } else {
                     trainHint.textContent = '';
                 }
-                trainBtn.textContent = panelState.training ? '…' : 'Train';
+                trainBtn.textContent = panelState.training
+                    ? '…'
+                    : (isTitanEnemy ? 'Demo live' : 'Train');
+                trainBtn.title = isTitanEnemy
+                    ? 'Titan demo vs live AoC bridge using selected attack team'
+                    : 'Run Arena Training on this defense (demo battles)';
                 trainBtn.disabled = !canTrain || panelState.training || (isBusy() && !panelState.training);
+                if (titanLabBox) titanLabBox.hidden = !isTitanEnemy || !showCounterSections;
+                if (fusionLabBtn) {
+                    fusionLabBtn.disabled = !canTrain || panelState.training || (isBusy() && !panelState.training);
+                    fusionLabBtn.textContent = panelState.training ? '…' : 'Fusion lab';
+                }
+                if (teamLabBtn) {
+                    teamLabBtn.disabled = !canTrain || panelState.training || (isBusy() && !panelState.training);
+                    teamLabBtn.textContent = panelState.training ? '…' : 'Team lab';
+                }
             }
 
             return { render, place, destroy() { host.remove(); } };
@@ -7021,6 +7845,33 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
 
         async function loadCountersForEnemy(enemy) {
             if (!enemy?.comboKey) return;
+            if (isTitanConquestEnemy(enemy)) {
+                lastComboKey = enemy.comboKey;
+                panelState.status = 'loading';
+                panelState.message = 'Loading your titan teams…';
+                panelState.counters = { atPower: [], maxBeat: [] };
+                panelState.simOptions = [];
+                clearSelection();
+                panelController?.render();
+                try {
+                    panelState.titanAttackContext = await training.loadOwnedTitans({ preferClanPvpTitan: true });
+                    panelState.titanAttackTeams = panelState.titanAttackContext.attackTeams || [];
+                    ensureDefaultTitanAttackSelection();
+                    const n = panelState.titanAttackTeams.length;
+                    panelState.status = 'ready';
+                    panelState.message = n
+                        ? `AoC titans — ${n} attack team(s); pick team · Demo live or HWDaily`
+                        : 'Set Guild War, CoW, or ToE titan team (5 titans) in-game';
+                } catch (error) {
+                    console.warn(`[${EXTENSION_NAME}] titan team load failed:`, error);
+                    panelState.titanAttackTeams = [];
+                    panelState.titanAttackContext = null;
+                    panelState.status = 'error';
+                    panelState.message = error?.message || String(error);
+                }
+                panelController?.render();
+                return;
+            }
             const requestKey = enemy.comboKey;
             if (fetchInFlight && lastComboKey === requestKey) return fetchInFlight;
 
@@ -7147,11 +7998,145 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             };
         }
 
+        function buildTitanDefenseEntryFromEnemy(enemy) {
+            return {
+                id: `aoc-live-${enemy.userId}`,
+                label: `AoC live @${enemy.levelId ?? enemy.userId}`,
+                titans: enemy.titans,
+                note: enemy.name || '',
+                totems: [],
+            };
+        }
+
+        async function onTitanFusionLabClick() {
+            if (panelState.training || isBusy()) return;
+            const enemy = panelState.enemy;
+            if (!isTitanConquestEnemy(enemy)) throw new Error('Not an AoC titan target');
+            const attackPick = resolveTitanAttackForPanel();
+            if (!attackPick) throw new Error('Select an attack team first');
+            if (typeof training?.runTitanFusionLab !== 'function') {
+                throw new Error('Titan fusion lab API missing');
+            }
+            panelState.training = true;
+            panelState.status = 'training';
+            panelState.message = 'Fusion lab max→max…';
+            panelController?.render();
+            HWHFuncs.setProgress?.(`${EXTENSION_NAME}: titan fusion lab…`, true);
+            try {
+                const payload = await training.runTitanFusionLab(buildTitanDefenseEntryFromEnemy(enemy), {
+                    attackContext: panelState.titanAttackContext,
+                    attackTitans: attackPick.titans,
+                    attackTeamId: attackPick.id,
+                    mechanic: attackPick.mechanic,
+                    preferClanPvpTitan: true,
+                });
+                panelState.titanLabBest = { ...panelState.titanLabBest, fusion: payload.best };
+                const best = payload.best;
+                panelState.message = best
+                    ? `Fusion lab: ${best.winRate.toFixed(0)}% · ${best.fusionLabel || 'best combo'} (${payload.combosTested} tested)`
+                    : `Fusion lab: no combos (${payload.combosTested} tested)`;
+                panelState.status = 'done';
+                console.log(`[${EXTENSION_NAME}] Titan fusion lab:`, payload);
+            } finally {
+                panelState.training = false;
+                panelController?.render();
+            }
+        }
+
+        async function onTitanTeamLabClick() {
+            if (panelState.training || isBusy()) return;
+            const enemy = panelState.enemy;
+            if (!isTitanConquestEnemy(enemy)) throw new Error('Not an AoC titan target');
+            if (typeof training?.runTitanTeamLab !== 'function') {
+                throw new Error('Titan team lab API missing');
+            }
+            panelState.training = true;
+            panelState.status = 'training';
+            panelState.message = 'Team lab power→max…';
+            panelController?.render();
+            HWHFuncs.setProgress?.(`${EXTENSION_NAME}: titan team lab…`, true);
+            try {
+                const payload = await training.runTitanTeamLab(buildTitanDefenseEntryFromEnemy(enemy), {
+                    attackContext: panelState.titanAttackContext,
+                    attackTeams: panelState.titanAttackTeams,
+                    preferClanPvpTitan: true,
+                });
+                panelState.titanLabBest = { ...panelState.titanLabBest, team: payload.best };
+                const best = payload.best;
+                panelState.message = best
+                    ? `Team lab: ${best.winRate.toFixed(0)}% · ${best.teamLabel} (${payload.teamsTested} teams)`
+                    : `Team lab: no teams (${payload.teamsTested} tested)`;
+                panelState.status = 'done';
+                console.log(`[${EXTENSION_NAME}] Titan team lab:`, payload);
+            } finally {
+                panelState.training = false;
+                panelController?.render();
+            }
+        }
+
+        async function runTitanDemoFromPanel(defenseEntry, options = {}) {
+            if (panelState.training) return;
+            if (isBusy()) return;
+            if (typeof training?.runTitanDemoVsDefense !== 'function') {
+                throw new Error('Titan demo training API missing');
+            }
+
+            panelState.training = true;
+            panelState.status = 'training';
+            panelState.message = `Titan demo: ${defenseEntry.label || defenseEntry.id}…`;
+            panelController?.render();
+            HWHFuncs.setProgress?.(`${EXTENSION_NAME}: titan demo…`, true);
+
+            try {
+                const attackPick = resolveTitanAttackForPanel();
+                if (!attackPick) {
+                    throw new Error('Set Guild War, CoW, or Titan Arena team (5 titans) in-game first');
+                }
+                const result = await training.runTitanDemoVsDefense(defenseEntry, {
+                    preferClanPvpTitan: true,
+                    attackContext: panelState.titanAttackContext,
+                    attackTitans: attackPick.titans,
+                    attackTeamId: attackPick.id,
+                    mechanic: attackPick.mechanic,
+                    simulationsPerCombo: options.simulationsPerCombo || DEFAULT_TITAN_DEMO_SIMULATIONS,
+                    ...options,
+                });
+                const defenseKey = defenseEntry.id || `aoc-live-${panelState.enemy?.userId || 'unknown'}`;
+                const key = titanDemoResultKey(attackPick.id, defenseKey);
+                panelState.titanDemoResults[key] = result;
+                panelState.message = `${defenseEntry.label || key}: ${result.winRate.toFixed(0)}% (${result.wins}W/${result.losses}L)`;
+                panelState.status = 'done';
+                HWHFuncs.setProgress?.(
+                    `${EXTENSION_NAME}: titan demo ${result.winRate.toFixed(0)}% vs ${defenseEntry.label || key}`,
+                    true
+                );
+                console.log(`[${EXTENSION_NAME}] Titan demo result:`, result);
+                return result;
+            } finally {
+                panelState.training = false;
+                panelController?.render();
+            }
+        }
+
         async function onTrainClick() {
             if (panelState.training) return;
             if (isBusy()) return;
             const enemy = panelState.enemy;
             if (!enemy?.userId) throw new Error('Enemy userId missing');
+
+            if (isTitanConquestEnemy(enemy)) {
+                if (!Array.isArray(enemy.titans) || enemy.titans.length !== 5) {
+                    throw new Error('AoC titan defense incomplete');
+                }
+                await runTitanDemoFromPanel({
+                    id: `aoc-live-${enemy.userId}`,
+                    label: `AoC live @${enemy.levelId ?? enemy.userId}`,
+                    titans: enemy.titans,
+                    note: enemy.name || '',
+                });
+                return;
+            }
+
             if (!Array.isArray(enemy.heroes) || enemy.heroes.length !== 5) {
                 throw new Error('Enemy lineup incomplete');
             }
@@ -8266,6 +9251,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             panelState.mode = mode;
             if (enemy?.comboKey !== panelState.enemy?.comboKey) {
                 clearSelection();
+                panelState.titanDemoResults = {};
             }
             panelState.enemy = enemy;
             // Keep picker list available as a back-reference when pinned from menu.
