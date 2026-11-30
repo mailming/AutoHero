@@ -3,7 +3,7 @@
 // @name:en			HWHAutoFixBattleExt
 // @name:ru			HWHAutoFixBattleExt
 // @namespace		HeroWarsHelper
-// @version			0.0.17
+// @version			0.0.18
 // @description		Extension for HeroWarsHelper script. Enables fixes for Asgard boss fights, Guild Wars, Worlds Collide, and Brawls
 // @description:en	Extension for HeroWarsHelper script. Enables fixes for Asgard boss fights, Guild Wars, Worlds Collide, and Brawls
 // @description:ru	Р Р°СЃС€РёСЂРµРЅРёРµ РґР»СЏ СЃРєСЂРёРїС‚Р° HeroWarsHelper. Р’РєР»СЋС‡Р°РµС‚ РёСЃРїСЂР°РІР»РµРЅРёРµ Р±РѕРµРІ РЅР° Р±РѕСЃСЃРµ РђСЃРіР°СЂРґР°, РІ Р’РѕР№РЅРµ Р“РёР»СЊРґРёР№, РЎС‚РѕР»РєРЅРѕРІРµРЅРёРё РњРёСЂРѕРІ Рё РџРѕС‚Р°СЃРѕРІРєР°С…
@@ -20,13 +20,58 @@
 // @grant			none
 // ==/UserScript==
 
-(async function () {
-	const context = globalThis;
+(function () {
+	'use strict';
 
-	if (!context.HWHData) {
-		console.log('%cObject for extension not found', 'color: red');
-		return;
+	const LOG_PREFIX = '[HWHAutoFixBattleExt]';
+	const WAIT_MS = 200;
+	const WAIT_MAX_MS = 120000;
+	let started = false;
+
+	function isHwhReady() {
+		const g = globalThis;
+		return !!(
+			g.HWHData &&
+			g.HWHFuncs &&
+			g.HWHClasses?.FixBattle &&
+			g.cheats &&
+			g.scriptInfo
+		);
 	}
+
+	function scheduleStart() {
+		if (started) {
+			return;
+		}
+		if (isHwhReady()) {
+			started = true;
+			runAutoFixExtension().catch((err) => console.error(LOG_PREFIX, err));
+			return;
+		}
+		const deadline = Date.now() + WAIT_MAX_MS;
+		const waitForHWH = setInterval(() => {
+			if (started) {
+				clearInterval(waitForHWH);
+				return;
+			}
+			if (isHwhReady()) {
+				clearInterval(waitForHWH);
+				started = true;
+				runAutoFixExtension().catch((err) => console.error(LOG_PREFIX, err));
+			} else if (Date.now() > deadline) {
+				clearInterval(waitForHWH);
+				console.log(
+					'%c' + LOG_PREFIX + ' HeroWarsHelper not ready (missing HWHData/HWHFuncs/FixBattle). Put HeroWarsHelper above this script in Tampermonkey and reload.',
+					'color: red',
+				);
+			}
+		}, WAIT_MS);
+	}
+
+	scheduleStart();
+
+	async function runAutoFixExtension() {
+	const context = globalThis;
 
 	const { i18nLangData } = HWHData;
 	const { I18N} = HWHFuncs;
@@ -53,7 +98,7 @@
 		AUTO_FIX_BOSS_SUCCESS: 'РЈСЂРѕРЅ РёСЃРїСЂР°РІР»РµРЅ СЃ {firstDmg} РґРѕ {maxDmg}!',
 	});
 
-	const HWHversion = +context.scriptInfo.version;
+	const HWHversion = +(context.scriptInfo?.version ?? 0);
 	const needScriptVersion = 2.470;
 	if (HWHversion < needScriptVersion) {
 		const { Events, popup } = context.HWHFuncs;
@@ -454,6 +499,7 @@
 		}
 	} catch (e) {
 		console.error(e);
+	}
 	}
 })();
 
