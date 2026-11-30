@@ -190,6 +190,41 @@ CREATE INDEX IF NOT EXISTS idx_matchup_tests_max_upgrade
 
 CREATE INDEX IF NOT EXISTS idx_matchup_tests_my_combo_stats
     ON matchup_tests (max_upgrade, tester_user_id, win_rate DESC);
+
+CREATE TABLE IF NOT EXISTS titan_training_runs (
+    id SERIAL PRIMARY KEY,
+    session_id TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    label TEXT,
+    power_mode TEXT,
+    defender_titan_ids INTEGER[] NOT NULL DEFAULT '{}',
+    defender_combo_key TEXT,
+    defender_label TEXT,
+    defender_user_id TEXT,
+    attack_titan_ids INTEGER[],
+    attack_label TEXT,
+    attack_team_id TEXT,
+    mechanic TEXT,
+    fusion_label TEXT,
+    win_rate NUMERIC,
+    wins INTEGER,
+    losses INTEGER,
+    simulations INTEGER,
+    tested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    tester_user_id TEXT,
+    tester_name TEXT,
+    payload JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_titan_training_runs_tested_at
+    ON titan_training_runs (tested_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_titan_training_runs_defender_combo
+    ON titan_training_runs (defender_combo_key);
+
+CREATE INDEX IF NOT EXISTS idx_titan_training_runs_kind
+    ON titan_training_runs (kind);
 `;
 
 function parseTimestamp(value) {
@@ -207,6 +242,162 @@ function parseBigInt(value) {
 export function buildComboKey(heroIds, pet, banner = 0) {
     const heroes = (Array.isArray(heroIds) ? heroIds : []).map(Number).filter((id) => id > 0 && id < 6000);
     return `${heroes.join(',')}|${Number(pet) || 0}|${Number(banner) || 0}`;
+}
+
+export function buildTitanComboKey(titanIds) {
+    const titans = (Array.isArray(titanIds) ? titanIds : [])
+        .map(Number)
+        .filter((id) => id >= 4000 && id < 6000)
+        .slice(0, 5);
+    return titans.length === 5 ? `titan:${titans.join(',')}` : null;
+}
+
+function extractTitanTrainingFields(body) {
+    const defenderTitans = Array.isArray(body?.defender?.titans)
+        ? body.defender.titans.map(Number).filter((id) => id >= 4000)
+        : [];
+    const attackTitans = Array.isArray(body?.attack?.titans)
+        ? body.attack.titans.map(Number).filter((id) => id >= 4000)
+        : [];
+    const defenderComboKey = body?.defender?.comboKey
+        || buildTitanComboKey(defenderTitans)
+        || null;
+    const testedAt = parseTimestamp(body?.testedAt) || new Date().toISOString();
+    const tester = body?.tester && typeof body.tester === 'object' ? body.tester : {};
+    return {
+        sessionId: String(body?.sessionId || `titan_${Date.now()}`),
+        kind: String(body?.kind || 'titan-demo'),
+        label: body?.label != null ? String(body.label) : null,
+        powerMode: body?.powerMode != null ? String(body.powerMode) : null,
+        defenderTitans: defenderTitans.length === 5 ? defenderTitans : [],
+        defenderComboKey,
+        defenderLabel: body?.defender?.label != null ? String(body.defender.label) : null,
+        defenderUserId: body?.defender?.userId != null ? String(body.defender.userId) : null,
+        attackTitans: attackTitans.length === 5 ? attackTitans : null,
+        attackLabel: body?.attack?.label != null ? String(body.attack.label) : null,
+        attackTeamId: body?.attack?.teamId != null ? String(body.attack.teamId) : null,
+        mechanic: body?.attack?.mechanic != null ? String(body.attack.mechanic) : null,
+        fusionLabel: body?.attack?.fusionLabel != null ? String(body.attack.fusionLabel) : null,
+        winRate: body?.winRate != null ? Number(body.winRate) : null,
+        wins: body?.wins != null ? Number(body.wins) : null,
+        losses: body?.losses != null ? Number(body.losses) : null,
+        simulations: body?.simulations != null
+            ? Number(body.simulations)
+            : (body?.total != null ? Number(body.total) : null),
+        testedAt,
+        testerUserId: tester.userId != null ? String(tester.userId) : null,
+        testerName: tester.name != null ? String(tester.name) : null,
+        payload: body?.payload && typeof body.payload === 'object' ? body.payload : null,
+    };
+}
+
+export async function saveTitanTrainingRun(body) {
+    if (!pool) {
+        pool = createPool();
+    }
+    const fields = extractTitanTrainingFields(body);
+    if (fields.defenderTitans.length !== 5) {
+        throw new Error('Titan training save requires 5 defender titan ids');
+    }
+    const result = await pool.query(
+        `INSERT INTO titan_training_runs (
+            session_id, kind, label, power_mode,
+            defender_titan_ids, defender_combo_key, defender_label, defender_user_id,
+            attack_titan_ids, attack_label, attack_team_id, mechanic, fusion_label,
+            win_rate, wins, losses, simulations,
+            tested_at, tester_user_id, tester_name, payload
+        ) VALUES (
+            $1, $2, $3, $4,
+            $5, $6, $7, $8,
+            $9, $10, $11, $12, $13,
+            $14, $15, $16, $17,
+            $18, $19, $20, $21::jsonb
+        )
+        ON CONFLICT (session_id) DO UPDATE SET
+            kind = EXCLUDED.kind,
+            label = EXCLUDED.label,
+            power_mode = EXCLUDED.power_mode,
+            defender_titan_ids = EXCLUDED.defender_titan_ids,
+            defender_combo_key = EXCLUDED.defender_combo_key,
+            defender_label = EXCLUDED.defender_label,
+            defender_user_id = EXCLUDED.defender_user_id,
+            attack_titan_ids = EXCLUDED.attack_titan_ids,
+            attack_label = EXCLUDED.attack_label,
+            attack_team_id = EXCLUDED.attack_team_id,
+            mechanic = EXCLUDED.mechanic,
+            fusion_label = EXCLUDED.fusion_label,
+            win_rate = EXCLUDED.win_rate,
+            wins = EXCLUDED.wins,
+            losses = EXCLUDED.losses,
+            simulations = EXCLUDED.simulations,
+            tested_at = EXCLUDED.tested_at,
+            tester_user_id = EXCLUDED.tester_user_id,
+            tester_name = EXCLUDED.tester_name,
+            payload = COALESCE(EXCLUDED.payload, titan_training_runs.payload)
+        RETURNING id, session_id, tested_at`,
+        [
+            fields.sessionId,
+            fields.kind,
+            fields.label,
+            fields.powerMode,
+            fields.defenderTitans,
+            fields.defenderComboKey,
+            fields.defenderLabel,
+            fields.defenderUserId,
+            fields.attackTitans,
+            fields.attackLabel,
+            fields.attackTeamId,
+            fields.mechanic,
+            fields.fusionLabel,
+            fields.winRate,
+            fields.wins,
+            fields.losses,
+            fields.simulations,
+            fields.testedAt,
+            fields.testerUserId,
+            fields.testerName,
+            fields.payload ? JSON.stringify(fields.payload) : null,
+        ]
+    );
+    ready = true;
+    lastError = null;
+    return result.rows[0];
+}
+
+export async function getTitanTrainingResultCount() {
+    if (!pool) {
+        pool = createPool();
+    }
+    const result = await pool.query('SELECT COUNT(*)::int AS count FROM titan_training_runs');
+    return result.rows[0]?.count || 0;
+}
+
+export async function getTitanTrainingResults({ limit = 100, offset = 0 } = {}) {
+    if (!pool) {
+        pool = createPool();
+    }
+    const params = [];
+    let paging = ' ORDER BY tested_at DESC';
+    if (offset > 0) {
+        params.push(offset);
+        paging += ` OFFSET $${params.length}`;
+    }
+    if (limit != null && limit > 0) {
+        params.push(limit);
+        paging += ` LIMIT $${params.length}`;
+    }
+    const result = await pool.query(
+        `SELECT
+            session_id, kind, label, power_mode,
+            defender_titan_ids, defender_combo_key, defender_label, defender_user_id,
+            attack_titan_ids, attack_label, attack_team_id, mechanic, fusion_label,
+            win_rate, wins, losses, simulations,
+            tested_at, tester_user_id, tester_name
+         FROM titan_training_runs
+         ${paging}`,
+        params
+    );
+    return result.rows;
 }
 
 function extractOpponentTeam(body) {

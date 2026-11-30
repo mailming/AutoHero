@@ -2505,47 +2505,138 @@ tr.sim-try-best td { background: #1a2a40; }
 </html>`;
 }
 
+function formatTitanRunWhen(value) {
+    if (!value) return '—';
+    try {
+        return new Date(value).toLocaleString();
+    } catch {
+        return String(value);
+    }
+}
+
+function formatTitanIds(ids) {
+    return Array.isArray(ids) && ids.length ? ids.join(', ') : '—';
+}
+
+export function formatTitanTrainingResultRow(row) {
+    return {
+        testedAt: row.tested_at,
+        kind: row.kind,
+        label: row.label,
+        powerMode: row.power_mode,
+        defenderTitans: row.defender_titan_ids,
+        defenderLabel: row.defender_label,
+        defenderUserId: row.defender_user_id,
+        attackTitans: row.attack_titan_ids,
+        attackLabel: row.attack_label,
+        fusionLabel: row.fusion_label,
+        mechanic: row.mechanic,
+        winRate: row.win_rate != null ? Number(row.win_rate) : null,
+        wins: row.wins,
+        losses: row.losses,
+        simulations: row.simulations,
+        testerName: row.tester_name,
+    };
+}
+
 /**
- * Static reference page for HWDaily titan defense presets (used by Titan Arena demo training).
+ * Titan training results log + HWDaily reference presets.
  */
-export function renderHwdailyTitanTeamsPage(teams = []) {
-    const rows = teams.map((team) => `
+export function renderTitanTrainingViewPage(results = [], teams = [], paging = {}) {
+    const total = paging.total ?? results.length;
+    const offset = paging.offset ?? 0;
+    const pageSize = paging.pageSize ?? results.length;
+    const shownFrom = total === 0 ? 0 : offset + 1;
+    const shownTo = Math.min(offset + results.length, total);
+    const nextOffset = offset + results.length;
+    const hasMore = nextOffset < total;
+    const nextLink = hasMore ? `/training/titan-view?offset=${nextOffset}&limit=${pageSize}` : null;
+
+    const resultRows = results.map((row) => {
+        const r = formatTitanTrainingResultRow(row);
+        const winClass = r.winRate != null && r.winRate >= 50 ? 'win good' : (r.winRate != null && r.winRate < 10 ? 'win bad' : '');
+        return `
+      <tr>
+        <td class="muted nowrap">${escapeHtml(formatTitanRunWhen(r.testedAt))}</td>
+        <td><code>${escapeHtml(r.kind || '')}</code></td>
+        <td>${escapeHtml(r.attackLabel || r.label || '—')}</td>
+        <td><code>${escapeHtml(formatTitanIds(r.attackTitans))}</code></td>
+        <td>${escapeHtml(r.defenderLabel || r.defenderUserId || '—')}</td>
+        <td><code>${escapeHtml(formatTitanIds(r.defenderTitans))}</code></td>
+        <td class="num ${winClass}">${r.winRate != null ? escapeHtml(`${r.winRate.toFixed(1)}%`) : '—'}</td>
+        <td class="num muted">${escapeHtml(formatRecord(r.wins, r.losses))}</td>
+        <td class="muted">${escapeHtml(r.powerMode || '')}${r.fusionLabel ? ` · ${escapeHtml(r.fusionLabel)}` : ''}</td>
+        <td class="muted">${escapeHtml(r.testerName || '')}</td>
+      </tr>`;
+    }).join('');
+
+    const refRows = teams.map((team) => `
       <tr>
         <td><code>${escapeHtml(team.id)}</code></td>
         <td>${escapeHtml(team.label)}</td>
         <td><code>${escapeHtml((team.titans || []).join(', '))}</code></td>
         <td>${escapeHtml((team.totems || []).join('+'))}</td>
         <td>${escapeHtml(team.note || '')}</td>
-        <td>${escapeHtml(team.source || '')}</td>
       </tr>`).join('');
 
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8"/>
-  <title>Titan Arena — HWDaily defenses</title>
+  <title>Titan Arena Training</title>
   <style>
-    body { font-family: system-ui, sans-serif; margin: 0; background: #0f1419; color: #e7ecf3; }
-    .page { max-width: 1200px; margin: 0 auto; padding: 24px; }
-    h1 { font-size: 1.35rem; }
+    body { font-family: system-ui, sans-serif; margin: 0; background: #0f1419; color: #e7ecf3; line-height: 1.45; }
+    .page { max-width: 1280px; margin: 0 auto; padding: 24px; }
+    h1, h2 { font-size: 1.25rem; margin: 0 0 8px; }
     .muted { color: #9aa8b8; font-size: 0.9rem; }
     nav a { color: #8ec5ff; margin-right: 12px; }
-    table { width: 100%; border-collapse: collapse; margin-top: 16px; font-size: 0.85rem; }
-    th, td { border-bottom: 1px solid #2a3544; padding: 8px 10px; text-align: left; vertical-align: top; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 0.82rem; }
+    th, td { border-bottom: 1px solid #2a3544; padding: 7px 8px; text-align: left; vertical-align: top; }
     th { color: #8ec5ff; font-weight: 600; }
-    code { font-size: 0.8rem; }
+    code { font-size: 0.78rem; word-break: break-all; }
+    .num { text-align: right; white-space: nowrap; }
+    .win.good { color: #9ee6a8; font-weight: 700; }
+    .win.bad { color: #f0a8a8; font-weight: 700; }
+    .nowrap { white-space: nowrap; }
+    section { margin-top: 28px; }
+    details { margin-top: 20px; }
+    .pager { margin-top: 12px; font-size: 0.9rem; }
+    .pager a { color: #8ec5ff; }
   </style>
 </head>
 <body>
   <div class="page">
     <nav><a href="/training/view">Training</a><a href="/training/simlab-view">SimLab</a><a href="/training/meta-view">Meta</a><a href="/training/titan-view" aria-current="page">Titans</a></nav>
-    <h1>Titan Arena — HWDaily default defense list</h1>
-    <p class="muted">${teams.length} teams · sourced from <a href="https://hwdaily.win/titan-teams">hwdaily.win</a> · run demos in-game via menu <strong>Titans</strong></p>
-    <table>
-      <thead><tr><th>ID</th><th>Label</th><th>Titans</th><th>Totems</th><th>Notes</th><th>Page</th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="6" class="muted">No teams</td></tr>'}</tbody>
-    </table>
+    <h1>Titan Arena Training</h1>
+    <p class="muted">Saved demo / counter-train runs from in-game <strong>Titans</strong> menu and AoC Counter Suggest · bridge <code>POST /training/titan/save</code></p>
+
+    <section id="results">
+      <h2>Training results</h2>
+      <p class="muted">Showing ${shownFrom}–${shownTo} of ${total}</p>
+      <table>
+        <thead><tr>
+          <th>When</th><th>Kind</th><th>Attack</th><th>ATK titans</th><th>Defense</th><th>DEF titans</th>
+          <th>Win</th><th>W/L</th><th>Mode</th><th>Tester</th>
+        </tr></thead>
+        <tbody>${resultRows || '<tr><td colspan="10" class="muted">No titan training saved yet — run Train on an AoC titan bridge or Demo from the Titans panel.</td></tr>'}</tbody>
+      </table>
+      <p class="pager">${nextLink ? `<a href="${nextLink}">Next page →</a>` : (total > 0 ? 'End of log' : '')}</p>
+    </section>
+
+    <details>
+      <summary class="muted">HWDaily reference defenses (${teams.length} teams)</summary>
+      <p class="muted">Static meta list from <a href="https://hwdaily.win/titan-teams">hwdaily.win</a> — not the same as saved training rows above.</p>
+      <table>
+        <thead><tr><th>ID</th><th>Label</th><th>Titans</th><th>Totems</th><th>Notes</th></tr></thead>
+        <tbody>${refRows || '<tr><td colspan="5" class="muted">Embed not loaded</td></tr>'}</tbody>
+      </table>
+    </details>
   </div>
 </body>
 </html>`;
+}
+
+/** @deprecated use renderTitanTrainingViewPage */
+export function renderHwdailyTitanTeamsPage(teams = []) {
+    return renderTitanTrainingViewPage([], teams, { total: 0 });
 }

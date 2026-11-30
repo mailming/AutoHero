@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.34.4
+// @version      1.34.5
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.34.4';
+    const EXTENSION_VERSION = '1.34.5';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -1940,6 +1940,90 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 console.warn('[Arena Training] Bridge save error:', e.message);
                 return false;
             }
+        }
+
+        function buildTitanBridgeSaveBody({
+            sessionId,
+            kind,
+            label,
+            powerMode,
+            defenseEntry,
+            attackTitans,
+            attackLabel,
+            attackTeamId,
+            mechanic,
+            fusionLabel,
+            summary,
+            testerUserId,
+            testerName,
+            payload,
+        }) {
+            const defTitans = (defenseEntry?.titans || summary?.defenceTitans || [])
+                .map(Number)
+                .filter((id) => id >= TITAN_ID_MIN);
+            const atkTitans = (attackTitans || summary?.attackTitans || [])
+                .map(Number)
+                .filter((id) => id >= TITAN_ID_MIN);
+            return {
+                sessionId: sessionId || `titan-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                kind: kind || summary?.kind || 'titan-demo',
+                label: label || defenseEntry?.label || summary?.label || null,
+                powerMode: powerMode || summary?.powerMode || null,
+                defender: {
+                    titans: defTitans,
+                    comboKey: buildTitanComboKey(defTitans),
+                    userId: defenseEntry?.userId || null,
+                    label: defenseEntry?.label || null,
+                },
+                attack: {
+                    titans: atkTitans.length === 5 ? atkTitans : null,
+                    label: attackLabel || summary?.label || null,
+                    teamId: attackTeamId || summary?.attackTeamId || summary?.candidateId || null,
+                    mechanic: mechanic || summary?.mechanic || null,
+                    fusionLabel: fusionLabel || summary?.fusionLabel || null,
+                },
+                winRate: summary?.winRate,
+                wins: summary?.wins,
+                losses: summary?.losses,
+                simulations: summary?.total ?? summary?.simulations,
+                total: summary?.total,
+                testedAt: new Date().toISOString(),
+                tester: {
+                    userId: testerUserId || null,
+                    name: testerName || null,
+                },
+                payload: payload || null,
+            };
+        }
+
+        async function saveTitanResultToBridge(body) {
+            try {
+                const res = await fetch(`${BRIDGE_URL}/training/titan/save`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body),
+                });
+                if (!res.ok) {
+                    console.warn('[Arena Training] Titan bridge save failed:', res.status);
+                    return false;
+                }
+                return true;
+            } catch (e) {
+                console.warn('[Arena Training] Titan bridge save error:', e.message);
+                return false;
+            }
+        }
+
+        async function persistTitanRun(saveOpts) {
+            if (saveOpts?.skipSave || saveOpts?.saveToBridge === false) return false;
+            const testerUserId = saveOpts.testerUserId != null
+                ? saveOpts.testerUserId
+                : await resolveCurrentTesterUserId();
+            const body = buildTitanBridgeSaveBody({
+                ...saveOpts,
+                testerUserId,
+            });
+            return saveTitanResultToBridge(body);
         }
 
         function resolveOpponentComboContext(opponentRaw, opponentMeta = {}) {
@@ -3951,7 +4035,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     getActionTs,
                     throwIfSendError,
                 });
-                return {
+                const out = {
                     defenseId: defenseEntry.id,
                     label: defenseEntry.label,
                     note: defenseEntry.note,
@@ -3959,8 +4043,29 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     attackTeamId,
                     mechanic,
                     attackTitans,
+                    kind: 'titan-demo',
+                    powerMode: options.attackMaxUpgrade === true ? 'max→max' : 'power→max',
                     ...summary,
                 };
+                if (options.saveToBridge !== false) {
+                    await persistTitanRun({
+                        sessionId: options.sessionId
+                            || `titan-demo-${defenseEntry.id || 'def'}-${attackTeamId || 'atk'}-${Date.now()}`,
+                        kind: 'titan-demo',
+                        powerMode: out.powerMode,
+                        defenseEntry,
+                        attackTitans,
+                        attackLabel: options.attackLabel
+                            || (attackTeams || []).find((t) => t.id === attackTeamId)?.label
+                            || attackTeamId
+                            || out.label,
+                        attackTeamId,
+                        mechanic,
+                        summary: out,
+                        saveToBridge: options.saveToBridge,
+                    });
+                }
+                return out;
             },
 
             /**
@@ -4047,8 +4152,22 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     };
                     results.push(row);
                     if (!best || row.winRate > best.winRate) best = row;
+                    if (options.saveToBridge !== false) {
+                        await persistTitanRun({
+                            sessionId: `titan-fusion-${defenseEntry.id || 'def'}-${results.length}-${Date.now()}`,
+                            kind: 'titan-fusion-lab',
+                            powerMode: 'max→max',
+                            defenseEntry,
+                            attackTitans,
+                            attackLabel: row.fusionLabel,
+                            attackTeamId,
+                            mechanic,
+                            fusionLabel: row.fusionLabel,
+                            summary: row,
+                        });
+                    }
                 }
-                return {
+                const payload = {
                     kind: 'titan-fusion-lab',
                     powerMode: 'max→max',
                     defenseId: defenseEntry.id,
@@ -4057,6 +4176,21 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     best,
                     results,
                 };
+                if (options.saveToBridge !== false && best) {
+                    await persistTitanRun({
+                        sessionId: `titan-fusion-best-${defenseEntry.id || 'def'}-${Date.now()}`,
+                        kind: 'titan-fusion-lab-best',
+                        powerMode: 'max→max',
+                        defenseEntry,
+                        attackTitans,
+                        attackTeamId,
+                        mechanic,
+                        fusionLabel: best.fusionLabel,
+                        summary: best,
+                        payload: { combosTested: results.length },
+                    });
+                }
+                return payload;
             },
 
             /**
@@ -4132,8 +4266,21 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     };
                     results.push(row);
                     if (!best || row.winRate > best.winRate) best = row;
+                    if (options.saveToBridge !== false) {
+                        await persistTitanRun({
+                            sessionId: `titan-team-${defenseEntry.id || 'def'}-${team.id}-${Date.now()}`,
+                            kind: 'titan-team-lab',
+                            powerMode: 'power→max',
+                            defenseEntry,
+                            attackTitans: team.titans,
+                            attackLabel: team.label,
+                            attackTeamId: team.id,
+                            mechanic: team.mechanic,
+                            summary: row,
+                        });
+                    }
                 }
-                return {
+                const teamPayload = {
                     kind: 'titan-team-lab',
                     powerMode: 'power→max',
                     defenseId: defenseEntry.id,
@@ -4142,6 +4289,21 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     best,
                     results,
                 };
+                if (options.saveToBridge !== false && best) {
+                    await persistTitanRun({
+                        sessionId: `titan-team-best-${defenseEntry.id || 'def'}-${Date.now()}`,
+                        kind: 'titan-team-lab-best',
+                        powerMode: 'power→max',
+                        defenseEntry,
+                        attackTitans: best.attackTitans,
+                        attackLabel: best.teamLabel,
+                        attackTeamId: best.attackTeamId,
+                        mechanic: best.mechanic,
+                        summary: best,
+                        payload: { teamsTested: results.length },
+                    });
+                }
+                return teamPayload;
             },
 
             /**
@@ -4246,6 +4408,19 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     };
                     tried.push(row);
                     if (!best || row.winRate > best.winRate) best = row;
+                    if (options.saveToBridge !== false) {
+                        await persistTitanRun({
+                            sessionId: `titan-counter-${defenseEntry.id || 'live'}-${index}-${Date.now()}`,
+                            kind: cand.kind === 'meta' ? 'titan-counter-meta' : 'titan-counter-team',
+                            powerMode: cand.attackMaxUpgrade ? 'max→max' : 'power→max',
+                            defenseEntry,
+                            attackTitans: cand.titans,
+                            attackLabel: cand.label,
+                            attackTeamId: cand.id,
+                            mechanic: cand.mechanic,
+                            summary: row,
+                        });
+                    }
                     onProgress?.({
                         index: index + 1,
                         total: candidates.length,
@@ -4265,7 +4440,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     }
                 }
                 if (!stoppedReason && tried.length) stoppedReason = 'exhausted';
-                return {
+                const trainPayload = {
                     kind: 'titan-counter-train',
                     defenseId: defenseEntry.id,
                     label: defenseEntry.label,
@@ -4277,6 +4452,29 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     tried,
                     candidatesTested: tried.length,
                 };
+                if (options.saveToBridge !== false && best) {
+                    await persistTitanRun({
+                        sessionId: `titan-counter-session-${defenseEntry.id || 'live'}-${Date.now()}`,
+                        kind: 'titan-counter-train',
+                        powerMode: best.attackMaxUpgrade ? 'max→max' : 'power→max',
+                        defenseEntry,
+                        attackTitans: best.attackTitans,
+                        attackLabel: best.label,
+                        attackTeamId: best.candidateId,
+                        summary: best,
+                        payload: {
+                            stoppedReason,
+                            candidatesTested: tried.length,
+                            tried: tried.map((t) => ({
+                                label: t.label,
+                                winRate: t.winRate,
+                                wins: t.wins,
+                                losses: t.losses,
+                            })),
+                        },
+                    });
+                }
+                return trainPayload;
             },
 
             /**
@@ -4451,7 +4649,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
 
 
     // --- Titan Arena Training page (HWDaily default defenses) ---
-    const TITAN_TRAINING_PAGE_VERSION = '1.34.4';
+    const TITAN_TRAINING_PAGE_VERSION = '1.34.5';
     function initializeTitanArenaTrainingPage({ HWHFuncs, training, cheats, lib }) {
         const HOST_ID = 'ah-titan-arena-training-host';
         document.getElementById(HOST_ID)?.remove();
@@ -4686,7 +4884,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         return { open, refreshAttackTeam };
     }
     // --- Counter Suggest panel (merged from Arena Counter Suggest HwH Ext) ---
-    const COUNTER_SUGGEST_VERSION = '1.34.4';
+    const COUNTER_SUGGEST_VERSION = '1.34.5';
     function initializeCounterSuggestPanel({ HWHClasses, HWHFuncs, Send, cheats, lib, training }) {
         let titanTrainingPageRef = null;
         const EXTENSION_NAME = 'Arena Counter Suggest';
@@ -8379,7 +8577,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 panelState.titanCounterBest = payload.best;
                 const best = payload.best;
                 panelState.message = best
-                    ? `Best: ${best.winRate.toFixed(0)}% · ${best.label} (${best.wins}W/${best.losses}L, ${payload.candidatesTested} tried, stop=${payload.stoppedReason})`
+                    ? `Best: ${best.winRate.toFixed(0)}% · ${best.label} (${best.wins}W/${best.losses}L, ${payload.candidatesTested} tried) · saved → bridge /training/titan-view`
                     : `No viable counter (${payload.candidatesTested} tried)`;
                 panelState.status = 'done';
                 if (best?.candidateId && best.kind === 'team') {

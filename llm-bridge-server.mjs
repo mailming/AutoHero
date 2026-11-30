@@ -43,6 +43,9 @@ import {
     getMetaTeamsForSnapshot,
     getMetaTeamCandidates,
     getDatabaseStatus,
+    saveTitanTrainingRun,
+    getTitanTrainingResults,
+    getTitanTrainingResultCount,
     closeDatabase,
 } from './training-db.mjs';
 import {
@@ -52,6 +55,7 @@ import {
     renderSimLabDetailPage,
     renderMetaTeamsPage,
     renderHwdailyTitanTeamsPage,
+    renderTitanTrainingViewPage,
     parseHeroFilterParams,
 } from './training-view.mjs';
 import { ICONS_DIR, LOCAL_ICON_WEB_PATH } from './hero-icons.mjs';
@@ -454,6 +458,37 @@ const server = http.createServer(async (req, res) => {
             return sendJson(res, 200, counters);
         }
 
+        if (req.method === 'GET' && url.pathname === '/training/titan-results') {
+            if (!databaseReady) {
+                return sendJson(res, 503, {
+                    ok: false,
+                    error: 'Database not ready',
+                    database: getDatabaseStatus(),
+                });
+            }
+            const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
+            const limitParam = url.searchParams.get('limit');
+            const limit = limitParam == null ? 100 : Math.max(0, Number(limitParam) || 0);
+            const [rows, total] = await Promise.all([
+                getTitanTrainingResults({ offset, limit: limit > 0 ? limit : undefined }),
+                getTitanTrainingResultCount(),
+            ]);
+            return sendJson(res, 200, { ok: true, total, offset, results: rows });
+        }
+
+        if (req.method === 'POST' && url.pathname === '/training/titan/save') {
+            if (!databaseReady) {
+                return sendJson(res, 503, {
+                    ok: false,
+                    error: 'Database not ready. Check DATABASE_URL and PostgreSQL.',
+                    database: getDatabaseStatus(),
+                });
+            }
+            const body = await readBody(req);
+            const saved = await saveTitanTrainingRun(body);
+            return sendJson(res, 200, { ok: true, ...saved });
+        }
+
         if (req.method === 'GET' && url.pathname === '/training/titan-view') {
             let teams = [];
             try {
@@ -462,8 +497,30 @@ const server = http.createServer(async (req, res) => {
             } catch (error) {
                 console.warn('[training/titan-view] embed load failed:', error.message);
             }
+            const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
+            const limitParam = url.searchParams.get('limit');
+            const pageSize = limitParam == null ? 100 : Math.max(0, Number(limitParam) || 0);
+            let rows = [];
+            let total = 0;
+            if (databaseReady) {
+                try {
+                    [rows, total] = await Promise.all([
+                        getTitanTrainingResults({
+                            offset,
+                            limit: pageSize > 0 ? pageSize : undefined,
+                        }),
+                        getTitanTrainingResultCount(),
+                    ]);
+                } catch (error) {
+                    console.warn('[training/titan-view] DB read failed:', error.message);
+                }
+            }
             res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-            return res.end(renderHwdailyTitanTeamsPage(teams));
+            return res.end(renderTitanTrainingViewPage(rows, teams, {
+                total,
+                offset,
+                pageSize: pageSize > 0 ? pageSize : total,
+            }));
         }
 
         if (req.method === 'GET' && url.pathname === '/training/meta-view') {
@@ -676,7 +733,7 @@ async function startServer() {
 
     server.listen(PORT, HOST, () => {
         console.log(`LLM bridge listening on http://${HOST}:${PORT}`);
-        console.log('Arena training: GET /training, /training/view, /training/simlab-view (HTML), /training/meta-view (HTML), /training/results, /training/counters, /training/simlab (JSON)');
+        console.log('Arena training: GET /training, /training/view, /training/titan-view (HTML), /training/titan-results (JSON), POST /training/titan/save, /training/simlab-view, /training/meta-view, /training/results, /training/counters');
         console.log('Waiting for Hero Wars tab (LLM Controller) to poll /poll ...');
     });
 }
