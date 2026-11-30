@@ -3,15 +3,15 @@
 // @name:en			HWHAutoFixBattleExt
 // @name:ru			HWHAutoFixBattleExt
 // @namespace		HeroWarsHelper
-// @version			0.0.18
+// @version			0.0.19
 // @description		Extension for HeroWarsHelper script. Enables fixes for Asgard boss fights, Guild Wars, Worlds Collide, and Brawls
 // @description:en	Extension for HeroWarsHelper script. Enables fixes for Asgard boss fights, Guild Wars, Worlds Collide, and Brawls
 // @description:ru	Р Р°СЃС€РёСЂРµРЅРёРµ РґР»СЏ СЃРєСЂРёРїС‚Р° HeroWarsHelper. Р’РєР»СЋС‡Р°РµС‚ РёСЃРїСЂР°РІР»РµРЅРёРµ Р±РѕРµРІ РЅР° Р±РѕСЃСЃРµ РђСЃРіР°СЂРґР°, РІ Р’РѕР№РЅРµ Р“РёР»СЊРґРёР№, РЎС‚РѕР»РєРЅРѕРІРµРЅРёРё РњРёСЂРѕРІ Рё РџРѕС‚Р°СЃРѕРІРєР°С…
 // @author			ZingerY
 // @license 		MIT
 // @homepage		https://zingery.ru/scripts/HWHAutoFixBattleExt.user.js
-// @downloadURL		https://zingery.ru/scripts/HWHAutoFixBattleExt.user.js
-// @updateURL		https://zingery.ru/scripts/HWHAutoFixBattleExt.user.js
+// @downloadURL		https://github.com/mailming/AutoHero/raw/refs/heads/develop/HWHAutoFixBattleExt.user.js
+// @updateURL		https://github.com/mailming/AutoHero/raw/refs/heads/develop/HWHAutoFixBattleExt.user.js
 // @icon			https://zingery.ru/scripts/VaultBoyIco16.ico
 // @icon64			https://zingery.ru/scripts/VaultBoyIco64.png
 // @match			https://www.hero-wars.com/*
@@ -162,6 +162,7 @@
 				if (this.battle) {
 					this.battle.progress = [{ attackers: { input: ['auto', 0, 0] } }];
 				}
+				this._useLiveTimeline = battleLog.length >= 2;
 			}
 
 			getTimer() {
@@ -169,27 +170,44 @@
 					this.initTimers();
 				}
 
-				if (!this.battleLogTimers[this.indexTimer]) {
-					this.stopFix();
-					return {
-						time: 0,
-						index: 0,
-					};
+				if (!this._useLiveTimeline) {
+					return { time: this.randTimer(), index: this.indexTimer };
 				}
 
-				return this.battleLogTimers[this.indexTimer];
+				const entry = this.battleLogTimers[this.indexTimer];
+				if (!entry) {
+					console.warn(LOG_PREFIX, 'Timeline exhausted — switching to random timers');
+					this._useLiveTimeline = false;
+					this.isGetTimer = false;
+					return { time: this.randTimer(), index: this.indexTimer };
+				}
+
+				return entry;
 			}
 
 			initTimers() {
 				this.battleLogTimers = [...battleLog];
+				if (this.battleLogTimers.length < 2) {
+					console.warn(
+						LOG_PREFIX,
+						'No in-client battle timeline (play the fight or use Auto Daily salvage). Using random timers.',
+					);
+					this._useLiveTimeline = false;
+					this.isGetTimer = false;
+					return;
+				}
+				this._useLiveTimeline = true;
 				this.maxCount = Math.min(this.maxCount, this.battleLogTimers.length - 1);
-				console.log('maxCount', this.maxCount);
+				console.log(LOG_PREFIX, 'maxCount', this.maxCount, 'timeline steps', this.battleLogTimers.length);
 			}
 
 			init() {
 				super.init();
 				this.offSet = 1;
 				this.indexTimer = 0;
+				if (this.battle?.effects && 'ultReseed' in this.battle.effects) {
+					console.warn(LOG_PREFIX, 'ultReseed on battle — server may reject tampering; salvage may be limited');
+				}
 			}
 
 			updateProgressTimer() {
@@ -365,15 +383,24 @@
 			return null;
 		}
 
+		const AUTOFIX_START_NAMES = new Set([
+			'titanArenaStartBattle',
+			'clanWarAttack',
+			'crossClanWar_startBattle',
+			'epicBrawl_startBattle',
+			'clanRaid_startBossBattle',
+		]);
+
 		let lastBattleInfo;
 		Events.on('checkChangeResponse', (request, call, callsIdent) => {
-			if (
-				call.ident == callsIdent['titanArenaStartBattle'] ||
-				call.ident == callsIdent['clanWarAttack'] ||
-				call.ident == callsIdent['crossClanWar_startBattle'] ||
-				call.ident == callsIdent['epicBrawl_startBattle'] ||
-				call.ident == callsIdent['clanRaid_startBossBattle']
-			) {
+			const isStartBattle =
+				AUTOFIX_START_NAMES.has(call.name)
+				|| call.ident == callsIdent['titanArenaStartBattle']
+				|| call.ident == callsIdent['clanWarAttack']
+				|| call.ident == callsIdent['crossClanWar_startBattle']
+				|| call.ident == callsIdent['epicBrawl_startBattle']
+				|| call.ident == callsIdent['clanRaid_startBossBattle'];
+			if (isStartBattle) {
 				const result = call.result?.response ?? call.result;
 				const battle = extractBattleFromStartResponse(result);
 				if (!battle) {
@@ -389,6 +416,7 @@
 					battleDuration = +lib.data.battleConfig[typeBattle.split('_')[1]].config.battleDuration;
 				} catch (e) {}
 				lastBattleInfo.endTime = Date.now() + battleDuration * 1000;
+				console.log(LOG_PREFIX, 'cached start battle', call.name || call.ident, 'seed', lastBattleInfo.seed);
 			}
 		});
 
@@ -401,6 +429,7 @@
 					call.name == 'epicBrawl_endBattle') &&
 				!call.args?.result?.win
 			) {
+				console.log(LOG_PREFIX, 'loss endBattle → AutoFix', call.name, 'cachedStart', !!lastBattleInfo);
 				const cloneBattle = lastBattleInfo ? structuredClone(lastBattleInfo) : null;
 				lastBattleInfo = null;
 				if (!cloneBattle) {
@@ -431,6 +460,7 @@
 			}
 
 			if (isChecked('autoFixIt') && call.name == 'clanRaid_endBossBattle') {
+				console.log(LOG_PREFIX, 'raid boss end → AutoFix', 'cachedStart', !!lastBattleInfo);
 				const bossDamage = call.args.progress[0].defenders.heroes[1].extra;
 				let maxDamage = bossDamage.damageTaken + bossDamage.damageTakenNextLevel;
 				const lastDamage = maxDamage;
