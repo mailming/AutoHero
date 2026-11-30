@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         API Monitor
 // @namespace    http://tampermonkey.net/
-// @version      3.8
+// @version      3.9
 // @description  Comprehensive API monitoring with integrated lib.data monitoring for web applications
 // @author       AutoHero Project
 // @match        *://hero-wars.com/*
@@ -24,6 +24,8 @@
         maxRequests: 1000,
         maxResponseSize: 1024 * 1024, // 1MB
         enableUI: true, // Enable UI for testing and debugging
+        uiCollapsed: true, // Start minimized so the game UI is not blocked
+        uiUpdateThrottleMs: 400,
         enableExport: true,
         enableFiltering: true,
         // Only log Hero Wars / Nexters API traffic (set false to capture everything)
@@ -40,13 +42,27 @@
         libDataSaveChanges: false // Saving every change triggers download spam
     };
 
+    const GAME_API_HOST = 'heroes-wb.nextersglobal.com';
+
     function shouldCaptureUrl(url) {
-        if (!CONFIG.enableFiltering || !CONFIG.onlyGameApi) return true;
         if (!url) return false;
         const s = String(url);
-        return s.includes('nextersglobal.com') ||
-            s.includes('hero-wars.com') ||
-            s.includes('/api/');
+        if (s.startsWith('blob:') || s.startsWith('data:')) return false;
+
+        if (!CONFIG.enableFiltering) return true;
+        if (!CONFIG.onlyGameApi) {
+            return /\.nextersglobal\.com\/api(?:\/|$|\?)/.test(s) ||
+                (s.includes('hero-wars.com') && s.includes('/api/'));
+        }
+
+        try {
+            const u = new URL(s, window.location.href);
+            if (u.hostname === 'error.nextersglobal.com') return false;
+            if (u.hostname.includes('-cdn.') || /^heroeswb-[a-z]-cdn\./i.test(u.hostname)) return false;
+            return u.hostname === GAME_API_HOST && /^\/api(\/|$)/.test(u.pathname);
+        } catch (e) {
+            return s.includes(`${GAME_API_HOST}/api`);
+        }
     }
 
     // Noise APIs to skip entirely (e.g. client telemetry)
@@ -74,6 +90,9 @@
         return data;
     }
     
+    let uiUpdateScheduled = false;
+    let uiUpdateTimer = null;
+
     // Initialize API Monitor - Make it globally accessible
     const apiMonitor = {
         requests: [],
@@ -123,7 +142,7 @@
                 });
             }
             
-            apiMonitor.updateUI();
+            apiMonitor.scheduleUIUpdate();
         },
         
         // Add response to monitor
@@ -148,7 +167,7 @@
                 });
             }
             
-            apiMonitor.updateUI();
+            apiMonitor.scheduleUIUpdate();
         },
         
         // Add error to monitor
@@ -173,7 +192,7 @@
                 });
             }
             
-            apiMonitor.updateUI();
+            apiMonitor.scheduleUIUpdate();
         },
         
         // Get all data
@@ -485,145 +504,103 @@
             return har;
         },
         
+        scheduleUIUpdate: function() {
+            if (!CONFIG.enableUI) return;
+            if (uiUpdateScheduled) return;
+            uiUpdateScheduled = true;
+            const delay = CONFIG.uiUpdateThrottleMs || 400;
+            if (uiUpdateTimer) clearTimeout(uiUpdateTimer);
+            uiUpdateTimer = setTimeout(() => {
+                uiUpdateScheduled = false;
+                uiUpdateTimer = null;
+                apiMonitor.updateUI();
+            }, delay);
+        },
+
+        setUiCollapsed: function(collapsed) {
+            CONFIG.uiCollapsed = collapsed;
+            const panel = document.getElementById('api-monitor-panel');
+            const body = document.getElementById('api-monitor-panel-body');
+            const toggle = document.getElementById('api-monitor-toggle');
+            if (body) body.style.display = collapsed ? 'none' : 'block';
+            if (toggle) toggle.textContent = collapsed ? '▶ API' : '▼ API';
+            if (panel) panel.style.opacity = collapsed ? '0.85' : '1';
+        },
+
         // Update UI
         updateUI: function() {
             if (!CONFIG.enableUI) return;
-            
-            const statsElement = document.getElementById('api-monitor-stats');
-            if (statsElement) {
-                const runtime = Math.round((Date.now() - apiMonitor.stats.startTime) / 1000);
-                const logsWritten = apiMonitor.stats.logsWritten;
-                const pendingLogs = apiMonitor.pendingLogs.length;
-                
-                // Clear and rebuild stats element safely
-                statsElement.textContent = '';
-                const statsDiv = document.createElement('div');
-                statsDiv.style.cssText = 'background: #f0f0f0; padding: 10px; border-radius: 5px; margin: 10px 0; font-family: monospace;';
-                
-                const title = document.createElement('strong');
-                title.textContent = 'API Monitor Stats:';
-                statsDiv.appendChild(title);
-                
-                const br1 = document.createElement('br');
-                statsDiv.appendChild(br1);
-                
-                const statsText = document.createElement('span');
-                statsText.textContent = `Requests: ${apiMonitor.stats.totalRequests} | Responses: ${apiMonitor.stats.totalResponses} | Errors: ${apiMonitor.stats.totalErrors} | Runtime: ${runtime}s`;
-                statsDiv.appendChild(statsText);
-                
-                const br2 = document.createElement('br');
-                statsDiv.appendChild(br2);
-                
-                const logStatus = document.createElement('span');
-                logStatus.style.color = CONFIG.enableFileLogging ? 'green' : 'red';
-                logStatus.textContent = `📁 File Logging: ${CONFIG.enableFileLogging ? 'ON' : 'OFF'} | Written: ${logsWritten} | Pending: ${pendingLogs}`;
-                statsDiv.appendChild(logStatus);
-                
-                const br3 = document.createElement('br');
-                statsDiv.appendChild(br3);
-                
-                const libDataStatus = document.createElement('span');
-                libDataStatus.style.color = apiMonitor.libDataMonitor.isMonitoring ? 'green' : 'red';
-                libDataStatus.textContent = `🎮 Lib.data: ${apiMonitor.libDataMonitor.isMonitoring ? 'ON' : 'OFF'} | Changes: ${apiMonitor.stats.libDataChanges}`;
-                statsDiv.appendChild(libDataStatus);
-                
-                statsElement.appendChild(statsDiv);
+
+            const statsLine = document.getElementById('api-monitor-stats-line');
+            const toggle = document.getElementById('api-monitor-toggle');
+            if (!statsLine && !toggle) return;
+
+            const runtime = Math.round((Date.now() - apiMonitor.stats.startTime) / 1000);
+            const summary = `Req ${apiMonitor.stats.totalRequests} · Resp ${apiMonitor.stats.totalResponses} · Err ${apiMonitor.stats.totalErrors} · ${runtime}s`;
+
+            if (statsLine) statsLine.textContent = summary;
+            if (toggle && CONFIG.uiCollapsed) {
+                toggle.textContent = `▶ API (${apiMonitor.stats.totalRequests})`;
             }
         },
         
-        // Show data in popup
+        // Show data in popup (reads from opener — avoids embedding huge JSON in HTML)
         showData: function() {
-            const data = apiMonitor.getAllData();
-            const popup = window.open('', 'API Monitor Data', 'width=1200,height=800,scrollbars=yes');
-            
-            popup.document.write(`
-                <html>
-                <head>
-                    <title>API Monitor Results</title>
-                    <style>
-                        body { font-family: Arial, sans-serif; margin: 20px; }
-                        .section { margin: 20px 0; }
-                        .request, .response, .error { 
-                            border: 1px solid #ddd; 
-                            margin: 10px 0; 
-                            padding: 10px; 
-                            border-radius: 5px; 
-                        }
-                        .request { background: #e3f2fd; }
-                        .response { background: #e8f5e8; }
-                        .error { background: #ffebee; }
-                        pre { white-space: pre-wrap; word-wrap: break-word; }
-                        .stats { background: #f5f5f5; padding: 15px; border-radius: 5px; }
-                        button { margin: 5px; padding: 10px; cursor: pointer; }
-                    </style>
-                </head>
-                <body>
-                    <h1>API Monitor Results</h1>
-                    
-                    <div class="stats">
-                        <h3>Statistics</h3>
-                        <p><strong>URL:</strong> ${data.url}</p>
-                        <p><strong>Timestamp:</strong> ${data.timestamp}</p>
-                        <p><strong>Total Requests:</strong> ${data.stats.totalRequests}</p>
-                        <p><strong>Total Responses:</strong> ${data.stats.totalResponses}</p>
-                        <p><strong>Total Errors:</strong> ${data.stats.totalErrors}</p>
-                        <p><strong>Runtime:</strong> ${Math.round((Date.now() - data.stats.startTime) / 1000)} seconds</p>
-                    </div>
-                    
-                    <div class="section">
-                        <h3>Requests (${data.requests.length})</h3>
-                        ${data.requests.map(req => `
-                            <div class="request">
-                                <strong>${req.method} ${req.url}</strong><br>
-                                <small>Time: ${req.timestamp}</small><br>
-                                <pre>${JSON.stringify(req, null, 2)}</pre>
-                            </div>
-                        `).join('')}
-                    </div>
-                    
-                    <div class="section">
-                        <h3>Responses (${data.responses.length})</h3>
-                        ${data.responses.map(resp => `
-                            <div class="response">
-                                <strong>${resp.status} ${resp.statusText}</strong><br>
-                                <small>Time: ${resp.timestamp}</small><br>
-                                <pre>${JSON.stringify(resp, null, 2)}</pre>
-                            </div>
-                        `).join('')}
-                    </div>
-                    
-                    <div class="section">
-                        <h3>Errors (${data.errors.length})</h3>
-                        ${data.errors.map(err => `
-                            <div class="error">
-                                <strong>Error</strong><br>
-                                <small>Time: ${err.timestamp}</small><br>
-                                <pre>${JSON.stringify(err, null, 2)}</pre>
-                            </div>
-                        `).join('')}
-                    </div>
-                    
-                    <div style="margin-top: 20px;">
-                        <button onclick="window.close()">Close</button>
-                        <button onclick="exportData('json')">Export JSON</button>
-                        <button onclick="exportData('har')">Export HAR</button>
-                    </div>
-                    
-                    <script>
-                        function exportData(format) {
-                            const data = ${JSON.stringify(data)};
-                            const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-                            const url = URL.createObjectURL(blob);
-                            const a = document.createElement('a');
-                            a.href = url;
-                            a.download = 'api-monitor-' + Date.now() + '.' + format;
-                            a.click();
-                            URL.revokeObjectURL(url);
-                        }
-                    </script>
-                </body>
-                </html>
-            `);
+            const popup = window.open('about:blank', 'API Monitor Data', 'width=1200,height=800,scrollbars=yes');
+            if (!popup) {
+                console.warn('API Monitor: popup blocked — exporting JSON instead');
+                apiMonitor.exportData('json');
+                return;
+            }
+
+            const doc = popup.document;
+            doc.open();
+            doc.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>API Monitor</title>
+<style>
+body{font-family:Arial,sans-serif;margin:16px;font-size:13px}
+pre{white-space:pre-wrap;word-break:break-word;font-size:11px;max-height:240px;overflow:auto}
+.entry{border:1px solid #ddd;margin:8px 0;padding:8px;border-radius:4px}
+.req{background:#e3f2fd}.resp{background:#e8f5e8}.err{background:#ffebee}
+.toolbar{position:sticky;top:0;background:#fff;padding:8px 0;border-bottom:1px solid #ccc;margin-bottom:12px;z-index:1}
+button{margin:4px;padding:6px 10px;cursor:pointer}
+</style></head><body>
+<div class="toolbar">
+<button type="button" id="closeBtn">Close</button>
+<button type="button" id="exportJson">Export JSON</button>
+<button type="button" id="exportHar">Export HAR</button>
+<span id="meta"></span>
+</div>
+<div id="root"><p>Loading…</p></div>
+<script>
+(function(){
+var mon=window.opener&&window.opener.apiMonitor;
+if(!mon){document.getElementById('root').textContent='Cannot access opener — use Export JSON from the game tab.';return;}
+function render(){
+var d=mon.getAllData();
+var rt=Math.round((Date.now()-d.stats.startTime)/1000);
+document.getElementById('meta').textContent=' | '+d.requests.length+' requests | '+rt+'s';
+var html='<p><strong>Page:</strong> '+d.url+'</p>';
+function esc(t){var el=document.createElement('div');el.textContent=t;return el.innerHTML;}
+d.requests.forEach(function(req,i){
+var names=(req.body&&req.body.calls)?req.body.calls.map(function(c){return c.name;}).join(', '):'';
+html+='<div class="entry req"><strong>'+esc(req.method+' '+req.url)+'</strong>';
+if(names)html+=' <em>('+esc(names)+')</em>';
+html+='<pre>'+esc(JSON.stringify(req,null,2))+'</pre></div>';
+});
+d.responses.forEach(function(resp){
+html+='<div class="entry resp"><strong>'+esc(String(resp.status)+' '+resp.statusText)+'</strong><pre>'+esc(JSON.stringify(resp,null,2))+'</pre></div>';
+});
+d.errors.forEach(function(err){
+html+='<div class="entry err"><pre>'+esc(JSON.stringify(err,null,2))</pre></div>';
+});
+document.getElementById('root').innerHTML=html;
+}
+document.getElementById('closeBtn').onclick=function(){window.close();};
+document.getElementById('exportJson').onclick=function(){mon.exportData('json');};
+document.getElementById('exportHar').onclick=function(){mon.exportData('har');};
+render();
+})();<\/script></body></html>`);
+            doc.close();
         },
         
         // Lib.data monitoring methods
@@ -705,7 +682,7 @@
                     });
                 }
                 
-                apiMonitor.updateUI();
+                apiMonitor.scheduleUIUpdate();
             }
         },
         
@@ -969,145 +946,100 @@
         return originalXHRSend.apply(this, [data]);
     };
     
-    // Add UI elements when page loads
+    function makePanelButton(label, onClick, styleExtra) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = label;
+        btn.style.cssText = 'margin: 2px 0; padding: 4px 8px; width: 100%; cursor: pointer; font-size: 11px;' +
+            (styleExtra || '');
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            onClick();
+        });
+        return btn;
+    }
+
+    // Compact bottom-right panel — collapsed by default (does not cover game chrome)
     function addUI() {
         if (!CONFIG.enableUI) return;
         if (!document.body) {
             document.addEventListener('DOMContentLoaded', addUI, { once: true });
             return;
         }
-        if (document.getElementById('api-monitor-stats')) return;
-        
-        // Add stats display
-        const statsDiv = document.createElement('div');
-        statsDiv.id = 'api-monitor-stats';
-        statsDiv.style.cssText = `
+        if (document.getElementById('api-monitor-panel')) return;
+
+        const panel = document.createElement('div');
+        panel.id = 'api-monitor-panel';
+        panel.style.cssText = `
             position: fixed;
-            top: 10px;
-            right: 10px;
-            z-index: 10000;
-            background: rgba(0,0,0,0.8);
-            color: white;
-            padding: 10px;
-            border-radius: 5px;
-            font-family: monospace;
-            font-size: 12px;
-            max-width: 300px;
-        `;
-        
-        document.body.appendChild(statsDiv);
-        
-        // Add control buttons
-        const controlsDiv = document.createElement('div');
-        controlsDiv.style.cssText = `
-            position: fixed;
-            top: 10px;
-            left: 10px;
-            z-index: 10000;
-            background: rgba(0,0,0,0.8);
-            color: white;
-            padding: 10px;
-            border-radius: 5px;
+            bottom: 12px;
+            right: 12px;
+            z-index: 2147483000;
             font-family: Arial, sans-serif;
+            font-size: 11px;
+            max-width: 200px;
+            pointer-events: none;
         `;
-        
-        // Create controls safely without innerHTML
-        controlsDiv.textContent = '';
-        
-        // Create button container
-        const buttonContainer1 = document.createElement('div');
-        buttonContainer1.style.marginBottom = '10px';
-        
-        // View Data button
-        const viewDataBtn = document.createElement('button');
-        viewDataBtn.textContent = 'View Data';
-        viewDataBtn.style.cssText = 'margin: 2px; padding: 5px;';
-        viewDataBtn.addEventListener('click', () => apiMonitor.showData());
-        buttonContainer1.appendChild(viewDataBtn);
-        
-        // Clear button
-        const clearBtn = document.createElement('button');
-        clearBtn.textContent = 'Clear';
-        clearBtn.style.cssText = 'margin: 2px; padding: 5px;';
-        clearBtn.addEventListener('click', () => apiMonitor.clearData());
-        buttonContainer1.appendChild(clearBtn);
-        
-        // Export JSON button
-        const exportJsonBtn = document.createElement('button');
-        exportJsonBtn.textContent = 'Export JSON';
-        exportJsonBtn.style.cssText = 'margin: 2px; padding: 5px;';
-        exportJsonBtn.addEventListener('click', () => apiMonitor.exportData('json'));
-        buttonContainer1.appendChild(exportJsonBtn);
-        
-        // Export HAR button
-        const exportHarBtn = document.createElement('button');
-        exportHarBtn.textContent = 'Export HAR';
-        exportHarBtn.style.cssText = 'margin: 2px; padding: 5px;';
-        exportHarBtn.addEventListener('click', () => apiMonitor.exportData('har'));
-        buttonContainer1.appendChild(exportHarBtn);
-        
-        controlsDiv.appendChild(buttonContainer1);
-        
-        // Create second button container
-        const buttonContainer2 = document.createElement('div');
-        buttonContainer2.style.marginBottom = '10px';
-        
-        // Write Logs button
-        const writeLogsBtn = document.createElement('button');
-        writeLogsBtn.textContent = '📁 Write Logs';
-        writeLogsBtn.style.cssText = 'margin: 2px; padding: 5px; background: #4CAF50; color: white;';
-        writeLogsBtn.addEventListener('click', () => apiMonitor.forceWriteLogs());
-        buttonContainer2.appendChild(writeLogsBtn);
-        
-        // Log Stats button
-        const logStatsBtn = document.createElement('button');
-        logStatsBtn.textContent = 'Log Stats';
-        logStatsBtn.style.cssText = 'margin: 2px; padding: 5px;';
-        logStatsBtn.addEventListener('click', () => console.log(apiMonitor.getLogStats()));
-        buttonContainer2.appendChild(logStatsBtn);
-        
-        controlsDiv.appendChild(buttonContainer2);
-        
-        // Create third button container for lib.data controls
-        const buttonContainer3 = document.createElement('div');
-        buttonContainer3.style.marginBottom = '10px';
-        
-        // Start Lib.data Monitoring button
-        const startLibDataBtn = document.createElement('button');
-        startLibDataBtn.textContent = '🎮 Start Lib.data';
-        startLibDataBtn.style.cssText = 'margin: 2px; padding: 5px; background: #2196F3; color: white;';
-        startLibDataBtn.addEventListener('click', () => apiMonitor.startLibDataMonitoring());
-        buttonContainer3.appendChild(startLibDataBtn);
-        
-        // Stop Lib.data Monitoring button
-        const stopLibDataBtn = document.createElement('button');
-        stopLibDataBtn.textContent = '⏹️ Stop Lib.data';
-        stopLibDataBtn.style.cssText = 'margin: 2px; padding: 5px; background: #f44336; color: white;';
-        stopLibDataBtn.addEventListener('click', () => apiMonitor.stopLibDataMonitoring());
-        buttonContainer3.appendChild(stopLibDataBtn);
-        
-        // Lib.data Stats button
-        const libDataStatsBtn = document.createElement('button');
-        libDataStatsBtn.textContent = 'Lib.data Stats';
-        libDataStatsBtn.style.cssText = 'margin: 2px; padding: 5px;';
-        libDataStatsBtn.addEventListener('click', () => console.log(apiMonitor.getLibDataStats()));
-        buttonContainer3.appendChild(libDataStatsBtn);
-        
-        // Force Lib.data Check button
-        const forceLibDataBtn = document.createElement('button');
-        forceLibDataBtn.textContent = '🔍 Check Now';
-        forceLibDataBtn.style.cssText = 'margin: 2px; padding: 5px;';
-        forceLibDataBtn.addEventListener('click', () => apiMonitor.forceLibDataCheck());
-        buttonContainer3.appendChild(forceLibDataBtn);
-        
-        controlsDiv.appendChild(buttonContainer3);
-        
-        document.body.appendChild(controlsDiv);
-        
-        // Update stats
+
+        const shell = document.createElement('div');
+        shell.style.cssText = `
+            pointer-events: auto;
+            background: rgba(20, 20, 24, 0.92);
+            color: #eee;
+            border-radius: 8px;
+            box-shadow: 0 2px 12px rgba(0,0,0,0.35);
+            overflow: hidden;
+        `;
+
+        const header = document.createElement('div');
+        header.style.cssText = 'display: flex; align-items: center; gap: 6px; padding: 6px 8px; cursor: pointer; user-select: none;';
+
+        const toggle = document.createElement('button');
+        toggle.id = 'api-monitor-toggle';
+        toggle.type = 'button';
+        toggle.style.cssText = 'flex: 1; text-align: left; background: transparent; border: none; color: #eee; cursor: pointer; font-size: 11px; padding: 0;';
+        toggle.textContent = '▶ API (0)';
+        toggle.addEventListener('click', (e) => {
+            e.stopPropagation();
+            apiMonitor.setUiCollapsed(!CONFIG.uiCollapsed);
+        });
+        header.appendChild(toggle);
+        shell.appendChild(header);
+
+        const body = document.createElement('div');
+        body.id = 'api-monitor-panel-body';
+        body.style.cssText = 'padding: 0 8px 8px; display: none;';
+
+        const statsLine = document.createElement('div');
+        statsLine.id = 'api-monitor-stats-line';
+        statsLine.style.cssText = 'font-family: monospace; font-size: 10px; margin-bottom: 6px; color: #ccc;';
+        statsLine.textContent = 'Req 0 · Resp 0 · Err 0 · 0s';
+        body.appendChild(statsLine);
+
+        body.appendChild(makePanelButton('View data', () => apiMonitor.showData()));
+        body.appendChild(makePanelButton('Export JSON', () => apiMonitor.exportData('json')));
+        body.appendChild(makePanelButton('Export HAR', () => apiMonitor.exportData('har')));
+        body.appendChild(makePanelButton('Clear', () => apiMonitor.clearData()));
+        body.appendChild(makePanelButton('Write logs', () => apiMonitor.forceWriteLogs(), 'background:#2e7d32;color:#fff;border:none;border-radius:4px;'));
+
+        const libRow = document.createElement('div');
+        libRow.style.cssText = 'display: flex; gap: 4px; margin-top: 4px;';
+        const libStart = makePanelButton('Lib+', () => apiMonitor.startLibDataMonitoring(), 'flex:1;background:#1565c0;color:#fff;border:none;border-radius:4px;');
+        const libStop = makePanelButton('Lib−', () => apiMonitor.stopLibDataMonitoring(), 'flex:1;background:#c62828;color:#fff;border:none;border-radius:4px;');
+        libStart.style.width = 'auto';
+        libStop.style.width = 'auto';
+        libRow.appendChild(libStart);
+        libRow.appendChild(libStop);
+        body.appendChild(libRow);
+
+        shell.appendChild(body);
+        panel.appendChild(shell);
+        document.body.appendChild(panel);
+
+        apiMonitor.setUiCollapsed(CONFIG.uiCollapsed);
         apiMonitor.updateUI();
     }
-    
+
     // Initialize when DOM is ready
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', addUI);
@@ -1116,7 +1048,7 @@
     }
     
     // Console commands
-    console.log('🚀 API Monitor v3.8 loaded (page context, document-start)');
+    console.log('🚀 API Monitor v3.9 loaded (page context, document-start)');
     console.log('📊 Commands: window.apiMonitor.showData() | clearData() | exportData("json") | forceWriteLogs()');
     console.log(`📁 File logging: ${CONFIG.enableFileLogging ? 'ON' : 'OFF (use Export / Write Logs)'} | onlyGameApi: ${CONFIG.onlyGameApi}`);
     
