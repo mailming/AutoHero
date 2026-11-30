@@ -349,6 +349,7 @@ function renderPageIntro(minWinRate = 90) {
 function renderPageNav() {
     return `
   <nav class="page-nav" aria-label="Page sections">
+    <a href="/training/titan-view">Titans</a>
     <a href="/training/simlab-view">SimLab</a>
     <a href="#filters">Filters</a>
     <a href="#insights">Counters</a>
@@ -554,7 +555,8 @@ function renderDevLinks() {
       <a href="/training/results?limit=0">All results (JSON)</a> ·
       <a href="/training/summary">Summary (JSON)</a> ·
       <a href="/training/simlab?limit=50">SimLab (JSON)</a> ·
-      <a href="/training/meta-view">Meta teams</a>
+      <a href="/training/meta-view">Meta teams</a> ·
+      <a href="/training/titan-view">Titan Arena (HWDaily)</a>
     </p>
   </details>`;
 }
