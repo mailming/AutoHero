@@ -1720,6 +1720,7 @@ function renderSimLabNav(active = 'list') {
     <a href="#filters">Filters</a>
     <a href="#results">Log</a>
     <a href="/training/meta-view">Meta</a>
+    <a href="/training/titan-view">Titans</a>
   </nav>`;
 }
 
@@ -2497,6 +2498,51 @@ tr.sim-try-best td { background: #1a2a40; }
         </table>
       </div>
     </section>
+  </div>
+</body>
+</html>`;
+}
+
+/**
+ * Static reference page for HWDaily titan defense presets (used by Titan Arena demo training).
+ */
+export function renderHwdailyTitanTeamsPage(teams = []) {
+    const rows = teams.map((team) => `
+      <tr>
+        <td><code>${escapeHtml(team.id)}</code></td>
+        <td>${escapeHtml(team.label)}</td>
+        <td><code>${escapeHtml((team.titans || []).join(', '))}</code></td>
+        <td>${escapeHtml((team.totems || []).join('+'))}</td>
+        <td>${escapeHtml(team.note || '')}</td>
+        <td>${escapeHtml(team.source || '')}</td>
+      </tr>`).join('');
+
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <title>Titan Arena — HWDaily defenses</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; background: #0f1419; color: #e7ecf3; }
+    .page { max-width: 1200px; margin: 0 auto; padding: 24px; }
+    h1 { font-size: 1.35rem; }
+    .muted { color: #9aa8b8; font-size: 0.9rem; }
+    nav a { color: #8ec5ff; margin-right: 12px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 16px; font-size: 0.85rem; }
+    th, td { border-bottom: 1px solid #2a3544; padding: 8px 10px; text-align: left; vertical-align: top; }
+    th { color: #8ec5ff; font-weight: 600; }
+    code { font-size: 0.8rem; }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <nav><a href="/training/view">Training</a><a href="/training/simlab-view">SimLab</a><a href="/training/meta-view">Meta</a><a href="/training/titan-view" aria-current="page">Titans</a></nav>
+    <h1>Titan Arena — HWDaily default defense list</h1>
+    <p class="muted">${teams.length} teams · sourced from <a href="https://hwdaily.win/titan-teams">hwdaily.win</a> · run demos in-game via menu <strong>Titans</strong></p>
+    <table>
+      <thead><tr><th>ID</th><th>Label</th><th>Titans</th><th>Totems</th><th>Notes</th><th>Page</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="6" class="muted">No teams</td></tr>'}</tbody>
+    </table>
   </div>
 </body>
 </html>`;

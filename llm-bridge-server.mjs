@@ -51,6 +51,7 @@ import {
     renderSimLabPage,
     renderSimLabDetailPage,
     renderMetaTeamsPage,
+    renderHwdailyTitanTeamsPage,
     parseHeroFilterParams,
 } from './training-view.mjs';
 import { ICONS_DIR, LOCAL_ICON_WEB_PATH } from './hero-icons.mjs';
@@ -451,6 +452,18 @@ const server = http.createServer(async (req, res) => {
                 maxAgeDays: Number.isFinite(maxAgeDays) && maxAgeDays > 0 ? maxAgeDays : 30,
             });
             return sendJson(res, 200, counters);
+        }
+
+        if (req.method === 'GET' && url.pathname === '/training/titan-view') {
+            let teams = [];
+            try {
+                const embedPath = path.join(process.cwd(), 'hwdaily-titan-teams.embed.json');
+                teams = JSON.parse(fs.readFileSync(embedPath, 'utf8'));
+            } catch (error) {
+                console.warn('[training/titan-view] embed load failed:', error.message);
+            }
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+            return res.end(renderHwdailyTitanTeamsPage(teams));
         }
 
         if (req.method === 'GET' && url.pathname === '/training/meta-view') {

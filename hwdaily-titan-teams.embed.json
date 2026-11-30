@@ -1,0 +1,722 @@
+[
+  {
+    "id": "hwd-0",
+    "label": "Meta \u00b7 E+L",
+    "titans": [
+      4023,
+      4043,
+      4024,
+      4022,
+      4040
+    ],
+    "note": "E+L is the best defense combo",
+    "totems": [
+      "Earth",
+      "Light"
+    ],
+    "source": "titan-teams"
+  },
+  {
+    "id": "hwd-1",
+    "label": "Meta \u00b7 F+L",
+    "titans": [
+      4012,
+      4042,
+      4013,
+      4043,
+      4010
+    ],
+    "note": "F+L is commonly seen as the best offense combo",
+    "totems": [
+      "Fire",
+      "Light"
+    ],
+    "source": "titan-teams"
+  },
+  {
+    "id": "hwd-2",
+    "label": "Meta \u00b7 W+L",
+    "titans": [
+      4044,
+      4003,
+      4043,
+      4004,
+      4001
+    ],
+    "note": "",
+    "totems": [
+      "Water",
+      "Light"
+    ],
+    "source": "titan-teams"
+  },
+  {
+    "id": "hwd-3",
+    "label": "Meta \u00b7 D+L",
+    "titans": [
+      4033,
+      4042,
+      4043,
+      4034,
+      4030
+    ],
+    "note": "the opponent will kill himself, full auto",
+    "totems": [
+      "Dark",
+      "Light"
+    ],
+    "source": "titan-teams"
+  },
+  {
+    "id": "hwd-4",
+    "label": "Meta",
+    "titans": [
+      4033,
+      4003,
+      4004,
+      4001,
+      4000
+    ],
+    "note": "or novatank with mairi",
+    "totems": [],
+    "source": "titan-teams"
+  },
+  {
+    "id": "hwd-5",
+    "label": "Meta",
+    "titans": [
+      4023,
+      4043,
+      4024,
+      4022,
+      4020
+    ],
+    "note": "",
+    "totems": [],
+    "source": "titan-teams"
+  },
+  {
+    "id": "hwd-6",
+    "label": "Meta",
+    "titans": [
+      4012,
+      4013,
+      4014,
+      4011,
+      4010
+    ],
+    "note": "",
+    "totems": [],
+    "source": "titan-teams"
+  },
+  {
+    "id": "hwd-7",
+    "label": "Water Teams \u00b7 5/5 \u00b7 W+L",
+    "titans": [
+      4044,
+      4003,
+      4043,
+      4004,
+      4001
+    ],
+    "note": "",
+    "totems": [
+      "Water",
+      "Light"
+    ],
+    "source": "water/teams"
+  },
+  {
+    "id": "hwd-8",
+    "label": "Water Teams \u00b7 4/5 \u00b7 W",
+    "titans": [
+      4003,
+      4002,
+      4004,
+      4001,
+      4000
+    ],
+    "note": "most popular defense for the cow gate of ice",
+    "totems": [
+      "Water"
+    ],
+    "source": "water/teams"
+  },
+  {
+    "id": "hwd-9",
+    "label": "Water Teams \u00b7 4/5 \u00b7 W+F",
+    "titans": [
+      4003,
+      4013,
+      4004,
+      4014,
+      4001
+    ],
+    "note": "can beat many earth+light on auto (not with Lumira)",
+    "totems": [
+      "Water",
+      "Fire"
+    ],
+    "source": "water/teams"
+  },
+  {
+    "id": "hwd-10",
+    "label": "Water Teams \u00b7 4/5 \u00b7 W+E",
+    "titans": [
+      4003,
+      4023,
+      4024,
+      4004,
+      4001
+    ],
+    "note": "another good defense, thanks to randomness",
+    "totems": [
+      "Water",
+      "Earth"
+    ],
+    "source": "water/teams"
+  },
+  {
+    "id": "hwd-11",
+    "label": "Water Teams \u00b7 4/5 \u00b7 D+W",
+    "titans": [
+      4033,
+      4003,
+      4004,
+      4032,
+      4030
+    ],
+    "note": "",
+    "totems": [
+      "Dark",
+      "Water"
+    ],
+    "source": "water/teams"
+  },
+  {
+    "id": "hwd-12",
+    "label": "Water Teams \u00b7 3/5",
+    "titans": [
+      4003,
+      4013,
+      4004,
+      4001,
+      4000
+    ],
+    "note": "",
+    "totems": [],
+    "source": "water/teams"
+  },
+  {
+    "id": "hwd-13",
+    "label": "Water Teams \u00b7 3/5",
+    "titans": [
+      4033,
+      4003,
+      4002,
+      4004,
+      4001
+    ],
+    "note": "",
+    "totems": [],
+    "source": "water/teams"
+  },
+  {
+    "id": "hwd-14",
+    "label": "Water Teams \u00b7 3/5 \u00b7 L+W",
+    "titans": [
+      4003,
+      4042,
+      4043,
+      4004,
+      4040
+    ],
+    "note": "",
+    "totems": [
+      "Light",
+      "Water"
+    ],
+    "source": "water/teams"
+  },
+  {
+    "id": "hwd-15",
+    "label": "Fire Teams \u00b7 5/5 \u00b7 F+L",
+    "titans": [
+      4012,
+      4042,
+      4013,
+      4043,
+      4010
+    ],
+    "note": "great offense team, especially when played manually",
+    "totems": [
+      "Fire",
+      "Light"
+    ],
+    "source": "fire/teams"
+  },
+  {
+    "id": "hwd-16",
+    "label": "Fire Teams \u00b7 5/5 \u00b7 F+L",
+    "titans": [
+      4012,
+      4042,
+      4013,
+      4043,
+      4010
+    ],
+    "note": "another popular variant",
+    "totems": [
+      "Fire",
+      "Light"
+    ],
+    "source": "fire/teams"
+  },
+  {
+    "id": "hwd-17",
+    "label": "Fire Teams \u00b7 4/5 \u00b7 D+F",
+    "titans": [
+      4033,
+      4013,
+      4014,
+      4032,
+      4030
+    ],
+    "note": "",
+    "totems": [
+      "Dark",
+      "Fire"
+    ],
+    "source": "fire/teams"
+  },
+  {
+    "id": "hwd-18",
+    "label": "Fire Teams \u00b7 3/5",
+    "titans": [
+      4033,
+      4013,
+      4043,
+      4014,
+      4010
+    ],
+    "note": "",
+    "totems": [],
+    "source": "fire/teams"
+  },
+  {
+    "id": "hwd-19",
+    "label": "Fire Teams \u00b7 4/5 \u00b7 W+F",
+    "titans": [
+      4003,
+      4013,
+      4004,
+      4014,
+      4001
+    ],
+    "note": "can beat many earth+light on auto (not with Lumira)",
+    "totems": [
+      "Water",
+      "Fire"
+    ],
+    "source": "fire/teams"
+  },
+  {
+    "id": "hwd-20",
+    "label": "Fire Teams \u00b7 4/5",
+    "titans": [
+      4012,
+      4013,
+      4014,
+      4011,
+      4010
+    ],
+    "note": "",
+    "totems": [],
+    "source": "fire/teams"
+  },
+  {
+    "id": "hwd-21",
+    "label": "Earth Teams \u00b7 5/5 \u00b7 E+L",
+    "titans": [
+      4023,
+      4043,
+      4024,
+      4022,
+      4040
+    ],
+    "note": "",
+    "totems": [
+      "Earth",
+      "Light"
+    ],
+    "source": "earth/teams"
+  },
+  {
+    "id": "hwd-22",
+    "label": "Earth Teams \u00b7 5/5 \u00b7 E+L",
+    "titans": [
+      4023,
+      4043,
+      4024,
+      4022,
+      4040
+    ],
+    "note": "variant seen in CoW, maybe ToE",
+    "totems": [
+      "Earth",
+      "Light"
+    ],
+    "source": "earth/teams"
+  },
+  {
+    "id": "hwd-23",
+    "label": "Earth Teams \u00b7 5/5 \u00b7 E+L",
+    "titans": [
+      4044,
+      4023,
+      4043,
+      4024,
+      4020
+    ],
+    "note": "",
+    "totems": [
+      "Earth",
+      "Light"
+    ],
+    "source": "earth/teams"
+  },
+  {
+    "id": "hwd-24",
+    "label": "Earth Teams \u00b7 5/5 \u00b7 E+L",
+    "titans": [
+      4044,
+      4023,
+      4043,
+      4024,
+      4022
+    ],
+    "note": "variant seen in CoW",
+    "totems": [
+      "Earth",
+      "Light"
+    ],
+    "source": "earth/teams"
+  },
+  {
+    "id": "hwd-25",
+    "label": "Earth Teams \u00b7 4/5",
+    "titans": [
+      4021,
+      4023,
+      4024,
+      4022,
+      4020
+    ],
+    "note": "",
+    "totems": [],
+    "source": "earth/teams"
+  },
+  {
+    "id": "hwd-26",
+    "label": "Earth Teams \u00b7 4/5",
+    "titans": [
+      4023,
+      4043,
+      4024,
+      4022,
+      4020
+    ],
+    "note": "",
+    "totems": [],
+    "source": "earth/teams"
+  },
+  {
+    "id": "hwd-27",
+    "label": "Earth Teams \u00b7 3/5 \u00b7 D+E",
+    "titans": [
+      4033,
+      4023,
+      4024,
+      4032,
+      4030
+    ],
+    "note": "",
+    "totems": [
+      "Dark",
+      "Earth"
+    ],
+    "source": "earth/teams"
+  },
+  {
+    "id": "hwd-28",
+    "label": "Earth Teams \u00b7 3/5 \u00b7 E+W",
+    "titans": [
+      4003,
+      4023,
+      4024,
+      4004,
+      4020
+    ],
+    "note": "",
+    "totems": [
+      "Earth",
+      "Water"
+    ],
+    "source": "earth/teams"
+  },
+  {
+    "id": "hwd-29",
+    "label": "Earth Teams \u00b7 3/5 \u00b7 E+F",
+    "titans": [
+      4023,
+      4013,
+      4024,
+      4014,
+      4020
+    ],
+    "note": "",
+    "totems": [
+      "Earth",
+      "Fire"
+    ],
+    "source": "earth/teams"
+  },
+  {
+    "id": "hwd-30",
+    "label": "Light Teams \u00b7 5/5 \u00b7 E+L",
+    "titans": [
+      4023,
+      4043,
+      4024,
+      4022,
+      4040
+    ],
+    "note": "",
+    "totems": [
+      "Earth",
+      "Light"
+    ],
+    "source": "light/teams"
+  },
+  {
+    "id": "hwd-31",
+    "label": "Light Teams \u00b7 5/5 \u00b7 E+L",
+    "titans": [
+      4044,
+      4023,
+      4043,
+      4024,
+      4020
+    ],
+    "note": "",
+    "totems": [
+      "Earth",
+      "Light"
+    ],
+    "source": "light/teams"
+  },
+  {
+    "id": "hwd-32",
+    "label": "Light Teams \u00b7 5/5 \u00b7 E+L",
+    "titans": [
+      4044,
+      4023,
+      4043,
+      4024,
+      4022
+    ],
+    "note": "variant for CoW defense",
+    "totems": [
+      "Earth",
+      "Light"
+    ],
+    "source": "light/teams"
+  },
+  {
+    "id": "hwd-33",
+    "label": "Light Teams \u00b7 5/5 \u00b7 D+L",
+    "titans": [
+      4033,
+      4042,
+      4043,
+      4034,
+      4030
+    ],
+    "note": "great fusion combo, full auto",
+    "totems": [
+      "Dark",
+      "Light"
+    ],
+    "source": "light/teams"
+  },
+  {
+    "id": "hwd-34",
+    "label": "Light Teams \u00b7 5/5 \u00b7 F+L",
+    "titans": [
+      4012,
+      4042,
+      4013,
+      4043,
+      4010
+    ],
+    "note": "great offense team, especially when played manually",
+    "totems": [
+      "Fire",
+      "Light"
+    ],
+    "source": "light/teams"
+  },
+  {
+    "id": "hwd-35",
+    "label": "Light Teams \u00b7 5/5 \u00b7 W+L",
+    "titans": [
+      4044,
+      4003,
+      4043,
+      4004,
+      4001
+    ],
+    "note": "",
+    "totems": [
+      "Water",
+      "Light"
+    ],
+    "source": "light/teams"
+  },
+  {
+    "id": "hwd-36",
+    "label": "Light Teams \u00b7 3/5 \u00b7 D+L",
+    "titans": [
+      4033,
+      4042,
+      4043,
+      4032,
+      4030
+    ],
+    "note": "good against fire+light",
+    "totems": [
+      "Dark",
+      "Light"
+    ],
+    "source": "light/teams"
+  },
+  {
+    "id": "hwd-37",
+    "label": "Light Teams \u00b7 3/5 \u00b7 L+D",
+    "titans": [
+      4033,
+      4042,
+      4043,
+      4032,
+      4040
+    ],
+    "note": "also good against fire+light",
+    "totems": [
+      "Light",
+      "Dark"
+    ],
+    "source": "light/teams"
+  },
+  {
+    "id": "hwd-38",
+    "label": "Dark Teams \u00b7 5/5 \u00b7 D+L",
+    "titans": [
+      4033,
+      4042,
+      4043,
+      4034,
+      4030
+    ],
+    "note": "great fusion combo, full auto",
+    "totems": [
+      "Dark",
+      "Light"
+    ],
+    "source": "dark/teams"
+  },
+  {
+    "id": "hwd-39",
+    "label": "Dark Teams \u00b7 4/5 \u00b7 D+F",
+    "titans": [
+      4033,
+      4013,
+      4014,
+      4032,
+      4030
+    ],
+    "note": "good offense, sometimes used on moon gate",
+    "totems": [
+      "Dark",
+      "Fire"
+    ],
+    "source": "dark/teams"
+  },
+  {
+    "id": "hwd-40",
+    "label": "Dark Teams \u00b7 4/5 \u00b7 D+W",
+    "titans": [
+      4033,
+      4003,
+      4004,
+      4032,
+      4030
+    ],
+    "note": "sometimes used on moon gate",
+    "totems": [
+      "Dark",
+      "Water"
+    ],
+    "source": "dark/teams"
+  },
+  {
+    "id": "hwd-41",
+    "label": "Dark Teams \u00b7 3/5 \u00b7 D+E",
+    "titans": [
+      4033,
+      4023,
+      4024,
+      4032,
+      4030
+    ],
+    "note": "sometimes used on moon gate",
+    "totems": [
+      "Dark",
+      "Earth"
+    ],
+    "source": "dark/teams"
+  },
+  {
+    "id": "hwd-42",
+    "label": "Dark Teams \u00b7 3/5 \u00b7 D+L",
+    "titans": [
+      4033,
+      4042,
+      4043,
+      4032,
+      4030
+    ],
+    "note": "good against fire+light",
+    "totems": [
+      "Dark",
+      "Light"
+    ],
+    "source": "dark/teams"
+  },
+  {
+    "id": "hwd-43",
+    "label": "Dark Teams \u00b7 3/5 \u00b7 L+D",
+    "titans": [
+      4033,
+      4042,
+      4043,
+      4032,
+      4040
+    ],
+    "note": "also good against fire+light",
+    "totems": [
+      "Light",
+      "Dark"
+    ],
+    "source": "dark/teams"
+  }
+]
