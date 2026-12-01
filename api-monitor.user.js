@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         API Monitor
 // @namespace    http://tampermonkey.net/
-// @version      3.9
+// @version      3.10
 // @description  Comprehensive API monitoring with integrated lib.data monitoring for web applications
 // @author       AutoHero Project
 // @match        *://hero-wars.com/*
@@ -24,7 +24,7 @@
         maxRequests: 1000,
         maxResponseSize: 1024 * 1024, // 1MB
         enableUI: true, // Enable UI for testing and debugging
-        uiCollapsed: true, // Start minimized so the game UI is not blocked
+        uiCollapsed: false, // false = full controls visible; use header "−" to minimize
         uiUpdateThrottleMs: 400,
         enableExport: true,
         enableFiltering: true,
@@ -518,13 +518,32 @@
         },
 
         setUiCollapsed: function(collapsed) {
-            CONFIG.uiCollapsed = collapsed;
+            CONFIG.uiCollapsed = !!collapsed;
+            try {
+                localStorage.setItem('apiMonitorUiCollapsed', CONFIG.uiCollapsed ? '1' : '0');
+            } catch (e) { /* ignore */ }
             const panel = document.getElementById('api-monitor-panel');
             const body = document.getElementById('api-monitor-panel-body');
+            const quick = document.getElementById('api-monitor-quick-actions');
             const toggle = document.getElementById('api-monitor-toggle');
-            if (body) body.style.display = collapsed ? 'none' : 'block';
-            if (toggle) toggle.textContent = collapsed ? '▶ API' : '▼ API';
-            if (panel) panel.style.opacity = collapsed ? '0.85' : '1';
+            if (body) body.style.display = CONFIG.uiCollapsed ? 'none' : 'block';
+            if (quick) quick.style.display = CONFIG.uiCollapsed ? 'flex' : 'none';
+            if (toggle) {
+                toggle.textContent = CONFIG.uiCollapsed ? '▶' : '▼';
+                toggle.title = CONFIG.uiCollapsed ? 'Expand API Monitor' : 'Minimize API Monitor';
+            }
+            if (panel) panel.style.opacity = CONFIG.uiCollapsed ? '0.92' : '1';
+            apiMonitor.updateUI();
+        },
+
+        showControls: function() {
+            apiMonitor.setUiCollapsed(false);
+            const panel = document.getElementById('api-monitor-panel');
+            if (panel) panel.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        },
+
+        toggleControls: function() {
+            apiMonitor.setUiCollapsed(!CONFIG.uiCollapsed);
         },
 
         // Update UI
@@ -539,8 +558,9 @@
             const summary = `Req ${apiMonitor.stats.totalRequests} · Resp ${apiMonitor.stats.totalResponses} · Err ${apiMonitor.stats.totalErrors} · ${runtime}s`;
 
             if (statsLine) statsLine.textContent = summary;
-            if (toggle && CONFIG.uiCollapsed) {
-                toggle.textContent = `▶ API (${apiMonitor.stats.totalRequests})`;
+            const title = document.getElementById('api-monitor-title');
+            if (title) {
+                title.textContent = `API Monitor (${apiMonitor.stats.totalRequests})`;
             }
         },
         
@@ -959,52 +979,92 @@ render();
         return btn;
     }
 
-    // Compact bottom-right panel — collapsed by default (does not cover game chrome)
+    function readUiCollapsedPreference() {
+        try {
+            const v = localStorage.getItem('apiMonitorUiCollapsed');
+            if (v === '1') return true;
+            if (v === '0') return false;
+        } catch (e) { /* ignore */ }
+        return CONFIG.uiCollapsed;
+    }
+
+    function makeQuickBtn(label, onClick) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = label;
+        btn.title = label;
+        btn.style.cssText = 'padding: 2px 6px; font-size: 10px; cursor: pointer; border: none; border-radius: 3px; background: #444; color: #fff;';
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            onClick();
+        });
+        return btn;
+    }
+
+    // Top-right panel; controls stay available (minimize via ▼, not hidden by default)
     function addUI() {
         if (!CONFIG.enableUI) return;
-        if (!document.body) {
+        const root = document.body || document.documentElement;
+        if (!root) {
             document.addEventListener('DOMContentLoaded', addUI, { once: true });
             return;
         }
         if (document.getElementById('api-monitor-panel')) return;
 
+        CONFIG.uiCollapsed = readUiCollapsedPreference();
+
         const panel = document.createElement('div');
         panel.id = 'api-monitor-panel';
         panel.style.cssText = `
             position: fixed;
-            bottom: 12px;
-            right: 12px;
-            z-index: 2147483000;
+            top: 10px;
+            right: 10px;
+            z-index: 2147483646;
             font-family: Arial, sans-serif;
             font-size: 11px;
-            max-width: 200px;
-            pointer-events: none;
+            width: 220px;
         `;
 
         const shell = document.createElement('div');
         shell.style.cssText = `
-            pointer-events: auto;
-            background: rgba(20, 20, 24, 0.92);
+            background: rgba(20, 20, 24, 0.94);
             color: #eee;
             border-radius: 8px;
-            box-shadow: 0 2px 12px rgba(0,0,0,0.35);
+            border: 1px solid #4caf50;
+            box-shadow: 0 2px 16px rgba(0,0,0,0.45);
             overflow: hidden;
         `;
 
         const header = document.createElement('div');
-        header.style.cssText = 'display: flex; align-items: center; gap: 6px; padding: 6px 8px; cursor: pointer; user-select: none;';
+        header.style.cssText = 'display: flex; align-items: center; gap: 4px; padding: 6px 8px; user-select: none; border-bottom: 1px solid #333;';
 
         const toggle = document.createElement('button');
         toggle.id = 'api-monitor-toggle';
         toggle.type = 'button';
-        toggle.style.cssText = 'flex: 1; text-align: left; background: transparent; border: none; color: #eee; cursor: pointer; font-size: 11px; padding: 0;';
-        toggle.textContent = '▶ API (0)';
+        toggle.style.cssText = 'background: #333; border: none; color: #eee; cursor: pointer; font-size: 10px; padding: 2px 6px; border-radius: 3px;';
+        toggle.textContent = '▼';
+        toggle.title = 'Minimize API Monitor';
         toggle.addEventListener('click', (e) => {
             e.stopPropagation();
-            apiMonitor.setUiCollapsed(!CONFIG.uiCollapsed);
+            apiMonitor.toggleControls();
         });
         header.appendChild(toggle);
+
+        const title = document.createElement('span');
+        title.id = 'api-monitor-title';
+        title.style.cssText = 'flex: 1; font-weight: bold; font-size: 11px;';
+        title.textContent = 'API Monitor (0)';
+        header.appendChild(title);
         shell.appendChild(header);
+
+        const quick = document.createElement('div');
+        quick.id = 'api-monitor-quick-actions';
+        quick.style.cssText = 'display: none; flex-wrap: wrap; gap: 4px; padding: 6px 8px; border-bottom: 1px solid #333;';
+        quick.appendChild(makeQuickBtn('Export', () => apiMonitor.exportData('json')));
+        quick.appendChild(makeQuickBtn('View', () => apiMonitor.showData()));
+        quick.appendChild(makeQuickBtn('Clear', () => apiMonitor.clearData()));
+        quick.appendChild(makeQuickBtn('Show panel', () => apiMonitor.showControls()));
+        shell.appendChild(quick);
 
         const body = document.createElement('div');
         body.id = 'api-monitor-panel-body';
@@ -1034,10 +1094,17 @@ render();
 
         shell.appendChild(body);
         panel.appendChild(shell);
-        document.body.appendChild(panel);
+        root.appendChild(panel);
 
         apiMonitor.setUiCollapsed(CONFIG.uiCollapsed);
         apiMonitor.updateUI();
+    }
+
+    function ensureUiAttached() {
+        if (!CONFIG.enableUI) return;
+        if (!document.getElementById('api-monitor-panel')) {
+            addUI();
+        }
     }
 
     // Initialize when DOM is ready
@@ -1048,8 +1115,10 @@ render();
     }
     
     // Console commands
-    console.log('🚀 API Monitor v3.9 loaded (page context, document-start)');
-    console.log('📊 Commands: window.apiMonitor.showData() | clearData() | exportData("json") | forceWriteLogs()');
+    setInterval(ensureUiAttached, 5000);
+
+    console.log('🚀 API Monitor v3.10 loaded (page context, document-start)');
+    console.log('📊 Commands: apiMonitor.showControls() | toggleControls() | showData() | exportData("json")');
     console.log(`📁 File logging: ${CONFIG.enableFileLogging ? 'ON' : 'OFF (use Export / Write Logs)'} | onlyGameApi: ${CONFIG.onlyGameApi}`);
     
     // Auto-save data periodically (localStorage — no GM grants / sandbox)
