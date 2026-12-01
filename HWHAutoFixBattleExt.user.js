@@ -3,7 +3,7 @@
 // @name:en			HWHAutoFixBattleExt
 // @name:ru			HWHAutoFixBattleExt
 // @namespace		HeroWarsHelper
-// @version			0.0.27
+// @version			0.0.28
 // @description		Extension for HeroWarsHelper script. Enables fixes for Asgard boss fights, Guild Wars, Worlds Collide, and Brawls
 // @description:en	Extension for HeroWarsHelper script. Enables fixes for Asgard boss fights, Guild Wars, Worlds Collide, and Brawls
 // @description:ru	Р Р°СЃС€РёСЂРµРЅРёРµ РґР»СЏ СЃРєСЂРёРїС‚Р° HeroWarsHelper. Р’РєР»СЋС‡Р°РµС‚ РёСЃРїСЂР°РІР»РµРЅРёРµ Р±РѕРµРІ РЅР° Р±РѕСЃСЃРµ РђСЃРіР°СЂРґР°, РІ Р’РѕР№РЅРµ Р“РёР»СЊРґРёР№, РЎС‚РѕР»РєРЅРѕРІРµРЅРёРё РњРёСЂРѕРІ Рё РџРѕС‚Р°СЃРѕРІРєР°С…
@@ -203,6 +203,13 @@
 			return { rs: [], lastProof: null, sawReseed: false };
 		}
 
+		function resetReseedSession(session) {
+			if (!session) return;
+			session.rs.length = 0;
+			session.lastProof = null;
+			session.sawReseed = false;
+		}
+
 		function resolveHwhEvents() {
 			return context.HWHFuncs?.Events || pageWindow.HWHFuncs?.Events || pageWindow.Events || null;
 		}
@@ -227,6 +234,8 @@
 
 		let autofixSeedSendDepth = 0;
 		let autofixSeedSendOriginal = null;
+		let autofixSendRequestDepth = 0;
+		let autofixSendRequestOriginal = null;
 		const autofixSeedCaptureSessions = new Set();
 
 		function installBattleSeedCapture(session) {
@@ -250,6 +259,51 @@
 				unsubs.push(() => {
 					EventsApi.off('checkChangeSend', onSend);
 					EventsApi.off('checkChangeResponse', onResponse);
+				});
+			}
+
+			const SendRequestFn = context.SendRequest ?? pageWindow.SendRequest;
+			if (typeof SendRequestFn === 'function') {
+				if (autofixSendRequestDepth === 0) {
+					autofixSendRequestOriginal = SendRequestFn;
+					const wrappedSendRequest = function autofixSendRequestWrap(json, callback, pr, isJson) {
+						let sawBattleSeedNext = false;
+						try {
+							const body = typeof json === 'string' ? JSON.parse(json) : json;
+							const calls = body?.calls;
+							if (Array.isArray(calls)) {
+								for (const call of calls) {
+									if (call?.name === 'battleSeed_next') {
+										sawBattleSeedNext = true;
+										for (const s of autofixSeedCaptureSessions) s.sawReseed = true;
+									}
+								}
+							}
+						} catch (_) { /* ignore */ }
+						const wrappedCb = function autofixSendRequestCb(apiResult, prArg) {
+							if (sawBattleSeedNext || [...autofixSeedCaptureSessions].some((s) => s.sawReseed)) {
+								try {
+									const parsed = typeof apiResult === 'string' ? JSON.parse(apiResult) : apiResult;
+									for (const s of autofixSeedCaptureSessions) {
+										absorbBattleSeedApiResult(s, parsed);
+									}
+								} catch (_) { /* ignore */ }
+							}
+							return callback(apiResult, prArg);
+						};
+						return autofixSendRequestOriginal.call(this, json, wrappedCb, pr, isJson);
+					};
+					context.SendRequest = wrappedSendRequest;
+					pageWindow.SendRequest = wrappedSendRequest;
+				}
+				autofixSendRequestDepth += 1;
+				unsubs.push(() => {
+					autofixSendRequestDepth = Math.max(0, autofixSendRequestDepth - 1);
+					if (autofixSendRequestDepth === 0 && autofixSendRequestOriginal) {
+						context.SendRequest = autofixSendRequestOriginal;
+						pageWindow.SendRequest = autofixSendRequestOriginal;
+						autofixSendRequestOriginal = null;
+					}
 				});
 			}
 
@@ -351,6 +405,8 @@
 		const MIN_TIMELINE_STEPS = 8;
 
 		class AutoFixBattle extends FixBattle {
+			_bestSubmittable = null;
+
 			constructor(battle, isTimeout, options = {}) {
 				super(battle, isTimeout);
 				// Never seed Calc with terminal loss progress (breaks re-sim); loss only used for baseline scoring.
@@ -455,6 +511,14 @@
 				if (this.bestResult) {
 					this.bestResult.calcAttempts = Number.isFinite(attempts) ? attempts : 0;
 				}
+				if (this._ultReseed && this._reseedSession) {
+					console.log(LOG_PREFIX, 'reseed capture summary', {
+						sessionRs: this._reseedSession.rs.length,
+						sessionProof: !!this._reseedSession.lastProof,
+						sawReseed: this._reseedSession.sawReseed,
+						hasBestSubmittable: !!this._bestSubmittable,
+					});
+				}
 				super.endFix();
 			}
 
@@ -469,6 +533,9 @@
 				if (typeof CalcBattle !== 'function') {
 					throw new Error('Calc unavailable');
 				}
+				if (this._ultReseed) {
+					resetReseedSession(this._reseedSession);
+				}
 				const timeoutMs = this._ultReseed ? 120000 : 90000;
 				const calcPromise = CalcBattle(this.battle);
 				const raw = await Promise.race([
@@ -481,7 +548,18 @@
 					raw.battleData = this.battle;
 				}
 				if (!this._ultReseed) return raw;
-				return attachUltReseedToProgress(this.battle, raw, this._reseedSession);
+				const attached = attachUltReseedToProgress(this.battle, raw, this._reseedSession);
+				const wave = attached.progress?.[0];
+				if (this.count === 1 || this.count % 15 === 0) {
+					console.log(LOG_PREFIX, 'reseed calc snapshot', {
+						try: this.count,
+						sessionRs: this._reseedSession?.rs?.length ?? 0,
+						sessionProof: !!this._reseedSession?.lastProof,
+						calcRs: wave?.rs?.length ?? 0,
+						calcProof: !!wave?.proof,
+					});
+				}
+				return attached;
 			}
 
 			isEndLoop() {
@@ -781,14 +859,16 @@
 
 			recordWinBest() {
 				const stars = this.lastBattleResult?.stars ?? 100;
+				const progress = this.cloneProgressForBest(this.lastBattleProgress);
 				this.bestResult = {
 					count: this.count,
 					timer: this.lastTimer,
 					value: Math.max(stars, this.bestResult?.value ?? -Infinity),
 					result: structuredClone(this.lastBattleResult),
-					progress: this.cloneProgressForBest(this.lastBattleProgress),
+					progress,
 					battleTimer: this.lastResult?.battleTimer,
 				};
+				this.maybeRecordSubmittable(Math.max(stars, 100), progress);
 			}
 
 			checkResult() {
@@ -805,15 +885,32 @@
 
 				if (state > this.bestResult.value) {
 					if (!(this.isNoMakeWin && this.lastBattleResult.win)) {
+						const progress = this.cloneProgressForBest(this.lastBattleProgress);
 						this.bestResult = {
 							count: this.count,
 							timer: this.lastTimer,
 							value: state,
 							result: structuredClone(this.lastBattleResult),
-							progress: this.cloneProgressForBest(this.lastBattleProgress),
+							progress,
 							battleTimer: this.lastResult.battleTimer,
 						};
+						this.maybeRecordSubmittable(state, progress);
 					}
+				}
+			}
+
+			maybeRecordSubmittable(score, progress) {
+				if (!this._ultReseed || !progress) return;
+				if (!canPatchEndBattle(this.battle, progress)) return;
+				const value = this.lastBattleResult?.win ? Math.max(score, 100) : score;
+				if (!this._bestSubmittable || value > this._bestSubmittable.value) {
+					this._bestSubmittable = {
+						count: this.count,
+						timer: this.lastTimer,
+						value,
+						result: structuredClone(this.lastBattleResult),
+						progress: structuredClone(progress),
+					};
 				}
 			}
 		}
@@ -905,6 +1002,7 @@
 					const bFix = new BestOrWinAutoFixBattle(cloneBattle, true, fixOpts);
 					const salvageUntil = Date.now() + salvageMs;
 					const result = await bFix.start(salvageUntil, salvageMax);
+					const patchBundle = bFix._bestSubmittable ?? result;
 					const baseline = bFix._initialBaseline ?? -Infinity;
 					const improved = !!(
 						result.result?.win
@@ -913,6 +1011,7 @@
 							&& result.value > baseline)
 					);
 					const calcAttempts = result.calcAttempts ?? result.maxCount;
+					const submittable = canPatchEndBattle(cloneBattle, patchBundle.progress);
 					console.log(LOG_PREFIX, 'salvage finished', {
 						improved,
 						win: !!result.result?.win,
@@ -921,26 +1020,40 @@
 						calcAttempts,
 						calcBudget: salvageMax,
 						bestAtTry: result.count,
-						submittable: canPatchEndBattle(cloneBattle, result.progress),
+						submittable,
+						hasSubmittableBundle: !!bFix._bestSubmittable,
 					});
 					if (improved) {
-						if (canPatchEndBattle(cloneBattle, result.progress)) {
-							call.args.result = result.result;
-							call.args.progress = result.progress;
+						if (submittable) {
+							call.args.result = patchBundle.result;
+							call.args.progress = patchBundle.progress;
 							request._isChangeRequest = true;
 							console.log(LOG_PREFIX, 'patched endBattle', call.name, ultLive ? '(ult-reseed ok)' : '');
 							setProgress(
-								result.result?.win
+								patchBundle.result?.win
 									? `${I18N('AUTO_FIX_CHECKBOX')}: win salvaged — submitting`
 									: `${I18N('AUTO_FIX_CHECKBOX')}: better result — submitting`,
 								unattended,
 							);
-						} else {
+						} else if (ultLive) {
+							const delta = (result.value - baseline).toFixed(1);
+							const input = result.progress?.[0]?.attackers?.input;
+							const ultHint =
+								Array.isArray(input) && input.length >= 6
+									? ` Best offline ult: index ${input[4]}, t=${Number(input[5]).toFixed(2)}s (try ${result.count}).`
+									: '';
 							console.warn(
 								LOG_PREFIX,
-								'ultReseed: local improvement but rs/proof missing — endBattle not patched (try playing fight once in-client)',
+								'ultReseed: offline improvement without server rs/proof — keeping manual loss',
+								{ delta, value: result.value, baseline },
 							);
-							setProgress(`${I18N('AUTO_FIX_CHECKBOX')}: no valid reseed proof for submit`, unattended);
+							setProgress(
+								`${I18N('AUTO_FIX_CHECKBOX')}: +${delta}% offline (no server proof) — keeping manual loss.${ultHint}`,
+								unattended,
+							);
+						} else {
+							console.warn(LOG_PREFIX, 'local improvement but progress not submittable');
+							setProgress(`${I18N('AUTO_FIX_CHECKBOX')}: no valid progress for submit`, unattended);
 						}
 					} else {
 						console.log(LOG_PREFIX, 'salvage found no improvement');
