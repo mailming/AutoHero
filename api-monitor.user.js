@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         API Monitor
 // @namespace    http://tampermonkey.net/
-// @version      3.11
+// @version      3.12
 // @description  Comprehensive API monitoring with integrated lib.data monitoring for web applications
 // @author       AutoHero Project
 // @match        *://hero-wars.com/*
@@ -65,13 +65,46 @@
         }
     }
 
-    // Noise APIs to skip entirely (e.g. client telemetry)
+    // Noise API method names stripped from batched requests/responses (telemetry, etc.)
     const IGNORED_API_CALLS = new Set(['stashClient']);
 
-    function isIgnoredApiBody(body) {
+    function callNamesFromBody(body) {
+        if (!body || !Array.isArray(body.calls)) return '';
+        return body.calls.map(c => c && c.name).filter(Boolean).join(', ');
+    }
+
+    /** Remove ignored calls from request body; returns null if nothing left to record. */
+    function filterRequestBody(body) {
         const parsed = typeof body === 'object' && body !== null ? body : safeParseBody(body);
-        if (!parsed || !Array.isArray(parsed.calls) || parsed.calls.length === 0) return false;
-        return parsed.calls.every(c => c && IGNORED_API_CALLS.has(c.name));
+        if (!parsed || !Array.isArray(parsed.calls)) {
+            return { body: parsed, removedIdents: new Set() };
+        }
+        const removedIdents = new Set();
+        const calls = parsed.calls.filter(c => {
+            if (!c || !c.name) return !!c;
+            if (IGNORED_API_CALLS.has(c.name)) {
+                if (c.ident != null && c.ident !== '') removedIdents.add(String(c.ident));
+                return false;
+            }
+            return true;
+        });
+        if (calls.length === 0) return { body: null, removedIdents };
+        if (calls.length === parsed.calls.length) {
+            return { body: parsed, removedIdents };
+        }
+        return { body: Object.assign({}, parsed, { calls }), removedIdents };
+    }
+
+    /** Drop response results whose ident matched a stripped request call. */
+    function filterResponseBody(responseBody, removedIdents) {
+        if (!responseBody || !removedIdents || removedIdents.size === 0) return responseBody;
+        const parsed = typeof responseBody === 'object' && responseBody !== null
+            ? responseBody
+            : safeParseBody(responseBody);
+        if (!parsed || !Array.isArray(parsed.results)) return responseBody;
+        const results = parsed.results.filter(r => r && !removedIdents.has(String(r.ident)));
+        if (results.length === parsed.results.length) return responseBody;
+        return Object.assign({}, parsed, { results });
     }
 
     function safeParseBody(data) {
@@ -155,7 +188,9 @@
             apiMonitor.stats.totalResponses++;
             
             if (CONFIG.logLevel === 'all' || CONFIG.logLevel === 'responses') {
-                console.log('🟢 API_RESPONSE:', resp.status, resp.statusText, 'reqId=', resp.requestId);
+                const req = apiMonitor.requests.find(r => r.id === resp.requestId);
+                const names = callNamesFromBody(req && req.body);
+                console.log('🟢 API_RESPONSE:', resp.status, resp.statusText, names || '', 'reqId=', resp.requestId);
             }
             
             // Add to pending logs for file writing
@@ -195,12 +230,36 @@
             apiMonitor.scheduleUIUpdate();
         },
         
+        // Pair each captured request with its response (and error, if any)
+        buildExchanges: function() {
+            return apiMonitor.requests.map(req => {
+                const response = apiMonitor.responses.find(r => r.requestId === req.id);
+                const error = apiMonitor.errors.find(e => e.requestId === req.id);
+                return {
+                    id: req.id,
+                    timestamp: req.timestamp,
+                    type: req.type,
+                    method: req.method,
+                    url: req.url,
+                    headers: req.headers,
+                    request: req.body,
+                    response: response ? response.body : null,
+                    responseStatus: response ? response.status : null,
+                    responseStatusText: response ? response.statusText : null,
+                    responseHeaders: response ? response.headers : null,
+                    responseTimestamp: response ? response.timestamp : null,
+                    error: error ? error.error : null
+                };
+            });
+        },
+
         // Get all data
         getAllData: function() {
             return {
                 requests: apiMonitor.requests,
                 responses: apiMonitor.responses,
                 errors: apiMonitor.errors,
+                exchanges: apiMonitor.buildExchanges(),
                 stats: apiMonitor.stats,
                 timestamp: new Date().toISOString(),
                 url: window.location.href
@@ -560,7 +619,7 @@
             if (statsLine) statsLine.textContent = summary;
             const title = document.getElementById('api-monitor-title');
             if (title) {
-                title.textContent = `API Monitor (${apiMonitor.stats.totalRequests})`;
+                title.textContent = `API Monitor (${apiMonitor.stats.totalRequests}↔${apiMonitor.stats.totalResponses})`;
             }
         },
         
@@ -599,7 +658,7 @@
             const rt = Math.round((Date.now() - data.stats.startTime) / 1000);
             const title = document.createElement('span');
             title.style.cssText = 'flex:1;font-weight:bold;';
-            title.textContent = `Captured ${data.requests.length} requests · ${rt}s`;
+            title.textContent = `Captured ${data.requests.length} API calls · ${data.responses.length} responses · ${rt}s`;
             toolbar.appendChild(title);
 
             const mkToolBtn = (label, onClick) => {
@@ -641,21 +700,31 @@
                 scroll.appendChild(box);
             };
 
-            data.requests.forEach((req) => {
-                const names = (req.body && req.body.calls)
-                    ? req.body.calls.map((c) => c.name).join(', ')
-                    : '';
-                const head = req.method + ' ' + req.url + (names ? ' (' + names + ')' : '');
-                addEntry('req', head, req);
+            const exchanges = data.exchanges || apiMonitor.buildExchanges();
+            exchanges.forEach((ex) => {
+                const names = callNamesFromBody(ex.request);
+                const status = ex.responseStatus != null
+                    ? `${ex.responseStatus} ${ex.responseStatusText || ''}`.trim()
+                    : (ex.error ? 'ERROR' : 'pending');
+                const head = `${ex.method} ${ex.url} · ${status}` + (names ? ` (${names})` : '');
+                addEntry('req', head, {
+                    request: ex.request,
+                    response: ex.response,
+                    responseStatus: ex.responseStatus,
+                    error: ex.error,
+                    headers: ex.headers,
+                    id: ex.id,
+                    timestamp: ex.timestamp
+                });
             });
 
-            data.responses.forEach((resp) => {
-                addEntry('resp', `${resp.status} ${resp.statusText || ''} (req ${resp.requestId})`, resp);
-            });
-
-            data.errors.forEach((err) => {
-                addEntry('err', 'Error (req ' + err.requestId + ')', err);
-            });
+            if (data.errors.length) {
+                const pairedIds = new Set(exchanges.map(ex => ex.id));
+                data.errors.forEach((err) => {
+                    if (pairedIds.has(err.requestId)) return;
+                    addEntry('err', 'Error (req ' + err.requestId + ')', err);
+                });
+            }
 
             card.appendChild(scroll);
             overlay.appendChild(card);
@@ -820,20 +889,23 @@
         let capture = shouldCaptureUrl(url);
         const requestId = Date.now() + Math.random();
 
+        let removedIdents = new Set();
         if (capture) {
-            const request = {
-                id: requestId,
-                type: 'fetch',
-                url: url,
-                method: init.method || (args[0] && args[0].method) || 'GET',
-                headers: init.headers || {},
-                body: safeParseBody(init.body),
-                timestamp: new Date().toISOString()
-            };
-            if (isIgnoredApiBody(request.body)) {
+            const rawBody = safeParseBody(init.body);
+            const filtered = filterRequestBody(rawBody);
+            removedIdents = filtered.removedIdents;
+            if (!filtered.body) {
                 capture = false;
             } else {
-                apiMonitor.addRequest(request);
+                apiMonitor.addRequest({
+                    id: requestId,
+                    type: 'fetch',
+                    url: url,
+                    method: init.method || (args[0] && args[0].method) || 'GET',
+                    headers: init.headers || {},
+                    body: filtered.body,
+                    timestamp: new Date().toISOString()
+                });
             }
         }
 
@@ -872,6 +944,8 @@
             } catch (e) {
                 responseBody = `Unable to read response body: ${e.message}`;
             }
+
+            responseBody = filterResponseBody(responseBody, removedIdents);
 
             apiMonitor.addResponse({
                 requestId: requestId,
@@ -920,8 +994,9 @@
     XMLHttpRequest.prototype.send = function(data) {
         const meta = this._apiMonitor;
         if (meta && meta.capture) {
-            const body = safeParseBody(data);
-            if (isIgnoredApiBody(body)) {
+            const filtered = filterRequestBody(safeParseBody(data));
+            meta.removedIdents = filtered.removedIdents;
+            if (!filtered.body) {
                 meta.capture = false;
                 return originalXHRSend.apply(this, [data]);
             }
@@ -932,10 +1007,11 @@
                 method: meta.method,
                 url: meta.url,
                 headers: meta.headers,
-                body: body,
+                body: filtered.body,
                 timestamp: new Date().toISOString()
             });
 
+            const removedIdents = meta.removedIdents;
             this.addEventListener('load', function() {
                 let responseBody;
                 try {
@@ -978,6 +1054,8 @@
                         });
                     }
                 } catch (e) { /* ignore */ }
+
+                responseBody = filterResponseBody(responseBody, removedIdents);
 
                 apiMonitor.addResponse({
                     requestId: meta.id,
@@ -1160,7 +1238,7 @@
     // Console commands
     setInterval(ensureUiAttached, 5000);
 
-    console.log('🚀 API Monitor v3.11 loaded (page context, document-start)');
+    console.log('🚀 API Monitor v3.12 loaded (page context, document-start)');
     console.log('📊 Commands: apiMonitor.showControls() | toggleControls() | showData() | exportData("json")');
     console.log(`📁 File logging: ${CONFIG.enableFileLogging ? 'ON' : 'OFF (use Export / Write Logs)'} | onlyGameApi: ${CONFIG.onlyGameApi}`);
     
