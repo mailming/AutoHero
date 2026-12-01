@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.65
+// @version      3.5.67
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -15,7 +15,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.65";
+    const EXTENSION_VERSION = "3.5.67";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -171,6 +171,179 @@
                 reject(e);
             }
         }), ms, `BattleCalc timed out after ${ms}ms`);
+    }
+
+    function normalizeUint32Seed(value) {
+        if (value == null) return null;
+        if (typeof value !== 'number' && typeof value !== 'string') return null;
+        const text = typeof value === 'string' ? value.trim() : '';
+        if (typeof value === 'string' && !/^-?\d+$/.test(text)) return null;
+        const seed = typeof value === 'string' ? Number(text) : Number(value);
+        if (!Number.isFinite(seed)) return null;
+        if (seed < 0) return seed + 4294967296;
+        return seed;
+    }
+
+    function hasUltReseed(battle) {
+        return !!(battle?.effects?.ultReseed);
+    }
+
+    function resolveBattleCalcFn(fallback) {
+        return window.BattleCalc || fallback;
+    }
+
+    function getLiveBattleProgressVersion(battle, progressEntry) {
+        if (progressEntry?.v != null) return progressEntry.v;
+        try {
+            const typeKey = String(battle?.type || 'titan_arena');
+            const cfg = window.lib?.data?.battleConfig?.[typeKey]?.config
+                || (typeof window.lib?.getData === 'function'
+                    ? window.lib.getData('battleConfig')?.[typeKey]?.config
+                    : null);
+            const fromLib = cfg?.battleVersion ?? cfg?.version;
+            if (fromLib != null) return Number(fromLib);
+        } catch (_) { /* ignore */ }
+        return 303;
+    }
+
+    function createBattleSeedCaptureSession() {
+        return { rs: [], lastProof: null, sawReseed: false };
+    }
+
+    function installBattleSeedCapture(session) {
+        const Events = window.Events;
+        if (!Events?.on) {
+            console.warn('[ToE] Events API unavailable — cannot capture battleSeed_next during calc');
+            return () => {};
+        }
+
+        const onSend = async (_xhr, call) => {
+            if (call?.name === 'battleSeed_next') {
+                session.sawReseed = true;
+            }
+        };
+        const onResponse = async (_xhr, call) => {
+            if (call?.name !== 'battleSeed_next') return;
+            const resp = call.result?.response;
+            if (!resp) return;
+            const seed = normalizeUint32Seed(resp.seed);
+            if (seed != null) {
+                session.rs.push(seed);
+                console.log(`[ToE] battleSeed_next accepted — seed ${seed} (reseed #${session.rs.length})`);
+            }
+            if (resp.issueProof) {
+                session.lastProof = structuredClone(resp.issueProof);
+            }
+        };
+
+        Events.on('checkChangeSend', onSend);
+        Events.on('checkChangeResponse', onResponse);
+
+        return () => {
+            Events.off('checkChangeSend', onSend);
+            Events.off('checkChangeResponse', onResponse);
+        };
+    }
+
+    const TOE_DEFAULT_ATTACKER_INPUT = ['auto', 0, 0, 'auto', 0, 0];
+    /** Canonical minimal ult-reseed capture: fixtures/titan-arena-ult-reseed-simple.json (1× battleSeed_next). */
+    function shapeToeLiveProgressWave(wave, battle, session) {
+        const shaped = { ...wave };
+        const startSeed = normalizeUint32Seed(battle?.seed ?? shaped.seed);
+        if (startSeed != null) shaped.seed = startSeed;
+        shaped.v = getLiveBattleProgressVersion(battle, shaped);
+        shaped.b = shaped.b ?? 0;
+
+        const calcRs = Array.isArray(shaped.rs) ? shaped.rs.map((s) => normalizeUint32Seed(s) ?? s) : [];
+        const sessionRs = session?.rs?.map((s) => normalizeUint32Seed(s) ?? s) ?? [];
+        const rs = calcRs.length ? calcRs : sessionRs;
+        if (rs.length) shaped.rs = rs;
+
+        const proof = shaped.proof || session?.lastProof;
+        if (proof) {
+            shaped.proof = structuredClone(proof);
+            if (shaped.proof.rejectedCount == null) shaped.proof.rejectedCount = 0;
+        }
+
+        const atk = shaped.attackers && typeof shaped.attackers === 'object' ? { ...shaped.attackers } : {};
+        atk.input = Array.isArray(atk.input) && atk.input.length ? atk.input : [...TOE_DEFAULT_ATTACKER_INPUT];
+        atk.heroes = atk.heroes && typeof atk.heroes === 'object' && !Array.isArray(atk.heroes) ? atk.heroes : {};
+        shaped.attackers = atk;
+
+        const def = shaped.defenders && typeof shaped.defenders === 'object' ? { ...shaped.defenders } : {};
+        def.input = Array.isArray(def.input) ? def.input : [];
+        const defHeroes = def.heroes;
+        const defEmpty = defHeroes == null
+            || (Array.isArray(defHeroes) && defHeroes.length === 0)
+            || (typeof defHeroes === 'object' && !Array.isArray(defHeroes) && Object.keys(defHeroes).length === 0);
+        def.heroes = defEmpty ? {} : defHeroes;
+        shaped.defenders = def;
+
+        return shaped;
+    }
+
+    function attachUltReseedToProgress(sourceBattle, calcResult, session) {
+        if (!hasUltReseed(sourceBattle) || !calcResult) return calcResult;
+        const progress = Array.isArray(calcResult.progress) ? calcResult.progress.slice() : [];
+        if (!progress.length) {
+            console.warn('[ToE] ultReseed battle: BattleCalc returned no progress');
+            return calcResult;
+        }
+        const wave = shapeToeLiveProgressWave(progress[0], sourceBattle, session);
+        progress[0] = wave;
+        if (!(wave.rs?.length && wave.proof)) {
+            console.warn(
+                '[ToE] ultReseed battle missing rs/proof after calc'
+                    + (session?.sawReseed ? ' (battleSeed_next seen but incomplete)' : ' (no battleSeed_next during calc)'),
+            );
+        } else {
+            console.log('[ToE] ult-reseed progress ready —', wave.rs.length, 'seed(s), proof reseedIndex', wave.proof.reseedIndex);
+        }
+        return { ...calcResult, progress };
+    }
+
+    function finalizeToeEndBattleArgs(battleData, resultBattle) {
+        const result = resultBattle?.result;
+        let progress = Array.isArray(resultBattle?.progress) ? resultBattle.progress.slice() : [];
+        if (hasUltReseed(battleData) && progress[0]) {
+            progress = [...progress];
+            progress[0] = shapeToeLiveProgressWave(progress[0], battleData, null);
+        }
+        const rivalId = String(battleData?.typeId ?? '');
+        return { result, progress, rivalId };
+    }
+
+    /**
+     * Titan Arena live fights: run BattleCalc while capturing battleSeed_next (ult reseed protocol).
+     * Random-seed previews strip ultReseed — only valid for offline win-chance estimates.
+     */
+    async function runToeBattleCalc(battleCalcFallback, battleData, options = {}) {
+        const {
+            battleType = 'get_titanClanPvp',
+            randomizeSeed = false,
+            timeoutMs,
+        } = options;
+        const battleCalcFn = resolveBattleCalcFn(battleCalcFallback);
+        let battle = structuredClone(battleData);
+        if (randomizeSeed) {
+            battle.seed = Math.floor(Date.now() / 1000) + Math.floor(Math.random() * 1000);
+            if (battle.effects?.ultReseed) {
+                delete battle.effects.ultReseed;
+            }
+        }
+        if (!hasUltReseed(battle)) {
+            return runBattleCalc(battleCalcFn, battle, battleType, timeoutMs);
+        }
+
+        const session = createBattleSeedCaptureSession();
+        const uninstall = installBattleSeedCapture(session);
+        const reseedTimeout = timeoutMs ?? Math.max(getBattleCalcTimeoutMs(), 120000);
+        try {
+            const result = await runBattleCalc(battleCalcFn, battle, battleType, reseedTimeout);
+            return attachUltReseedToProgress(battleData, result, session);
+        } finally {
+            uninstall();
+        }
     }
 
     async function getQuestData(forceRefresh = false) {
@@ -2781,7 +2954,7 @@
         WIN_RATE_THRESHOLD: 89,
         SIMULATION_COUNT: 10,
         BATTLE_VERSION: 296,       // Arena demo endBattle
-        TITAN_BATTLE_VERSION: 298, // Titan demo endBattle
+        TITAN_BATTLE_VERSION: 303, // Titan live/demo progress v (ult reseed era)
         DELAY_BETWEEN_BATTLES: 1000,
         // Fallback GW map when lib.data.clanWar missing (4=Bridge; 7/8/9 unlock Citadel).
         GUILD_WAR_FORTIFICATION_FALLBACK: {
@@ -7579,6 +7752,7 @@
             if (isHwhAutoFixEnabled()) {
                 console.log('[ToE] HWH AutoFix on — losses on titanArenaEndBattle will be salvaged');
             }
+            console.log('[ToE] Live ult-reseed battles use battleSeed_next during BattleCalc (progress v', CONSTANTS.TITAN_BATTLE_VERSION, '+)');
 
             checkTier(titanArena);
         }
@@ -7683,6 +7857,12 @@
             }
             if (attempts > 0) {
                 attempts--;
+                if (hasUltReseed(battlesInfo)) {
+                    const rival = battlesInfo.typeId ?? currentRival;
+                    console.log('[ToE] ultReseed — new start instead of local recalc, attempts left', attempts);
+                    titanArenaStartBattle(rival);
+                    return;
+                }
                 calcBattleResult(battlesInfo).then(resultCalcBattle);
                 return;
             }
@@ -7705,22 +7885,21 @@
                         progress = salvaged.progress;
                     }
                 }
-                titanArenaEndBattle({
-                    progress,
-                    result,
-                    rivalId: battleData?.typeId,
-                });
+                const endArgs = finalizeToeEndBattleArgs(battleData, { progress, result });
+                if (!endArgs.rivalId) {
+                    endArgs.rivalId = String(currentRival);
+                }
+                titanArenaEndBattle(endArgs);
                 return;
             }
             titanArenaStartBattle(resultBattle.battleData.typeId);
         }
 
         function getBattleInfo(battle, isRandSeed) {
-            battle = structuredClone(battle);
-            if (isRandSeed) {
-                battle.seed = Math.floor(Date.now() / 1000) + random(0, 1e3);
-            }
-            return runBattleCalc(BattleCalc, battle, 'get_titanClanPvp');
+            return runToeBattleCalc(BattleCalc, battle, {
+                battleType: 'get_titanClanPvp',
+                randomizeSeed: !!isRandSeed,
+            });
         }
 
         function preCalcBattle(battle) {
@@ -7840,7 +8019,7 @@
         }
 
         function calcBattleResult(battleData) {
-            return runBattleCalc(BattleCalc, battleData, 'get_titanClanPvp');
+            return runToeBattleCalc(BattleCalc, battleData, { battleType: 'get_titanClanPvp' });
         }
 
         function titanArenaEndRaid(results) {

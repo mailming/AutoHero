@@ -979,38 +979,105 @@ Send(JSON.stringify({
 
 #### titanArenaStartBattle
 
-Start a titan arena battle.
+Start a Tournament of Elements (Titan Arena) attack against a rival.
+
+**Captures (2026-12-01):** Full fight with two reseeds: `api-monitor-1796096816789.json` (batched `stashClient`, `ident: "group_1_body"`). Minimal fight with **one** reseed: `api-monitor-1796097387888.json` (three calls only, all `ident: "body"`).
 
 **Request:**
 ```javascript
-Send(JSON.stringify({
+Send({
   calls: [{
     name: "titanArenaStartBattle",
     args: {
-      rivalId: userId
+      rivalId: "24818334",           // string rival user id
+      titans: [4033, 4031, 4034, 4032, 4030]  // 5 titan ids (attack team)
     },
-    ident: "body"
+    context: { actionTs: 71550 },
+    ident: "group_1_body"
   }]
-}))
+})
 ```
+
+| Arg | Type | Description |
+|-----|------|-------------|
+| `rivalId` | string | Target player id from the arena list |
+| `titans` | number[] | Five titan ids for the attack team |
+
+**Response** (`result.response`):
+
+- `battle` — full titan battle payload: `attackers` (object keyed by titan id), `defenders` (array of one team object), `seed`, `startTime`, `type: "titan_arena"`, `typeId` (rival id).
+- `effects.ultReseed` — **required for live RNG** when present (see [BATTLE_SIMULATION_API_DOCUMENTATION.md — Live battle execution (ult reseed)](BATTLE_SIMULATION_API_DOCUMENTATION.md#live-battle-execution-ult-reseed)). Session fields: `battleId`, `userId`, `battleType`, `typeId`, `startedAt`, `reseedInterval`, `expiresAt`, `keyVersion`, `signature`.
+
+Captured start: `seed: 294653476`, `reseedInterval: 5`, `expiresAt = startedAt + 300`.
+
+#### battleSeed_next (during Titan Arena fight)
+
+Not a Titan Arena–named method, but required **during** the fight when `effects.ultReseed` is set. Called once per ult reseed (capture: two calls for ults on titans `4030` @ 14.20s and `4031` @ 19.39s).
+
+Full request/response fields: [BATTLE_SIMULATION_API_DOCUMENTATION.md — `battleSeed_next`](BATTLE_SIMULATION_API_DOCUMENTATION.md#battleseed_next).
 
 #### titanArenaEndBattle
 
-End a titan arena battle.
+Submit the local battle result after simulation. When the start response included `ultReseed`, the progress snapshot must include `rs` (reseed seeds from `battleSeed_next`) and `proof` (final `issueProof`).
 
-**Request:**
+**Capture request** (win, 2 stars, `v: 303`):
 ```javascript
-Send(JSON.stringify({
+Send({
   calls: [{
     name: "titanArenaEndBattle",
     args: {
-      result: {},
-      progress: {}
+      result: { win: true, stars: 2 },
+      progress: [{
+        v: 303,
+        b: 0,
+        seed: 294653476,
+        attackers: {
+          input: ["auto", 0, 0, "auto", 0, 0],
+          heroes: {
+            "4030": { hp: 8668521, energy: 500, isDead: false },
+            "4031": { hp: 6384150, energy: 515, isDead: false },
+            "4033": { hp: 11714258, energy: 800, isDead: false },
+            "4034": {
+              hp: 9247796, energy: 645, isDead: false,
+              extra: { titanSummonerStartEnergy: 1 }
+            }
+          }
+        },
+        defenders: { input: [], heroes: {} },
+        rs: [225824634, 737066444],
+        proof: {
+          battleId: "24220f18567e89f6b18f89878174414f",
+          reseedIndex: 2,
+          ultTime: 19.39,
+          historyHash: "1081ed9319751ce3ce1e359acd44fc59b3dc631b5e55d5584f161bdc14633138",
+          rejectedCount: 0,
+          signature: "ce65f5bc18bdcf778427013f481d784ad360396a784b9ad15ad9fa5f0aea57b9"
+        }
+      }],
+      rivalId: "24818334"
     },
-    ident: "body"
+    context: { actionTs: 77433 },
+    ident: "group_1_body"
   }]
-}))
+})
 ```
+
+| Arg | Description |
+|-----|-------------|
+| `result.win` / `result.stars` | Outcome from local sim |
+| `progress[0].seed` | Initial `battle.seed` from start (uint32; capture used positive value) |
+| `progress[0].rs` | Ordered `seed` values from each `battleSeed_next` response |
+| `progress[0].proof` | Last `issueProof` from `battleSeed_next` |
+| `rivalId` | Same rival as start (string) |
+
+**Capture response** (`result.response`):
+
+- `reward` — e.g. `{ consumable: { "53": 65 } }`
+- `scoreEarned`, `attackScoreEarned`, `defenceScoreEarned`
+- `replay` — includes `progress` with `rs` / `proof`, `result.serverVersion: 303`, stars, tier scores
+- `defBattle` — defender-perspective replay for defence scoring
+
+**Pre-reseed note:** Older captures used progress `v` `272`–`298` with only `seed` and hero snapshots (no `rs` / `proof`). New fights with `effects.ultReseed` require the extended progress shape above.
 
 #### titanArenaStartRaid
 

@@ -3,7 +3,7 @@
 // @name:en			HWHAutoFixBattleExt
 // @name:ru			HWHAutoFixBattleExt
 // @namespace		HeroWarsHelper
-// @version			0.0.19
+// @version			0.0.21
 // @description		Extension for HeroWarsHelper script. Enables fixes for Asgard boss fights, Guild Wars, Worlds Collide, and Brawls
 // @description:en	Extension for HeroWarsHelper script. Enables fixes for Asgard boss fights, Guild Wars, Worlds Collide, and Brawls
 // @description:ru	Р Р°СЃС€РёСЂРµРЅРёРµ РґР»СЏ СЃРєСЂРёРїС‚Р° HeroWarsHelper. Р’РєР»СЋС‡Р°РµС‚ РёСЃРїСЂР°РІР»РµРЅРёРµ Р±РѕРµРІ РЅР° Р±РѕСЃСЃРµ РђСЃРіР°СЂРґР°, РІ Р’РѕР№РЅРµ Р“РёР»СЊРґРёР№, РЎС‚РѕР»РєРЅРѕРІРµРЅРёРё РњРёСЂРѕРІ Рё РџРѕС‚Р°СЃРѕРІРєР°С…
@@ -28,8 +28,16 @@
 	const WAIT_MAX_MS = 120000;
 	let started = false;
 
+	/** Page global for @grant none (document-start can leave `globalThis` unset in some TM builds). */
+	const pageWindow = (function resolvePageGlobal() {
+		if (typeof window !== 'undefined') return window;
+		if (typeof globalThis !== 'undefined') return globalThis;
+		if (typeof self !== 'undefined') return self;
+		return undefined;
+	})();
+
 	function isHwhReady() {
-		const g = globalThis;
+		const g = pageWindow;
 		return !!(
 			g.HWHData &&
 			g.HWHFuncs &&
@@ -71,7 +79,11 @@
 	scheduleStart();
 
 	async function runAutoFixExtension() {
-	const context = globalThis;
+	const context = pageWindow;
+	if (!context) {
+		console.error(LOG_PREFIX, 'No page global — cannot attach AutoFix');
+		return;
+	}
 
 	const { i18nLangData } = HWHData;
 	const { I18N} = HWHFuncs;
@@ -503,29 +515,36 @@
 			}
 		});
 
-		this.testReplayFixBattle = async (id) => {
-			if (typeof id !== 'string') {
-				throw Error('Id must be string');
-			}
-			const { Caller } = context;
-			const result = await Caller.send({ name: 'battleGetReplay', args: { id } });
-			result.replay.endTime = Date.now() + 12e4;
-			const cloneBattle = structuredClone(result.replay);
-			try {
-				const bFix = new BestOrWinAutoFixBattle(cloneBattle, true);
-				let endTime = Date.now() + 6e4;
-				if (endTime < cloneBattle.endTime) {
-					endTime = cloneBattle.endTime;
+		try {
+			context.testReplayFixBattle = async (id) => {
+				if (typeof id !== 'string') {
+					throw Error('Id must be string');
 				}
-				const result = await bFix.start(cloneBattle.endTime, Infinity);
-				if (result.result?.win || result.value > 0) {
-					console.log(result);
-				} else {
-					console.log('РЅРµ РІС‹С€Р»Рѕ');
+				const { Caller } = context;
+				if (!Caller?.send) {
+					throw new Error('Caller unavailable');
 				}
-			} catch (error) {
-				console.error(error);
-			}
+				const result = await Caller.send({ name: 'battleGetReplay', args: { id } });
+				result.replay.endTime = Date.now() + 12e4;
+				const cloneBattle = structuredClone(result.replay);
+				try {
+					const bFix = new BestOrWinAutoFixBattle(cloneBattle, true);
+					let endTime = Date.now() + 6e4;
+					if (endTime < cloneBattle.endTime) {
+						endTime = cloneBattle.endTime;
+					}
+					const fixResult = await bFix.start(cloneBattle.endTime, Infinity);
+					if (fixResult.result?.win || fixResult.value > 0) {
+						console.log(fixResult);
+					} else {
+						console.log('РЅРµ РІС‹С€Р»Рѕ');
+					}
+				} catch (error) {
+					console.error(error);
+				}
+			};
+		} catch (regErr) {
+			console.warn(LOG_PREFIX, 'testReplayFixBattle not registered (optional dev helper)', regErr);
 		}
 	} catch (e) {
 		console.error(e);

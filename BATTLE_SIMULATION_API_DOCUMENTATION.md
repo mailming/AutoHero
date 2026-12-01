@@ -3,6 +3,165 @@
 ## Overview
 The Battle Simulation API allows players to simulate battles between teams without consuming resources or affecting game state. This is used for testing team compositions, strategies, and battle outcomes in various game modes (Arena, Grand Arena, etc.).
 
+**Live battles vs demo battles:** Real fights (Arena, Titan Arena, Guild War, etc.) may include `effects.ultReseed` on the `startBattle` payload. Those modes require periodic `battleSeed_next` calls during the client simulation so the server issues fresh RNG seeds at ultimate timings. Demo battles (`demoBattles_startBattle` / `demoBattles_endBattle`) in this repo’s captures still run with client-only progress seeds and do not use `battleSeed_next`. See [Live battle execution (ult reseed)](#live-battle-execution-ult-reseed) below.
+
+## Live battle execution (ult reseed)
+
+**Capture sources (2026-12-01):**
+
+| Capture | Flow | `battleSeed_next` count | `rs` length | `proof.reseedIndex` | Stars |
+|---------|------|-------------------------|-------------|---------------------|-------|
+| `api-monitor-1796096816789.json` | Batched `stashClient` + start; two reseeds | 2 (ults @ ~14.2s / ~19.4s) | 2 | 2 (last ult) | 2 |
+| `api-monitor-1796097387888.json` | Minimal: start → one reseed → end (`ident: "body"` only) | 1 (ult @ ~7.5s on `4034`) | 1 | 1 | 3 |
+
+Reseed count is **not fixed** — one `battleSeed_next` per ult milestone the client registers. `progress[].rs` has one entry per accepted reseed; `proof` is always the **last** `issueProof` (when only one reseed, `reseedIndex` is `1`).
+
+When the start-battle response includes `battle.effects.ultReseed`, the fight is no longer validated from a single static `battle.seed` alone. The client still runs the local battle simulator (same `BattleCalc` / progress `v` as before), but at each registered ultimate event it must:
+
+1. Compute a `historyHash` of battle state up to that point (and supply the previous hash as `prevHistoryHash`).
+2. Call `battleSeed_next` with the reseed session `params` copied from `effects.ultReseed`.
+3. Apply the returned `seed` for subsequent random rolls in the local sim.
+4. On `*EndBattle`, attach the list of server-issued reseed seeds in `progress[].rs` and the last `issueProof` as `progress[].proof`.
+
+```mermaid
+sequenceDiagram
+  participant Client
+  participant API as heroes-wb API
+  Client->>API: *StartBattle (e.g. titanArenaStartBattle)
+  API-->>Client: battle.seed + effects.ultReseed
+  Client->>Client: BattleCalc from battle.seed
+  loop Each ult reseed (reseedIndex 1..N)
+    Client->>API: battleSeed_next (historyHash chain)
+    API-->>Client: seed + issueProof
+    Client->>Client: Continue sim with new seed
+  end
+  Client->>API: *EndBattle (progress.seed, rs[], proof)
+  API-->>Client: replay + rewards
+```
+
+### `effects.ultReseed` (start-battle response)
+
+Returned under `result.response.battle.effects.ultReseed` (Titan Arena example):
+
+| Field | Type | Example | Role |
+|-------|------|---------|------|
+| `battleId` | string | `"24220f18567e89f6b18f89878174414f"` | Session id for all `battleSeed_next` / `proof` fields |
+| `userId` | number | `62667827` | Attacker player id |
+| `battleType` | string | `"titan_arena"` | Mode key (same as `battle.type`) |
+| `typeId` | number | `24818334` | Opponent / instance id (`battle.typeId`) |
+| `startedAt` | number | `1796096805` | Unix start time (matches `battle.startTime`) |
+| `reseedInterval` | number | `5` | Server reseed policy parameter (captured value) |
+| `expiresAt` | number | `1796097105` | Session expiry (`startedAt + 300` in capture) |
+| `keyVersion` | number | `2046122439` | Server signing key version |
+| `signature` | string (hex) | `4d92cdcd…` | HMAC over session params; echoed in every `battleSeed_next` `params` |
+
+The initial `battle.seed` (e.g. `294653476`) is still the **first** RNG seed. Reseed seeds from `battleSeed_next` are additional seeds applied after each ult milestone.
+
+### `battleSeed_next`
+
+**Endpoint:** Same `POST https://heroes-wb.nextersglobal.com/api/` batch body as other calls.
+
+**Request** (ident `"body"`; one call per reseed):
+
+```json
+{
+  "calls": [{
+    "name": "battleSeed_next",
+    "args": {
+      "params": {
+        "battleId": "24220f18567e89f6b18f89878174414f",
+        "userId": 62667827,
+        "battleType": "titan_arena",
+        "typeId": 24818334,
+        "startedAt": 1796096805,
+        "reseedInterval": 5,
+        "expiresAt": 1796097105,
+        "keyVersion": 2046122439,
+        "signature": "4d92cdcd4d03b90c04bee4fbb221adf68281a8361700c137dbd1612e7e0cedd0"
+      },
+      "reseedIndex": 1,
+      "waveIndex": 0,
+      "ultTime": 14.19550295858,
+      "ultHeroId": 4030,
+      "prevHistoryHash": "ac6050047af420c95bb749d99243494ee9e4c632cb0d16547cceaa7c41d339a1",
+      "historyHash": "54c16f09c1147cc592ad3416e84aed7d555760b7daa1bab1f3361c30cfe4a229"
+    },
+    "context": { "actionTs": 76970 },
+    "ident": "body"
+  }]
+}
+```
+
+| Arg | Type | Notes |
+|-----|------|-------|
+| `params` | object | Copy of `effects.ultReseed` unchanged for the whole fight |
+| `reseedIndex` | number | 1-based counter; increments per `battleSeed_next` (capture: `1`, then `2`) |
+| `waveIndex` | number | Wave index (`0` in capture) |
+| `ultTime` | number | Sim time (seconds) when the ult triggered the reseed |
+| `ultHeroId` | number | Unit id that used the ult (titan `4030`, then `4031` in capture) |
+| `prevHistoryHash` | string (hex) | Hash chain: index `1` uses pre-battle hash; later calls use previous `historyHash` |
+| `historyHash` | string (hex) | Hash of battle history through this ult (client-computed; algorithm is in game client) |
+
+**Response:**
+
+```json
+{
+  "results": [{
+    "ident": "body",
+    "result": {
+      "response": {
+        "seed": 225824634,
+        "issueProof": {
+          "battleId": "24220f18567e89f6b18f89878174414f",
+          "reseedIndex": 1,
+          "ultTime": 14.19550295858,
+          "historyHash": "54c16f09c1147cc592ad3416e84aed7d555760b7daa1bab1f3361c30cfe4a229",
+          "rejectedCount": 0,
+          "signature": "aea7761d480b0a45ea01438bc64b3268158d0edb77f87d1b1ed289c9fed2e94d"
+        }
+      }
+    }
+  }]
+}
+```
+
+| Field | Notes |
+|-------|-------|
+| `seed` | New uint32 seed to feed the local simulator after this ult (`225824634`, then `737066444`) |
+| `issueProof` | Server attestation; copy the **last** proof into `progress[].proof` on end battle |
+| `issueProof.rejectedCount` | `0` when accepted |
+
+Store each response `seed` in order for the `rs` array on end battle (reseed seeds only — **not** the initial `battle.seed`).
+
+### End-battle progress with `rs` and `proof`
+
+When `ultReseed` was present at start, the final `progress` snapshot gains:
+
+| Field | Type | Capture example |
+|-------|------|-----------------|
+| `seed` | number | `294653476` — initial start-battle seed (same as `battle.seed`) |
+| `v` | number | `303` — battle library version (older modes documented `272`–`298`) |
+| `rs` | number[] | `[225824634, 737066444]` — seeds from each `battleSeed_next` response, in order |
+| `proof` | object | Last `issueProof` (`reseedIndex: 2`, matching final `historyHash` / `signature`) |
+
+`attackers` / `defenders` / `input` shape is unchanged from pre-reseed docs (survivors only in `heroes`; titans still use the `heroes` key).
+
+**Titan Arena end request** (`titanArenaEndBattle`) also includes `rivalId` (string) alongside `result` and `progress`.
+
+**Replay:** The end response `replay.progress[0]` echoes `rs` and `proof`. `result.serverVersion` and `result.clientVersion` matched `303` in the capture.
+
+### Implications for tools and autofill
+
+- **HWH / AutoHero scripts** that replay battles with random ult timings cannot freely tamper with outcomes when `ultReseed` is present; the server validates the hash chain and proofs.
+- **Arena Training** (`demoBattles_*` + local `BattleCalc`) is unaffected as long as demo start responses lack `ultReseed`.
+- **`HWHAutoFixBattleExt`** logs a warning when `ultReseed` is detected because salvage loops may be rejected.
+
+### Mode coverage
+
+Documented end-to-end from capture for **`titan_arena`** (`titanArenaStartBattle` / `titanArenaEndBattle`). Other live APIs (`arenaStartBattle`, `clanWarAttack`, etc.) likely share the same `battleSeed_next` contract when their start response includes `effects.ultReseed`; confirm per-mode with a fresh API monitor before automating.
+
+---
+
 ## API Endpoints
 
 ### 1. `demoBattles_startBattle`
@@ -906,7 +1065,7 @@ for (let i = 0; i < 10; i++) {
 
 6. **Progress Snapshots**: The `progress` array in `endBattle` contains snapshots of unit states at different points during the battle, used for replay functionality
 
-7. **Battle Seeds**: Both `startTime`/`seed` in startBattle and `seed` values in progress snapshots are used to ensure deterministic battle simulations
+7. **Battle Seeds**: Demo battles use `battle.seed` plus a separate signed seed in `progress` for client-side `BattleCalc`. Live battles with `effects.ultReseed` also call `battleSeed_next` during the fight; end `progress` must list those server seeds in `rs` and attach `proof` (see [Live battle execution (ult reseed)](#live-battle-execution-ult-reseed)).
 
 8. **Pet HP**: Pet HP values are typically `-1` indicating they don't have traditional HP mechanics
 
