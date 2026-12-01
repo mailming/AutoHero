@@ -3,7 +3,7 @@
 // @name:en			HWHAutoFixBattleExt
 // @name:ru			HWHAutoFixBattleExt
 // @namespace		HeroWarsHelper
-// @version			0.0.26
+// @version			0.0.27
 // @description		Extension for HeroWarsHelper script. Enables fixes for Asgard boss fights, Guild Wars, Worlds Collide, and Brawls
 // @description:en	Extension for HeroWarsHelper script. Enables fixes for Asgard boss fights, Guild Wars, Worlds Collide, and Brawls
 // @description:ru	Р Р°СЃС€РёСЂРµРЅРёРµ РґР»СЏ СЃРєСЂРёРїС‚Р° HeroWarsHelper. Р’РєР»СЋС‡Р°РµС‚ РёСЃРїСЂР°РІР»РµРЅРёРµ Р±РѕРµРІ РЅР° Р±РѕСЃСЃРµ РђСЃРіР°СЂРґР°, РІ Р’РѕР№РЅРµ Р“РёР»СЊРґРёР№, РЎС‚РѕР»РєРЅРѕРІРµРЅРёРё РњРёСЂРѕРІ Рё РџРѕС‚Р°СЃРѕРІРєР°С…
@@ -451,6 +451,10 @@
 					this._uninstallReseedCapture?.();
 				} catch (_) { /* ignore */ }
 				this._uninstallReseedCapture = null;
+				const attempts = Number(this.count);
+				if (this.bestResult) {
+					this.bestResult.calcAttempts = Number.isFinite(attempts) ? attempts : 0;
+				}
 				super.endFix();
 			}
 
@@ -500,6 +504,10 @@
 				return 'active';
 			}
 
+			_scheduleSalvageLoop() {
+				this.timeout(() => AutoFixBattle.prototype.loop.call(this), 0);
+			}
+
 			async start(endTime = Date.now() + 6e4, maxCount = 100) {
 				const budget = Math.max(1, Number(maxCount) || 60);
 				const deadline =
@@ -509,7 +517,16 @@
 					msLeft: deadline - Date.now(),
 					ultReseed: !!this._ultReseed,
 				});
-				return super.start(deadline, budget);
+				// Do not use FixBattle.start — HWH may bind the base loop; drive salvage loop explicitly.
+				this.endTime = deadline;
+				this.maxCount = budget;
+				this.init();
+				return await new Promise((resolve) => {
+					this.resolve = resolve;
+					this.count = 0;
+					console.log(LOG_PREFIX, 'salvage loop enter');
+					AutoFixBattle.prototype.loop.call(this);
+				});
 			}
 
 			async loop() {
@@ -531,7 +548,7 @@
 				} catch (e) {
 					console.warn(LOG_PREFIX, 'Calc failed', e?.message || e);
 					this.updateProgressTimer(this.index++);
-					this.timeout(this.loop.bind(this), 0);
+					this._scheduleSalvageLoop();
 					return;
 				}
 				const { progress, result } = this.lastResult;
@@ -545,11 +562,17 @@
 				}
 				this.showResult();
 				if (this.isEndLoop()) {
+					console.log(LOG_PREFIX, 'salvage loop end', {
+						count: this.count,
+						maxCount: this.maxCount,
+						reason: this.isEndLoopReason(),
+						msLeft: this.endTime - Date.now(),
+					});
 					this.endFix();
 					return;
 				}
 				this.updateProgressTimer();
-				this.timeout(this.loop.bind(this), 0);
+				this._scheduleSalvageLoop();
 			}
 
 			updateProgressTimer() {
@@ -889,13 +912,13 @@
 							&& result.progress
 							&& result.value > baseline)
 					);
-					const calcAttempts = Number(result.maxCount);
+					const calcAttempts = result.calcAttempts ?? result.maxCount;
 					console.log(LOG_PREFIX, 'salvage finished', {
 						improved,
 						win: !!result.result?.win,
 						value: result.value,
 						baseline,
-						calcAttempts: Number.isFinite(calcAttempts) ? calcAttempts : null,
+						calcAttempts,
 						calcBudget: salvageMax,
 						bestAtTry: result.count,
 						submittable: canPatchEndBattle(cloneBattle, result.progress),
