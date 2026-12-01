@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.67
+// @version      3.5.68
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -15,7 +15,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.67";
+    const EXTENSION_VERSION = "3.5.68";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -210,22 +210,16 @@
         return { rs: [], lastProof: null, sawReseed: false };
     }
 
-    function installBattleSeedCapture(session) {
-        const Events = window.Events;
-        if (!Events?.on) {
-            console.warn('[ToE] Events API unavailable — cannot capture battleSeed_next during calc');
-            return () => {};
-        }
+    function resolveHwhEvents() {
+        return window.HWHFuncs?.Events || window.Events || null;
+    }
 
-        const onSend = async (_xhr, call) => {
-            if (call?.name === 'battleSeed_next') {
-                session.sawReseed = true;
-            }
-        };
-        const onResponse = async (_xhr, call) => {
-            if (call?.name !== 'battleSeed_next') return;
-            const resp = call.result?.response;
-            if (!resp) return;
+    function absorbBattleSeedApiResult(session, apiResult) {
+        if (!session || !apiResult?.results) return;
+        for (const row of apiResult.results) {
+            const resp = row?.result?.response;
+            if (!resp) continue;
+            if (!resp.issueProof && resp.seed == null) continue;
             const seed = normalizeUint32Seed(resp.seed);
             if (seed != null) {
                 session.rs.push(seed);
@@ -233,16 +227,82 @@
             }
             if (resp.issueProof) {
                 session.lastProof = structuredClone(resp.issueProof);
+                session.sawReseed = true;
             }
-        };
+        }
+    }
 
-        Events.on('checkChangeSend', onSend);
-        Events.on('checkChangeResponse', onResponse);
+    let toeBattleSeedSendDepth = 0;
+    let toeBattleSeedSendOriginal = null;
+    const toeBattleSeedCaptureSessions = new Set();
 
-        return () => {
-            Events.off('checkChangeSend', onSend);
-            Events.off('checkChangeResponse', onResponse);
-        };
+    function installBattleSeedCapture(session) {
+        const unsubs = [];
+        toeBattleSeedCaptureSessions.add(session);
+        unsubs.push(() => toeBattleSeedCaptureSessions.delete(session));
+
+        const Events = resolveHwhEvents();
+        if (Events?.on) {
+            const onSend = async (_xhr, call) => {
+                if (call?.name === 'battleSeed_next') session.sawReseed = true;
+            };
+            const onResponse = async (_xhr, call) => {
+                if (call?.name !== 'battleSeed_next') return;
+                const resp = call.result?.response;
+                if (!resp) return;
+                absorbBattleSeedApiResult(session, { results: [{ result: { response: resp } }] });
+            };
+            Events.on('checkChangeSend', onSend);
+            Events.on('checkChangeResponse', onResponse);
+            unsubs.push(() => {
+                Events.off('checkChangeSend', onSend);
+                Events.off('checkChangeResponse', onResponse);
+            });
+        }
+
+        const SendFn = typeof window.Send === 'function' ? window.Send : null;
+        if (SendFn) {
+            if (toeBattleSeedSendDepth === 0) {
+                toeBattleSeedSendOriginal = SendFn;
+                window.Send = async function toeBattleSeedSendWrap(json, pr) {
+                    let calls = null;
+                    let sawBattleSeedNext = false;
+                    try {
+                        const body = typeof json === 'string' ? JSON.parse(json) : json;
+                        calls = body?.calls;
+                        if (Array.isArray(calls)) {
+                            for (const call of calls) {
+                                if (call?.name === 'battleSeed_next') {
+                                    sawBattleSeedNext = true;
+                                    for (const s of toeBattleSeedCaptureSessions) s.sawReseed = true;
+                                }
+                            }
+                        }
+                    } catch (_) { /* ignore */ }
+                    const result = await toeBattleSeedSendOriginal.call(this, json, pr);
+                    if (sawBattleSeedNext || [...toeBattleSeedCaptureSessions].some((s) => s.sawReseed)) {
+                        for (const s of toeBattleSeedCaptureSessions) {
+                            absorbBattleSeedApiResult(s, result);
+                        }
+                    }
+                    return result;
+                };
+            }
+            toeBattleSeedSendDepth += 1;
+            unsubs.push(() => {
+                toeBattleSeedSendDepth = Math.max(0, toeBattleSeedSendDepth - 1);
+                if (toeBattleSeedSendDepth === 0 && toeBattleSeedSendOriginal) {
+                    window.Send = toeBattleSeedSendOriginal;
+                    toeBattleSeedSendOriginal = null;
+                }
+            });
+        }
+
+        if (!Events?.on && !SendFn) {
+            console.warn('[ToE] No HWH Events or Send — cannot observe battleSeed_next during calc');
+        }
+
+        return () => unsubs.forEach((fn) => fn());
     }
 
     const TOE_DEFAULT_ATTACKER_INPUT = ['auto', 0, 0, 'auto', 0, 0];
@@ -282,22 +342,33 @@
         return shaped;
     }
 
-    function attachUltReseedToProgress(sourceBattle, calcResult, session) {
+    function attachUltReseedToProgress(sourceBattle, calcResult, session, options = {}) {
+        const requireReseedProof = options.requireReseedProof !== false;
         if (!hasUltReseed(sourceBattle) || !calcResult) return calcResult;
         const progress = Array.isArray(calcResult.progress) ? calcResult.progress.slice() : [];
         if (!progress.length) {
-            console.warn('[ToE] ultReseed battle: BattleCalc returned no progress');
+            if (requireReseedProof) {
+                console.warn('[ToE] ultReseed battle: BattleCalc returned no progress');
+            }
             return calcResult;
         }
         const wave = shapeToeLiveProgressWave(progress[0], sourceBattle, session);
         progress[0] = wave;
-        if (!(wave.rs?.length && wave.proof)) {
+        const ready = !!(wave.rs?.length && wave.proof);
+        if (!ready && requireReseedProof) {
             console.warn(
                 '[ToE] ultReseed battle missing rs/proof after calc'
                     + (session?.sawReseed ? ' (battleSeed_next seen but incomplete)' : ' (no battleSeed_next during calc)'),
             );
-        } else {
-            console.log('[ToE] ult-reseed progress ready —', wave.rs.length, 'seed(s), proof reseedIndex', wave.proof.reseedIndex);
+        } else if (ready) {
+            const reseedIndex = wave.proof?.reseedIndex;
+            console.log(
+                '[ToE] ult-reseed progress ready —',
+                wave.rs.length,
+                'seed(s)',
+                'proof reseedIndex',
+                reseedIndex != null ? reseedIndex : '(from calc)',
+            );
         }
         return { ...calcResult, progress };
     }
@@ -322,6 +393,7 @@
             battleType = 'get_titanClanPvp',
             randomizeSeed = false,
             timeoutMs,
+            requireReseedProof = true,
         } = options;
         const battleCalcFn = resolveBattleCalcFn(battleCalcFallback);
         let battle = structuredClone(battleData);
@@ -340,7 +412,7 @@
         const reseedTimeout = timeoutMs ?? Math.max(getBattleCalcTimeoutMs(), 120000);
         try {
             const result = await runBattleCalc(battleCalcFn, battle, battleType, reseedTimeout);
-            return attachUltReseedToProgress(battleData, result, session);
+            return attachUltReseedToProgress(battleData, result, session, { requireReseedProof });
         } finally {
             uninstall();
         }
@@ -2672,8 +2744,8 @@
             return null;
         }
         const FixClass = mode === 'boss'
-            ? window.HWHClasses?.BossFixBattle
-            : window.HWHClasses?.BestOrWinFixBattle;
+            ? (window.HWHAutoFixBoss || window.HWHClasses?.BossFixBattle)
+            : (window.HWHAutoFixBestOrWin || window.HWHClasses?.BestOrWinFixBattle);
         if (typeof FixClass !== 'function') {
             console.warn(`[${label}] HWH FixBattle class unavailable — salvage skipped`);
             return null;
@@ -2704,6 +2776,13 @@
             }
             // PvP / Cosmic / GW: only accept a flipped win (loss with better score still loses).
             if (!fixed.result?.win || !fixed.progress) return null;
+            const canPatch = typeof window.HWHAutoFixCanPatchEndBattle === 'function'
+                ? window.HWHAutoFixCanPatchEndBattle(battleData, fixed.progress)
+                : true;
+            if (!canPatch) {
+                console.warn(`[${label}] AutoFix found win but ult-reseed rs/proof missing — not submitting salvage`);
+                return null;
+            }
             console.log(`[${label}] AutoFix salvaged a win`);
             return {
                 win: true,
@@ -7899,6 +7978,7 @@
             return runToeBattleCalc(BattleCalc, battle, {
                 battleType: 'get_titanClanPvp',
                 randomizeSeed: !!isRandSeed,
+                requireReseedProof: false,
             });
         }
 
@@ -7961,10 +8041,17 @@
         }
 
         function resultTitanArenaEndBattle(e) {
-            const attackScore = e.results[0].result.response.attackScore;
+            const resp = e?.results?.[0]?.result?.response;
+            if (e?.error || !resp) {
+                console.warn('[ToE] endBattle failed or empty response', e?.error || e);
+                roundRivals();
+                return;
+            }
+            const attackScore = resp.attackScore ?? resp.attackScoreEarned ?? resp.scoreEarned;
+            const scoreLabel = attackScore != null ? attackScore : 'OK';
             const numReval = countRivalsTier - finishListBattle.length;
-            setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>Battles: ${numReval}/${countRivalsTier} - ${attackScore}`);
-            console.log('[ToE] endBattle', numReval + '/' + countRivalsTier, attempts);
+            setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>Battles: ${numReval}/${countRivalsTier} - ${scoreLabel}`);
+            console.log('[ToE] endBattle', numReval + '/' + countRivalsTier, attempts, attackScore != null ? `score ${attackScore}` : '');
             roundRivals();
         }
 
@@ -8060,7 +8147,8 @@
             if (!['Peace_time', 'disabled'].includes(reason)) {
                 titanArenaFarmDailyReward();
             }
-            console.log('[ToE]', reason, info);
+            if (info != null) console.log('[ToE]', reason, info);
+            else console.log('[ToE]', reason);
             setProgress(`${I18N('TITAN_ARENA')} completed!`, true);
             resolve();
         }

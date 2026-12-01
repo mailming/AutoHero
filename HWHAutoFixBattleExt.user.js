@@ -3,7 +3,7 @@
 // @name:en			HWHAutoFixBattleExt
 // @name:ru			HWHAutoFixBattleExt
 // @namespace		HeroWarsHelper
-// @version			0.0.21
+// @version			0.0.22
 // @description		Extension for HeroWarsHelper script. Enables fixes for Asgard boss fights, Guild Wars, Worlds Collide, and Brawls
 // @description:en	Extension for HeroWarsHelper script. Enables fixes for Asgard boss fights, Guild Wars, Worlds Collide, and Brawls
 // @description:ru	Р Р°СЃС€РёСЂРµРЅРёРµ РґР»СЏ СЃРєСЂРёРїС‚Р° HeroWarsHelper. Р’РєР»СЋС‡Р°РµС‚ РёСЃРїСЂР°РІР»РµРЅРёРµ Р±РѕРµРІ РЅР° Р±РѕСЃСЃРµ РђСЃРіР°СЂРґР°, РІ Р’РѕР№РЅРµ Р“РёР»СЊРґРёР№, РЎС‚РѕР»РєРЅРѕРІРµРЅРёРё РњРёСЂРѕРІ Рё РџРѕС‚Р°СЃРѕРІРєР°С…
@@ -167,14 +167,199 @@
 
 		const { setProgress, hideProgress, addProgress, isHideProgress, Events, isChecked, getBattleType } = context.HWHFuncs;
 		const { FixBattle } = context.HWHClasses;
+		const CalcBattle = context.Calc;
+
+		function normalizeUint32Seed(value) {
+			if (value == null) return null;
+			if (typeof value !== 'number' && typeof value !== 'string') return null;
+			const text = typeof value === 'string' ? value.trim() : '';
+			if (typeof value === 'string' && !/^-?\d+$/.test(text)) return null;
+			const seed = typeof value === 'string' ? Number(text) : Number(value);
+			if (!Number.isFinite(seed)) return null;
+			if (seed < 0) return seed + 4294967296;
+			return seed;
+		}
+
+		function hasUltReseed(battle) {
+			return !!(battle?.effects?.ultReseed);
+		}
+
+		function getLiveBattleProgressVersion(battle, progressEntry) {
+			if (progressEntry?.v != null) return progressEntry.v;
+			try {
+				const typeKey = String(battle?.type || 'titan_arena');
+				const libRef = context.lib || pageWindow.lib;
+				const cfg = libRef?.data?.battleConfig?.[typeKey]?.config
+					|| (typeof libRef?.getData === 'function'
+						? libRef.getData('battleConfig')?.[typeKey]?.config
+						: null);
+				const fromLib = cfg?.battleVersion ?? cfg?.version;
+				if (fromLib != null) return Number(fromLib);
+			} catch (_) { /* ignore */ }
+			return 303;
+		}
+
+		function createBattleSeedCaptureSession() {
+			return { rs: [], lastProof: null, sawReseed: false };
+		}
+
+		function resolveHwhEvents() {
+			return context.HWHFuncs?.Events || pageWindow.HWHFuncs?.Events || pageWindow.Events || null;
+		}
+
+		function absorbBattleSeedApiResult(session, apiResult) {
+			if (!session || !apiResult?.results) return;
+			for (const row of apiResult.results) {
+				const resp = row?.result?.response;
+				if (!resp) continue;
+				if (!resp.issueProof && resp.seed == null) continue;
+				const seed = normalizeUint32Seed(resp.seed);
+				if (seed != null) {
+					session.rs.push(seed);
+					console.log(`${LOG_PREFIX} battleSeed_next — seed ${seed} (#${session.rs.length})`);
+				}
+				if (resp.issueProof) {
+					session.lastProof = structuredClone(resp.issueProof);
+					session.sawReseed = true;
+				}
+			}
+		}
+
+		let autofixSeedSendDepth = 0;
+		let autofixSeedSendOriginal = null;
+		const autofixSeedCaptureSessions = new Set();
+
+		function installBattleSeedCapture(session) {
+			const unsubs = [];
+			autofixSeedCaptureSessions.add(session);
+			unsubs.push(() => autofixSeedCaptureSessions.delete(session));
+
+			const EventsApi = resolveHwhEvents();
+			if (EventsApi?.on) {
+				const onSend = async (_xhr, call) => {
+					if (call?.name === 'battleSeed_next') session.sawReseed = true;
+				};
+				const onResponse = async (_xhr, call) => {
+					if (call?.name !== 'battleSeed_next') return;
+					const resp = call.result?.response;
+					if (!resp) return;
+					absorbBattleSeedApiResult(session, { results: [{ result: { response: resp } }] });
+				};
+				EventsApi.on('checkChangeSend', onSend);
+				EventsApi.on('checkChangeResponse', onResponse);
+				unsubs.push(() => {
+					EventsApi.off('checkChangeSend', onSend);
+					EventsApi.off('checkChangeResponse', onResponse);
+				});
+			}
+
+			const SendFn = typeof pageWindow.Send === 'function' ? pageWindow.Send : null;
+			if (SendFn) {
+				if (autofixSeedSendDepth === 0) {
+					autofixSeedSendOriginal = SendFn;
+					pageWindow.Send = async function autofixBattleSeedSendWrap(json, pr) {
+						let calls = null;
+						let sawBattleSeedNext = false;
+						try {
+							const body = typeof json === 'string' ? JSON.parse(json) : json;
+							calls = body?.calls;
+							if (Array.isArray(calls)) {
+								for (const call of calls) {
+									if (call?.name === 'battleSeed_next') {
+										sawBattleSeedNext = true;
+										for (const s of autofixSeedCaptureSessions) s.sawReseed = true;
+									}
+								}
+							}
+						} catch (_) { /* ignore */ }
+						const result = await autofixSeedSendOriginal.call(this, json, pr);
+						if (sawBattleSeedNext || [...autofixSeedCaptureSessions].some((s) => s.sawReseed)) {
+							for (const s of autofixSeedCaptureSessions) {
+								absorbBattleSeedApiResult(s, result);
+							}
+						}
+						return result;
+					};
+				}
+				autofixSeedSendDepth += 1;
+				unsubs.push(() => {
+					autofixSeedSendDepth = Math.max(0, autofixSeedSendDepth - 1);
+					if (autofixSeedSendDepth === 0 && autofixSeedSendOriginal) {
+						pageWindow.Send = autofixSeedSendOriginal;
+						autofixSeedSendOriginal = null;
+					}
+				});
+			}
+
+			return () => unsubs.forEach((fn) => fn());
+		}
+
+		const LIVE_PROGRESS_DEFAULT_INPUT = ['auto', 0, 0, 'auto', 0, 0];
+
+		function shapeLiveProgressWave(wave, battle, session) {
+			const shaped = { ...wave };
+			const startSeed = normalizeUint32Seed(battle?.seed ?? shaped.seed);
+			if (startSeed != null) shaped.seed = startSeed;
+			shaped.v = getLiveBattleProgressVersion(battle, shaped);
+			shaped.b = shaped.b ?? 0;
+
+			const calcRs = Array.isArray(shaped.rs) ? shaped.rs.map((s) => normalizeUint32Seed(s) ?? s) : [];
+			const sessionRs = session?.rs?.map((s) => normalizeUint32Seed(s) ?? s) ?? [];
+			const rs = calcRs.length ? calcRs : sessionRs;
+			if (rs.length) shaped.rs = rs;
+
+			const proof = shaped.proof || session?.lastProof;
+			if (proof) {
+				shaped.proof = structuredClone(proof);
+				if (shaped.proof.rejectedCount == null) shaped.proof.rejectedCount = 0;
+			}
+
+			const atk = shaped.attackers && typeof shaped.attackers === 'object' ? { ...shaped.attackers } : {};
+			atk.input = Array.isArray(atk.input) && atk.input.length ? atk.input : [...LIVE_PROGRESS_DEFAULT_INPUT];
+			atk.heroes = atk.heroes && typeof atk.heroes === 'object' && !Array.isArray(atk.heroes) ? atk.heroes : {};
+			shaped.attackers = atk;
+
+			const def = shaped.defenders && typeof shaped.defenders === 'object' ? { ...shaped.defenders } : {};
+			def.input = Array.isArray(def.input) ? def.input : [];
+			const defHeroes = def.heroes;
+			const defEmpty = defHeroes == null
+				|| (Array.isArray(defHeroes) && defHeroes.length === 0)
+				|| (typeof defHeroes === 'object' && !Array.isArray(defHeroes) && Object.keys(defHeroes).length === 0);
+			def.heroes = defEmpty ? {} : defHeroes;
+			shaped.defenders = def;
+
+			return shaped;
+		}
+
+		function attachUltReseedToProgress(sourceBattle, calcResult, session) {
+			if (!hasUltReseed(sourceBattle) || !calcResult) return calcResult;
+			const progress = Array.isArray(calcResult.progress) ? calcResult.progress.slice() : [];
+			if (!progress.length) return calcResult;
+			progress[0] = shapeLiveProgressWave(progress[0], sourceBattle, session);
+			return { ...calcResult, progress };
+		}
+
+		function isSubmittableUltReseedProgress(progress) {
+			const wave = progress?.[0];
+			return !!(wave?.rs?.length && wave?.proof);
+		}
+
+		function canPatchEndBattle(battle, progress) {
+			return !hasUltReseed(battle) || isSubmittableUltReseedProgress(progress);
+		}
 
 		class AutoFixBattle extends FixBattle {
-			constructor(battle, isTimeout) {
+			constructor(battle, isTimeout, options = {}) {
 				super(battle, isTimeout);
-				if (this.battle) {
+				if (options.seedProgress?.length && this.battle) {
+					this.battle.progress = structuredClone(options.seedProgress);
+				} else if (this.battle) {
 					this.battle.progress = [{ attackers: { input: ['auto', 0, 0] } }];
 				}
 				this._useLiveTimeline = battleLog.length >= 2;
+				this._ultReseed = hasUltReseed(this.battle);
+				this._reseedSession = null;
+				this._uninstallReseedCapture = null;
 			}
 
 			getTimer() {
@@ -217,9 +402,84 @@
 				super.init();
 				this.offSet = 1;
 				this.indexTimer = 0;
-				if (this.battle?.effects && 'ultReseed' in this.battle.effects) {
-					console.warn(LOG_PREFIX, 'ultReseed on battle — server may reject tampering; salvage may be limited');
+				if (this._ultReseed) {
+					this._reseedSession = createBattleSeedCaptureSession();
+					this._uninstallReseedCapture = installBattleSeedCapture(this._reseedSession);
+					console.log(LOG_PREFIX, 'ultReseed — capturing battleSeed_next during salvage');
+					if (!this._useLiveTimeline) {
+						console.warn(
+							LOG_PREFIX,
+							'No battle timeline — ult timing is guessed; seed loss progress when possible (Auto Daily / manual play).',
+						);
+					}
 				}
+			}
+
+			endFix() {
+				try {
+					if (this._ultReseed && this.bestResult?.progress?.[0]) {
+						this.bestResult.progress[0] = shapeLiveProgressWave(
+							this.bestResult.progress[0],
+							this.battle,
+							this._reseedSession,
+						);
+					}
+				} catch (shapeErr) {
+					console.warn(LOG_PREFIX, 'Failed to shape ult-reseed progress', shapeErr);
+				}
+				try {
+					this._uninstallReseedCapture?.();
+				} catch (_) { /* ignore */ }
+				this._uninstallReseedCapture = null;
+				super.endFix();
+			}
+
+			cloneProgressForBest(progress) {
+				if (!progress) return null;
+				if (!this._ultReseed) return structuredClone(progress);
+				const shaped = shapeLiveProgressWave(progress[0], this.battle, this._reseedSession);
+				return [shaped, ...progress.slice(1).map((w) => structuredClone(w))];
+			}
+
+			async runBattleCalc() {
+				if (typeof CalcBattle !== 'function') {
+					throw new Error('Calc unavailable');
+				}
+				const timeoutMs = this._ultReseed ? 120000 : 90000;
+				const calcPromise = CalcBattle(this.battle);
+				const raw = await Promise.race([
+					calcPromise,
+					new Promise((_, reject) => {
+						setTimeout(() => reject(new Error('Calc timeout')), timeoutMs);
+					}),
+				]);
+				if (!this._ultReseed) return raw;
+				return attachUltReseedToProgress(this.battle, raw, this._reseedSession);
+			}
+
+			async loop() {
+				const start = Date.now();
+				if (this.isEndLoop()) {
+					this.endFix();
+					return;
+				}
+				this.count++;
+				try {
+					this.lastResult = await this.runBattleCalc();
+				} catch (e) {
+					console.warn(LOG_PREFIX, 'Calc failed', e?.message || e);
+					this.updateProgressTimer(this.index++);
+					this.timeout(this.loop.bind(this), 0);
+					return;
+				}
+				const { progress, result } = this.lastResult;
+				this.lastBattleResult = result;
+				this.lastBattleProgress = progress;
+				this.setAvgTime(start);
+				this.checkResult();
+				this.showResult();
+				this.updateProgressTimer();
+				this.timeout(this.loop.bind(this), 0);
 			}
 
 			updateProgressTimer() {
@@ -239,7 +499,7 @@
 						timer: this.lastTimer,
 						value: this.lastBattleResult.stars,
 						result: structuredClone(this.lastBattleResult),
-						progress: structuredClone(this.lastBattleProgress),
+						progress: this.cloneProgressForBest(this.lastBattleProgress),
 						battleTimer: this.lastResult.battleTimer,
 					};
 				}
@@ -291,6 +551,20 @@
 		}
 
 		class BossAutoFixBattle extends AutoFixBattle {
+			checkResult() {
+				const { damageTaken, damageTakenNextLevel } = this.lastBattleProgress[0].defenders.heroes[1].extra;
+				this.lastBossDamage = damageTaken + damageTakenNextLevel;
+				if (this.lastBossDamage > this.bestResult.value) {
+					this.bestResult = {
+						count: this.count,
+						timer: this.lastTimer,
+						value: this.lastBossDamage,
+						result: structuredClone(this.lastBattleResult),
+						progress: this.cloneProgressForBest(this.lastBattleProgress),
+					};
+				}
+			}
+
 			showResult() {
 				super.showResult();
 				setTimeout(() => {
@@ -370,7 +644,7 @@
 							timer: this.lastTimer,
 							value: state,
 							result: structuredClone(this.lastBattleResult),
-							progress: structuredClone(this.lastBattleProgress),
+							progress: this.cloneProgressForBest(this.lastBattleProgress),
 							battleTimer: this.lastResult.battleTimer,
 						};
 					}
@@ -449,17 +723,32 @@
 					return;
 				}
 				try {
-					const bFix = new BestOrWinAutoFixBattle(cloneBattle, true);
+					const lossProgress = call.args?.progress;
+					const fixOpts = hasUltReseed(cloneBattle) && lossProgress?.length
+						? { seedProgress: lossProgress }
+						: {};
+					const bFix = new BestOrWinAutoFixBattle(cloneBattle, true, fixOpts);
 					let endTime = Date.now() + 6e4;
 					const battleEnd = Number(cloneBattle.endTime) || 0;
 					if (endTime < battleEnd) {
 						endTime = battleEnd;
 					}
+					if (hasUltReseed(cloneBattle)) {
+						endTime = Math.max(endTime, Date.now() + 120000);
+					}
 					const result = await bFix.start(endTime, Infinity);
 					if (result.result?.win || result.value > 0) {
-						call.args.result = result.result;
-						call.args.progress = result.progress;
-						request._isChangeRequest = true;
+						if (canPatchEndBattle(cloneBattle, result.progress)) {
+							call.args.result = result.result;
+							call.args.progress = result.progress;
+							request._isChangeRequest = true;
+							console.log(LOG_PREFIX, 'patched endBattle', call.name, hasUltReseed(cloneBattle) ? '(ult-reseed ok)' : '');
+						} else {
+							console.warn(
+								LOG_PREFIX,
+								'ultReseed salvage improved outcome locally but rs/proof missing — keeping original endBattle payload',
+							);
+						}
 					}
 				} catch (error) {
 					console.error(error);
@@ -493,10 +782,13 @@
 					if (!cloneBattle.endTime) {
 						cloneBattle.endTime = Date.now() + 12e4;
 					}
-					const bFix = new BossAutoFixBattle(cloneBattle, true);
+					const bossFixOpts = hasUltReseed(cloneBattle) && call.args?.progress?.length
+						? { seedProgress: call.args.progress }
+						: {};
+					const bFix = new BossAutoFixBattle(cloneBattle, true, bossFixOpts);
 					const result = await bFix.start(cloneBattle.endTime, 1000);
 					let msgResult = I18N('AUTO_FIX_BOSS_FAILED', { damage: lastDamage.toLocaleString() });
-					if (result.value > lastDamage) {
+					if (result.value > lastDamage && canPatchEndBattle(cloneBattle, result.progress)) {
 						maxDamage = result.value;
 						call.args.result = result.result;
 						call.args.progress = result.progress;
@@ -546,6 +838,10 @@
 		} catch (regErr) {
 			console.warn(LOG_PREFIX, 'testReplayFixBattle not registered (optional dev helper)', regErr);
 		}
+
+		context.HWHAutoFixBestOrWin = BestOrWinAutoFixBattle;
+		context.HWHAutoFixBoss = BossAutoFixBattle;
+		context.HWHAutoFixCanPatchEndBattle = canPatchEndBattle;
 	} catch (e) {
 		console.error(e);
 	}
