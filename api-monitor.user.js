@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         API Monitor
 // @namespace    http://tampermonkey.net/
-// @version      3.10
+// @version      3.11
 // @description  Comprehensive API monitoring with integrated lib.data monitoring for web applications
 // @author       AutoHero Project
 // @match        *://hero-wars.com/*
@@ -564,63 +564,106 @@
             }
         },
         
-        // Show data in popup (reads from opener — avoids embedding huge JSON in HTML)
+        closeDataViewer: function() {
+            const el = document.getElementById('api-monitor-viewer');
+            if (el) el.remove();
+        },
+
         showData: function() {
-            const popup = window.open('about:blank', 'API Monitor Data', 'width=1200,height=800,scrollbars=yes');
-            if (!popup) {
-                console.warn('API Monitor: popup blocked — exporting JSON instead');
-                apiMonitor.exportData('json');
+            const data = apiMonitor.getAllData();
+            if (!data.requests.length && !data.responses.length && !data.errors.length) {
+                console.warn('API Monitor: nothing captured yet');
                 return;
             }
 
-            const doc = popup.document;
-            doc.open();
-            doc.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>API Monitor</title>
-<style>
-body{font-family:Arial,sans-serif;margin:16px;font-size:13px}
-pre{white-space:pre-wrap;word-break:break-word;font-size:11px;max-height:240px;overflow:auto}
-.entry{border:1px solid #ddd;margin:8px 0;padding:8px;border-radius:4px}
-.req{background:#e3f2fd}.resp{background:#e8f5e8}.err{background:#ffebee}
-.toolbar{position:sticky;top:0;background:#fff;padding:8px 0;border-bottom:1px solid #ccc;margin-bottom:12px;z-index:1}
-button{margin:4px;padding:6px 10px;cursor:pointer}
-</style></head><body>
-<div class="toolbar">
-<button type="button" id="closeBtn">Close</button>
-<button type="button" id="exportJson">Export JSON</button>
-<button type="button" id="exportHar">Export HAR</button>
-<span id="meta"></span>
-</div>
-<div id="root"><p>Loading…</p></div>
-<script>
-(function(){
-var mon=window.opener&&window.opener.apiMonitor;
-if(!mon){document.getElementById('root').textContent='Cannot access opener — use Export JSON from the game tab.';return;}
-function render(){
-var d=mon.getAllData();
-var rt=Math.round((Date.now()-d.stats.startTime)/1000);
-document.getElementById('meta').textContent=' | '+d.requests.length+' requests | '+rt+'s';
-var html='<p><strong>Page:</strong> '+d.url+'</p>';
-function esc(t){var el=document.createElement('div');el.textContent=t;return el.innerHTML;}
-d.requests.forEach(function(req,i){
-var names=(req.body&&req.body.calls)?req.body.calls.map(function(c){return c.name;}).join(', '):'';
-html+='<div class="entry req"><strong>'+esc(req.method+' '+req.url)+'</strong>';
-if(names)html+=' <em>('+esc(names)+')</em>';
-html+='<pre>'+esc(JSON.stringify(req,null,2))+'</pre></div>';
-});
-d.responses.forEach(function(resp){
-html+='<div class="entry resp"><strong>'+esc(String(resp.status)+' '+resp.statusText)+'</strong><pre>'+esc(JSON.stringify(resp,null,2))+'</pre></div>';
-});
-d.errors.forEach(function(err){
-html+='<div class="entry err"><pre>'+esc(JSON.stringify(err,null,2))</pre></div>';
-});
-document.getElementById('root').innerHTML=html;
-}
-document.getElementById('closeBtn').onclick=function(){window.close();};
-document.getElementById('exportJson').onclick=function(){mon.exportData('json');};
-document.getElementById('exportHar').onclick=function(){mon.exportData('har');};
-render();
-})();<\/script></body></html>`);
-            doc.close();
+            apiMonitor.closeDataViewer();
+
+            const overlay = document.createElement('div');
+            overlay.id = 'api-monitor-viewer';
+            overlay.style.cssText = [
+                'position:fixed', 'inset:0', 'z-index:2147483647',
+                'background:rgba(0,0,0,0.82)', 'display:flex', 'flex-direction:column',
+                'font-family:Arial,sans-serif', 'font-size:13px', 'color:#111'
+            ].join(';');
+
+            const card = document.createElement('div');
+            card.style.cssText = [
+                'margin:24px', 'flex:1', 'min-height:0', 'display:flex', 'flex-direction:column',
+                'background:#fafafa', 'border-radius:8px', 'box-shadow:0 8px 32px rgba(0,0,0,0.5)',
+                'overflow:hidden'
+            ].join(';');
+
+            const toolbar = document.createElement('div');
+            toolbar.style.cssText = 'padding:10px 12px;background:#263238;color:#fff;display:flex;flex-wrap:wrap;gap:8px;align-items:center;';
+
+            const rt = Math.round((Date.now() - data.stats.startTime) / 1000);
+            const title = document.createElement('span');
+            title.style.cssText = 'flex:1;font-weight:bold;';
+            title.textContent = `Captured ${data.requests.length} requests · ${rt}s`;
+            toolbar.appendChild(title);
+
+            const mkToolBtn = (label, onClick) => {
+                const b = document.createElement('button');
+                b.type = 'button';
+                b.textContent = label;
+                b.style.cssText = 'padding:6px 10px;cursor:pointer;border:none;border-radius:4px;background:#455a64;color:#fff;font-size:12px;';
+                b.addEventListener('click', onClick);
+                return b;
+            };
+
+            toolbar.appendChild(mkToolBtn('Export JSON', () => apiMonitor.exportData('json')));
+            toolbar.appendChild(mkToolBtn('Export HAR', () => apiMonitor.exportData('har')));
+            toolbar.appendChild(mkToolBtn('Close', () => apiMonitor.closeDataViewer()));
+            card.appendChild(toolbar);
+
+            const scroll = document.createElement('div');
+            scroll.style.cssText = 'flex:1;overflow:auto;padding:12px;';
+
+            const pageLine = document.createElement('p');
+            pageLine.style.cssText = 'margin:0 0 12px;font-size:12px;color:#555;';
+            pageLine.textContent = 'Page: ' + data.url;
+            scroll.appendChild(pageLine);
+
+            const addEntry = (kind, headingText, jsonObj) => {
+                const box = document.createElement('div');
+                box.style.cssText = 'border:1px solid #ddd;border-radius:6px;margin:0 0 10px;padding:8px;' +
+                    (kind === 'req' ? 'background:#e3f2fd' : kind === 'resp' ? 'background:#e8f5e8' : 'background:#ffebee');
+
+                const h = document.createElement('div');
+                h.style.cssText = 'font-weight:bold;margin-bottom:6px;font-size:12px;';
+                h.textContent = headingText;
+                box.appendChild(h);
+
+                const pre = document.createElement('pre');
+                pre.style.cssText = 'margin:0;font-size:11px;white-space:pre-wrap;word-break:break-word;max-height:320px;overflow:auto;';
+                pre.textContent = JSON.stringify(jsonObj, null, 2);
+                box.appendChild(pre);
+                scroll.appendChild(box);
+            };
+
+            data.requests.forEach((req) => {
+                const names = (req.body && req.body.calls)
+                    ? req.body.calls.map((c) => c.name).join(', ')
+                    : '';
+                const head = req.method + ' ' + req.url + (names ? ' (' + names + ')' : '');
+                addEntry('req', head, req);
+            });
+
+            data.responses.forEach((resp) => {
+                addEntry('resp', `${resp.status} ${resp.statusText || ''} (req ${resp.requestId})`, resp);
+            });
+
+            data.errors.forEach((err) => {
+                addEntry('err', 'Error (req ' + err.requestId + ')', err);
+            });
+
+            card.appendChild(scroll);
+            overlay.appendChild(card);
+            overlay.addEventListener('click', (e) => {
+                if (e.target === overlay) apiMonitor.closeDataViewer();
+            });
+            const root = document.body || document.documentElement;
+            root.appendChild(overlay);
         },
         
         // Lib.data monitoring methods
@@ -1117,7 +1160,7 @@ render();
     // Console commands
     setInterval(ensureUiAttached, 5000);
 
-    console.log('🚀 API Monitor v3.10 loaded (page context, document-start)');
+    console.log('🚀 API Monitor v3.11 loaded (page context, document-start)');
     console.log('📊 Commands: apiMonitor.showControls() | toggleControls() | showData() | exportData("json")');
     console.log(`📁 File logging: ${CONFIG.enableFileLogging ? 'ON' : 'OFF (use Export / Write Logs)'} | onlyGameApi: ${CONFIG.onlyGameApi}`);
     
