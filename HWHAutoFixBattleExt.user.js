@@ -3,7 +3,7 @@
 // @name:en			HWHAutoFixBattleExt
 // @name:ru			HWHAutoFixBattleExt
 // @namespace		HeroWarsHelper
-// @version			0.0.23
+// @version			0.0.24
 // @description		Extension for HeroWarsHelper script. Enables fixes for Asgard boss fights, Guild Wars, Worlds Collide, and Brawls
 // @description:en	Extension for HeroWarsHelper script. Enables fixes for Asgard boss fights, Guild Wars, Worlds Collide, and Brawls
 // @description:ru	Р Р°СЃС€РёСЂРµРЅРёРµ РґР»СЏ СЃРєСЂРёРїС‚Р° HeroWarsHelper. Р’РєР»СЋС‡Р°РµС‚ РёСЃРїСЂР°РІР»РµРЅРёРµ Р±РѕРµРІ РЅР° Р±РѕСЃСЃРµ РђСЃРіР°СЂРґР°, РІ Р’РѕР№РЅРµ Р“РёР»СЊРґРёР№, РЎС‚РѕР»РєРЅРѕРІРµРЅРёРё РњРёСЂРѕРІ Рё РџРѕС‚Р°СЃРѕРІРєР°С…
@@ -348,13 +348,14 @@
 			return !hasUltReseed(battle) || isSubmittableUltReseedProgress(progress);
 		}
 
+		const MIN_TIMELINE_STEPS = 8;
+
 		class AutoFixBattle extends FixBattle {
 			constructor(battle, isTimeout, options = {}) {
 				super(battle, isTimeout);
-				if (options.seedProgress?.length && this.battle) {
-					this.battle.progress = structuredClone(options.seedProgress);
-				} else if (this.battle) {
-					this.battle.progress = [{ attackers: { input: ['auto', 0, 0] } }];
+				// Never seed Calc with terminal loss progress (breaks re-sim); loss only used for baseline scoring.
+				if (this.battle) {
+					this.battle.progress = [{ attackers: { input: ['auto', 0, 0, 'auto', 0, 0] } }];
 				}
 				this._useLiveTimeline = battleLog.length >= 2;
 				this._ultReseed = hasUltReseed(this.battle);
@@ -393,8 +394,17 @@
 					this.isGetTimer = false;
 					return;
 				}
+				if (this.battleLogTimers.length < MIN_TIMELINE_STEPS) {
+					console.warn(
+						LOG_PREFIX,
+						`Short battle timeline (${this.battleLogTimers.length} steps) — using random ult timers instead of capping tries.`,
+					);
+					this._useLiveTimeline = false;
+					this.isGetTimer = false;
+					return;
+				}
 				this._useLiveTimeline = true;
-				this.maxCount = Math.min(this.maxCount, this.battleLogTimers.length - 1);
+				this.maxCount = Math.max(1, Math.min(this.maxCount, this.battleLogTimers.length - 1));
 				console.log(LOG_PREFIX, 'maxCount', this.maxCount, 'timeline steps', this.battleLogTimers.length);
 			}
 
@@ -463,6 +473,7 @@
 			isEndLoop() {
 				if (this.endTime < Date.now()) return true;
 				if (Number.isFinite(this.maxCount) && this.count >= this.maxCount) return true;
+				if (this.bestResult?.result?.win) return true;
 				return false;
 			}
 
@@ -610,6 +621,44 @@
 
 		class BestOrWinAutoFixBattle extends WinAutoFixBattle {
 			isNoMakeWin = false;
+			_initialBaseline = -Infinity;
+
+			constructor(battle, isTimeout, options = {}) {
+				super(battle, isTimeout, options);
+				this._lossBaseline = options.lossBaseline?.length ? structuredClone(options.lossBaseline) : null;
+			}
+
+			init() {
+				super.init();
+				this.applyManualLossBaseline();
+			}
+
+			applyManualLossBaseline() {
+				if (!this._lossBaseline) {
+					this._initialBaseline = -Infinity;
+					return;
+				}
+				try {
+					const manual = this.getState({
+						battleData: this.battle,
+						progress: this._lossBaseline,
+						result: { win: false, stars: 0 },
+					});
+					if (!Number.isFinite(manual)) {
+						console.warn(LOG_PREFIX, 'manual loss baseline score not finite', manual);
+						this._initialBaseline = -Infinity;
+						return;
+					}
+					this._initialBaseline = manual;
+					this.bestResult.value = manual;
+					this.bestResult.result = { win: false, stars: 0 };
+					this.bestResult.progress = this.cloneProgressForBest(this._lossBaseline);
+					console.log(LOG_PREFIX, 'manual loss baseline score', manual);
+				} catch (e) {
+					console.warn(LOG_PREFIX, 'manual loss baseline failed', e);
+					this._initialBaseline = -Infinity;
+				}
+			}
 
 			getFactor(beforeTeam, afterTeam) {
 				const beforeKeys = Object.keys(beforeTeam);
@@ -688,6 +737,10 @@
 				}
 				const state = this.getState(this.lastResult);
 				console.log(LOG_PREFIX, 'salvage state', state, 'best', this.bestResult?.value);
+				if (!Number.isFinite(state)) {
+					console.warn(LOG_PREFIX, 'salvage state skipped (non-finite)', state);
+					return;
+				}
 
 				if (state > this.bestResult.value) {
 					if (!(this.isNoMakeWin && this.lastBattleResult.win)) {
@@ -786,16 +839,25 @@
 						unattended,
 					);
 					const lossProgress = call.args?.progress;
-					const fixOpts = ultLive && lossProgress?.length ? { seedProgress: lossProgress } : {};
+					const fixOpts =
+						ultLive && lossProgress?.length ? { lossBaseline: lossProgress } : {};
 					const bFix = new BestOrWinAutoFixBattle(cloneBattle, true, fixOpts);
 					const salvageUntil = Date.now() + salvageMs;
 					const result = await bFix.start(salvageUntil, salvageMax);
-					const improved = !!(result.result?.win || result.value > 0);
+					const baseline = bFix._initialBaseline ?? -Infinity;
+					const improved = !!(
+						result.result?.win
+						|| (Number.isFinite(result.value)
+							&& result.progress
+							&& result.value > baseline),
+					);
 					console.log(LOG_PREFIX, 'salvage finished', {
 						improved,
 						win: !!result.result?.win,
 						value: result.value,
-						tries: result.maxCount,
+						baseline,
+						calcTries: result.count,
+						maxCount: result.maxCount,
 						submittable: canPatchEndBattle(cloneBattle, result.progress),
 					});
 					if (improved) {
