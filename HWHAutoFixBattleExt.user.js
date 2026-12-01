@@ -3,7 +3,7 @@
 // @name:en			HWHAutoFixBattleExt
 // @name:ru			HWHAutoFixBattleExt
 // @namespace		HeroWarsHelper
-// @version			0.0.22
+// @version			0.0.23
 // @description		Extension for HeroWarsHelper script. Enables fixes for Asgard boss fights, Guild Wars, Worlds Collide, and Brawls
 // @description:en	Extension for HeroWarsHelper script. Enables fixes for Asgard boss fights, Guild Wars, Worlds Collide, and Brawls
 // @description:ru	Р Р°СЃС€РёСЂРµРЅРёРµ РґР»СЏ СЃРєСЂРёРїС‚Р° HeroWarsHelper. Р’РєР»СЋС‡Р°РµС‚ РёСЃРїСЂР°РІР»РµРЅРёРµ Р±РѕРµРІ РЅР° Р±РѕСЃСЃРµ РђСЃРіР°СЂРґР°, РІ Р’РѕР№РЅРµ Р“РёР»СЊРґРёР№, РЎС‚РѕР»РєРЅРѕРІРµРЅРёРё РњРёСЂРѕРІ Рё РџРѕС‚Р°СЃРѕРІРєР°С…
@@ -453,17 +453,31 @@
 						setTimeout(() => reject(new Error('Calc timeout')), timeoutMs);
 					}),
 				]);
+				if (raw && !raw.battleData) {
+					raw.battleData = this.battle;
+				}
 				if (!this._ultReseed) return raw;
 				return attachUltReseedToProgress(this.battle, raw, this._reseedSession);
+			}
+
+			isEndLoop() {
+				if (this.endTime < Date.now()) return true;
+				if (Number.isFinite(this.maxCount) && this.count >= this.maxCount) return true;
+				return false;
 			}
 
 			async loop() {
 				const start = Date.now();
 				if (this.isEndLoop()) {
+					console.log(LOG_PREFIX, 'salvage loop end', {
+						count: this.count,
+						reason: this.endTime < Date.now() ? 'time' : 'maxCount',
+					});
 					this.endFix();
 					return;
 				}
 				this.count++;
+				console.log(LOG_PREFIX, 'salvage calc try', this.count, '/', this.maxCount);
 				try {
 					this.lastResult = await this.runBattleCalc();
 				} catch (e) {
@@ -476,8 +490,16 @@
 				this.lastBattleResult = result;
 				this.lastBattleProgress = progress;
 				this.setAvgTime(start);
-				this.checkResult();
+				try {
+					this.checkResult();
+				} catch (checkErr) {
+					console.warn(LOG_PREFIX, 'checkResult error', checkErr);
+				}
 				this.showResult();
+				if (this.isEndLoop()) {
+					this.endFix();
+					return;
+				}
 				this.updateProgressTimer();
 				this.timeout(this.loop.bind(this), 0);
 			}
@@ -624,18 +646,48 @@
 			}
 
 			getState(result) {
-				const beforeTitans = result.battleData?.defenders?.[0] || {};
-				const afterTitans = result.progress[0].defenders.heroes;
-				return this.getFactor(beforeTitans, afterTitans);
+				const battleData = result.battleData || this.battle;
+				const wave = result.progress?.[0];
+				if (!wave?.defenders) {
+					return result.result?.win ? 100 : 0;
+				}
+				const def0 = battleData?.defenders?.[0];
+				const beforeHeroes = def0?.heroes && typeof def0.heroes === 'object' && !Array.isArray(def0.heroes)
+					? def0.heroes
+					: (def0 && typeof def0 === 'object' ? def0 : {});
+				const afterHeroes = wave.defenders.heroes;
+				if (!afterHeroes || typeof afterHeroes !== 'object') {
+					return result.result?.win ? 100 : 0;
+				}
+				if (!Object.keys(beforeHeroes).length) {
+					return result.result?.win ? 100 : 0;
+				}
+				return this.getFactor(beforeHeroes, afterHeroes);
 			}
 
 			setNoMakeWin(value) {
 				this.isNoMakeWin = value;
 			}
 
+			recordWinBest() {
+				const stars = this.lastBattleResult?.stars ?? 100;
+				this.bestResult = {
+					count: this.count,
+					timer: this.lastTimer,
+					value: Math.max(stars, this.bestResult?.value ?? -Infinity),
+					result: structuredClone(this.lastBattleResult),
+					progress: this.cloneProgressForBest(this.lastBattleProgress),
+					battleTimer: this.lastResult?.battleTimer,
+				};
+			}
+
 			checkResult() {
+				if (this.lastBattleResult?.win) {
+					this.recordWinBest();
+					return;
+				}
 				const state = this.getState(this.lastResult);
-				console.log(state);
+				console.log(LOG_PREFIX, 'salvage state', state, 'best', this.bestResult?.value);
 
 				if (state > this.bestResult.value) {
 					if (!(this.isNoMakeWin && this.lastBattleResult.win)) {
@@ -722,41 +774,67 @@
 					console.warn('[HWHAutoFix] No cached start battle for endBattle; skipping AutoFix');
 					return;
 				}
+				const unattended = !!(context.HWH_AUTO_DAILY_RUNNING || context.HWH_AUTOBATTLE_RUNNING);
+				const ultLive = hasUltReseed(cloneBattle);
+				const salvageMs = ultLive ? 180000 : 90000;
+				const salvageMax = ultLive ? 60 : 300;
 				try {
+					setProgress(
+						ultLive
+							? `${I18N('AUTO_FIX_CHECKBOX')}: salvaging (ult-reseed)…`
+							: I18N('AUTO_FIX_BOSS_START'),
+						unattended,
+					);
 					const lossProgress = call.args?.progress;
-					const fixOpts = hasUltReseed(cloneBattle) && lossProgress?.length
-						? { seedProgress: lossProgress }
-						: {};
+					const fixOpts = ultLive && lossProgress?.length ? { seedProgress: lossProgress } : {};
 					const bFix = new BestOrWinAutoFixBattle(cloneBattle, true, fixOpts);
-					let endTime = Date.now() + 6e4;
-					const battleEnd = Number(cloneBattle.endTime) || 0;
-					if (endTime < battleEnd) {
-						endTime = battleEnd;
-					}
-					if (hasUltReseed(cloneBattle)) {
-						endTime = Math.max(endTime, Date.now() + 120000);
-					}
-					const result = await bFix.start(endTime, Infinity);
-					if (result.result?.win || result.value > 0) {
+					const salvageUntil = Date.now() + salvageMs;
+					const result = await bFix.start(salvageUntil, salvageMax);
+					const improved = !!(result.result?.win || result.value > 0);
+					console.log(LOG_PREFIX, 'salvage finished', {
+						improved,
+						win: !!result.result?.win,
+						value: result.value,
+						tries: result.maxCount,
+						submittable: canPatchEndBattle(cloneBattle, result.progress),
+					});
+					if (improved) {
 						if (canPatchEndBattle(cloneBattle, result.progress)) {
 							call.args.result = result.result;
 							call.args.progress = result.progress;
 							request._isChangeRequest = true;
-							console.log(LOG_PREFIX, 'patched endBattle', call.name, hasUltReseed(cloneBattle) ? '(ult-reseed ok)' : '');
+							console.log(LOG_PREFIX, 'patched endBattle', call.name, ultLive ? '(ult-reseed ok)' : '');
+							setProgress(
+								result.result?.win
+									? `${I18N('AUTO_FIX_CHECKBOX')}: win salvaged — submitting`
+									: `${I18N('AUTO_FIX_CHECKBOX')}: better result — submitting`,
+								unattended,
+							);
 						} else {
 							console.warn(
 								LOG_PREFIX,
-								'ultReseed salvage improved outcome locally but rs/proof missing — keeping original endBattle payload',
+								'ultReseed: local improvement but rs/proof missing — endBattle not patched (try playing fight once in-client)',
 							);
+							setProgress(`${I18N('AUTO_FIX_CHECKBOX')}: no valid reseed proof for submit`, unattended);
 						}
+					} else {
+						console.log(LOG_PREFIX, 'salvage found no improvement');
+						setProgress(`${I18N('AUTO_FIX_CHECKBOX')}: no salvage win`, unattended);
 					}
 				} catch (error) {
-					console.error(error);
+					console.error(LOG_PREFIX, 'salvage error', error);
 				} finally {
-					// Never leave the AutoFix form up — it blocks Auto Daily / AutoBattle.
-					try {
-						if (!isHideProgress()) hideProgress();
-					} catch (_) {}
+					if (unattended) {
+						setTimeout(() => {
+							try {
+								if (!isHideProgress()) hideProgress();
+							} catch (_) {}
+						}, 2500);
+					} else {
+						try {
+							if (!isHideProgress()) hideProgress();
+						} catch (_) {}
+					}
 				}
 			}
 
