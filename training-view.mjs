@@ -62,10 +62,10 @@ function buildTrainingQueryBase(paging = {}) {
 
 const TRAINING_SORT_LABELS = {
     list: 'arena list rank',
-    opponent: 'defend team',
+    opponent: 'opponent team',
     label: 'label',
     tester: 'tester',
-    team: 'attack team',
+    team: 'your team',
     winRate: 'win rate',
     record: 'sim record',
     when: 'date tested',
@@ -79,21 +79,22 @@ function buildSortLink(columnKey, paging) {
     return `/?${queryBase}`;
 }
 
-function renderSortableTh(label, columnKey, paging, className = '') {
+function renderSortableTh(label, columnKey, paging, className = '', href) {
     const currentSort = paging.sort || 'when';
     const currentOrder = paging.order || 'desc';
     const isActive = currentSort === columnKey;
     const indicator = isActive ? (currentOrder === 'asc' ? ' ▲' : ' ▼') : '';
     const ariaSort = isActive ? (currentOrder === 'asc' ? 'ascending' : 'descending') : 'none';
     const cls = className ? ` class="${escapeHtml(className)}"` : '';
-    return `<th${cls} aria-sort="${ariaSort}"><a class="sort-link" href="${buildSortLink(columnKey, paging)}">${escapeHtml(label)}${indicator}</a></th>`;
+    const link = href || buildSortLink(columnKey, paging);
+    return `<th${cls} aria-sort="${ariaSort}"><a class="sort-link" href="${link}">${escapeHtml(label)}${indicator}</a></th>`;
 }
 
 function renderTestLogLead(paging = {}) {
     const sort = paging.sort || 'when';
     const order = paging.order || 'desc';
     if (sort === 'when' && order === 'desc') {
-        return 'Attack next to defend. Click a team to filter; click headers to sort.';
+        return 'One row per matchup. Click a team to filter; click headers to sort.';
     }
     const label = TRAINING_SORT_LABELS[sort] || sort;
     const direction = order === 'asc' ? 'asc' : 'desc';
@@ -729,27 +730,17 @@ export function renderTrainingResultsPage(results, summary = {}, paging = {}) {
 
     const rows = results.map((row) => {
         const opponentLabel = row.opponentPlayer || 'Unknown';
-        const place = row.opponentPlace != null ? `#${row.opponentPlace}` : '';
+        const source = row.opponentPlace != null ? `#${row.opponentPlace}` : '—';
         const testerLabel = formatTesterLabel(row);
         return `
         <tr>
-            <td class="num muted">${escapeHtml(place || '—')}</td>
-            <td>
-              <div class="matchup-side">
-                <span class="matchup-k">ATK</span>
-                ${renderClickableTeamFilter('my', row.myCombo.heroIds, row.myCombo.pet, row.myCombo.heroNames)}
-              </div>
-              <div class="muted matchup-meta">${escapeHtml(testerLabel)}</div>
-            </td>
-            <td class="matchup-vs muted">vs</td>
-            <td>
-              <div class="matchup-side">
-                <span class="matchup-k">DEF</span>
-                ${renderClickableTeamFilter('opponent', row.opponentCombo.heroIds, row.opponentCombo.pet, row.opponentCombo.heroNames)}
-              </div>
-              <div class="muted matchup-meta">${escapeHtml(opponentLabel)}${place ? ` · ${escapeHtml(place)}` : ''}</div>
-            </td>
+            <td class="num muted">${escapeHtml(source)}</td>
+            <td>${renderClickableTeamFilter('opponent', row.opponentCombo.heroIds, row.opponentCombo.pet, row.opponentCombo.heroNames)}</td>
+            <td class="muted">${escapeHtml(opponentLabel)}</td>
+            <td class="muted">${escapeHtml(testerLabel)}</td>
+            <td>${renderClickableTeamFilter('my', row.myCombo.heroIds, row.myCombo.pet, row.myCombo.heroNames)}</td>
             <td class="num">${renderWinRateCell(row.winRate, minWinRate)}</td>
+            <td class="num muted">${escapeHtml(formatRecord(row.wins, row.losses))}</td>
             <td class="muted nowrap">${escapeHtml(formatWhen(row.testedAt))}</td>
         </tr>`;
     }).join('');
@@ -1187,19 +1178,21 @@ export function renderTrainingResultsPage(results, summary = {}, paging = {}) {
         ${offset > 0 ? `<a href="/?${queryBase}limit=${pageSize}">Start</a>` : ''}
       </div>
       <div class="table-wrap card">
-        <table class="data-table matchup-log">
+        <table class="data-table">
           <thead>
             <tr>
               ${renderSortableTh('#', 'list', paging, 'num')}
-              ${renderSortableTh('Attack', 'team', paging)}
-              <th class="matchup-vs" aria-hidden="true"></th>
-              ${renderSortableTh('Defend', 'opponent', paging)}
+              ${renderSortableTh('Opponent', 'opponent', paging)}
+              ${renderSortableTh('Label', 'label', paging)}
+              ${renderSortableTh('Tester', 'tester', paging)}
+              ${renderSortableTh('Your team', 'team', paging)}
               ${renderSortableTh('Win %', 'winRate', paging, 'num')}
+              ${renderSortableTh('W/L', 'record', paging, 'num')}
               ${renderSortableTh('When', 'when', paging)}
             </tr>
           </thead>
           <tbody>
-            ${rows || '<tr><td colspan="6" class="muted">No results yet — run Arena Training in HWH</td></tr>'}
+            ${rows || '<tr><td colspan="8" class="muted">No results yet — run Arena Training in HWH</td></tr>'}
           </tbody>
         </table>
       </div>
@@ -2505,25 +2498,41 @@ tr.sim-try-best td { background: #1a2a40; }
 </html>`;
 }
 
-function formatTitanRunWhen(value) {
-    if (!value) return '—';
-    try {
-        return new Date(value).toLocaleString();
-    } catch {
-        return String(value);
-    }
+function titanResultIsMax(row) {
+    const mode = String(row?.powerMode || row?.power_mode || '');
+    const kind = String(row?.kind || '');
+    return mode.startsWith('max') || kind === 'titan-counter-max';
 }
 
-function formatTitanIds(ids) {
-    return Array.isArray(ids) && ids.length ? ids.join(', ') : '—';
+function titanAttackCaption(label) {
+    const text = String(label || '').trim();
+    if (!text || text.startsWith('ATK ') || text.includes(' vs ')) return '';
+    return text;
+}
+
+function titanDefenseCaption(row) {
+    const label = String(row?.defenderLabel || '').trim();
+    const userId = row?.defenderUserId != null ? String(row.defenderUserId) : '';
+    const bot = /@-\d+/.test(label) || (userId && Number(userId) < 0);
+    if (bot) {
+        if (label && !/^AoC live @-?\d+$/.test(label)) return label;
+        return 'Computer';
+    }
+    if (/^AoC live @\d+$/.test(label)) {
+        return userId ? `Player ${userId}` : label.replace('AoC live @', 'Player ');
+    }
+    if (label) return label;
+    return userId ? `User ${userId}` : '';
 }
 
 export function formatTitanTrainingResultRow(row) {
+    const maxUpgrade = titanResultIsMax(row);
     return {
         testedAt: row.tested_at,
         kind: row.kind,
         label: row.label,
         powerMode: row.power_mode,
+        maxUpgrade,
         defenderTitans: row.defender_titan_ids,
         defenderLabel: row.defender_label,
         defenderUserId: row.defender_user_id,
@@ -2535,8 +2544,48 @@ export function formatTitanTrainingResultRow(row) {
         wins: row.wins,
         losses: row.losses,
         simulations: row.simulations,
-        testerName: row.tester_name,
+        testerUserId: maxUpgrade ? '0' : (row.tester_user_id != null ? String(row.tester_user_id) : null),
+        testerName: maxUpgrade ? 'maxHeros' : (row.tester_name || null),
     };
+}
+
+function renderTitanLineupHtml(ids) {
+    const names = (Array.isArray(ids) ? ids : [])
+        .map((id) => resolveHeroName(id))
+        .filter(Boolean);
+    if (!names.length) return '<span class="muted">—</span>';
+    return `<span class="combo-label">${names.map((name) => escapeHtml(name)).join('<span class="unit-sep">, </span>')}</span>`;
+}
+
+const TITAN_SORT_KEYS = new Set(['list', 'opponent', 'label', 'tester', 'team', 'winRate', 'record', 'when']);
+
+function titanSortState(paging = {}, extra = {}) {
+    const requested = extra.sort !== undefined ? extra.sort : paging.sort;
+    const sort = TITAN_SORT_KEYS.has(requested) ? requested : 'when';
+    const requestedOrder = extra.order !== undefined ? extra.order : paging.order;
+    const order = requestedOrder === 'asc' ? 'asc' : 'desc';
+    return { sort, order };
+}
+
+function titanViewQuery(paging, extra = {}) {
+    const params = new URLSearchParams();
+    const tester = extra.testerUserId !== undefined ? extra.testerUserId : paging.testerUserId;
+    if (tester) params.set('tester', String(tester));
+    const { sort, order } = titanSortState(paging, extra);
+    params.set('sort', sort);
+    params.set('order', order);
+    const offset = extra.offset != null ? extra.offset : paging.offset;
+    const limit = extra.limit != null ? extra.limit : paging.pageSize;
+    if (offset) params.set('offset', String(offset));
+    if (limit != null) params.set('limit', String(limit));
+    const query = params.toString();
+    return query ? `?${query}` : '';
+}
+
+function titanSortHref(columnKey, paging) {
+    const { sort, order } = titanSortState(paging);
+    const nextOrder = sort === columnKey && order === 'desc' ? 'asc' : 'desc';
+    return `/training/titan-view${titanViewQuery(paging, { offset: 0, sort: columnKey, order: nextOrder })}`;
 }
 
 /**
@@ -2546,92 +2595,211 @@ export function renderTitanTrainingViewPage(results = [], teams = [], paging = {
     const total = paging.total ?? results.length;
     const offset = paging.offset ?? 0;
     const pageSize = paging.pageSize ?? results.length;
+    const minWinRate = paging.minWinRate ?? 90;
+    const testers = Array.isArray(paging.testers) ? paging.testers : [];
     const shownFrom = total === 0 ? 0 : offset + 1;
     const shownTo = Math.min(offset + results.length, total);
     const nextOffset = offset + results.length;
     const hasMore = nextOffset < total;
-    const nextLink = hasMore ? `/training/titan-view?offset=${nextOffset}&limit=${pageSize}` : null;
+    const nextLink = hasMore
+        ? `/training/titan-view${titanViewQuery(paging, { offset: nextOffset, limit: pageSize })}`
+        : '';
+    const startLink = `/training/titan-view${titanViewQuery(paging, { offset: 0, limit: pageSize })}`;
+    const allLink = `/training/titan-view${titanViewQuery({ ...paging, pageSize: 0 }, { offset: 0, limit: 0 })}`;
 
+    const nameByTester = new Map(
+        testers
+            .filter((tester) => tester.maxUpgrade === false && tester.testerUserId && tester.testerName)
+            .map((tester) => [String(tester.testerUserId), tester.testerName])
+    );
     const resultRows = results.map((row) => {
         const r = formatTitanTrainingResultRow(row);
-        const winClass = r.winRate != null && r.winRate >= 50 ? 'win good' : (r.winRate != null && r.winRate < 10 ? 'win bad' : '');
+        const testerLabel = formatTesterLabel({
+            ...r,
+            testerName: r.testerName || (!r.maxUpgrade ? nameByTester.get(String(r.testerUserId)) : null),
+        });
+        const attackCaption = titanAttackCaption(r.attackLabel);
+        const defendCaption = titanDefenseCaption(r);
         return `
-      <tr>
-        <td class="muted nowrap">${escapeHtml(formatTitanRunWhen(r.testedAt))}</td>
-        <td><code>${escapeHtml(r.kind || '')}</code></td>
-        <td>${escapeHtml(r.attackLabel || r.label || '—')}</td>
-        <td><code>${escapeHtml(formatTitanIds(r.attackTitans))}</code></td>
-        <td>${escapeHtml(r.defenderLabel || r.defenderUserId || '—')}</td>
-        <td><code>${escapeHtml(formatTitanIds(r.defenderTitans))}</code></td>
-        <td class="num ${winClass}">${r.winRate != null ? escapeHtml(`${r.winRate.toFixed(1)}%`) : '—'}</td>
-        <td class="num muted">${escapeHtml(formatRecord(r.wins, r.losses))}</td>
-        <td class="muted">${escapeHtml(r.powerMode || '')}${r.fusionLabel ? ` · ${escapeHtml(r.fusionLabel)}` : ''}</td>
-        <td class="muted">${escapeHtml(r.testerName || '')}</td>
-      </tr>`;
+        <tr>
+            <td class="num muted">—</td>
+            <td>${renderTitanLineupHtml(r.defenderTitans)}</td>
+            <td class="muted">${escapeHtml(defendCaption || '—')}</td>
+            <td class="muted">${escapeHtml(testerLabel)}</td>
+            <td>
+              ${renderTitanLineupHtml(r.attackTitans)}
+              ${attackCaption ? `<div class="muted matchup-meta">${escapeHtml(attackCaption)}</div>` : ''}
+            </td>
+            <td class="num">${renderWinRateCell(r.winRate, minWinRate)}</td>
+            <td class="num muted">${escapeHtml(formatRecord(r.wins, r.losses))}</td>
+            <td class="muted nowrap">${escapeHtml(formatWhen(r.testedAt))}</td>
+        </tr>`;
+    }).join('');
+
+    const testerOptions = testers.map((tester) => {
+        const value = String(tester.testerUserId ?? '');
+        const label = formatTesterLabel(tester);
+        const mode = tester.maxUpgrade !== false ? 'max upgrade' : 'user team';
+        const selectedAttr = String(paging.testerUserId || '') === value ? ' selected' : '';
+        return `<option value="${escapeHtml(value)}"${selectedAttr}>${escapeHtml(label)} (${mode}) · ${tester.testCount ?? 0} tests</option>`;
     }).join('');
 
     const refRows = teams.map((team) => `
       <tr>
-        <td><code>${escapeHtml(team.id)}</code></td>
-        <td>${escapeHtml(team.label)}</td>
-        <td><code>${escapeHtml((team.titans || []).join(', '))}</code></td>
-        <td>${escapeHtml((team.totems || []).join('+'))}</td>
-        <td>${escapeHtml(team.note || '')}</td>
+        <td>${escapeHtml(team.label || team.id || '')}</td>
+        <td>${renderTitanLineupHtml(team.titans)}</td>
+        <td class="muted">${escapeHtml((team.totems || []).join('+') || '—')}</td>
+        <td class="muted">${escapeHtml(team.note || '')}</td>
       </tr>`).join('');
 
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8"/>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Titan Arena Training</title>
   <style>
+    * { box-sizing: border-box; }
     body { font-family: system-ui, sans-serif; margin: 0; background: #0f1419; color: #e7ecf3; line-height: 1.45; }
-    .page { max-width: 1280px; margin: 0 auto; padding: 24px; }
-    h1, h2 { font-size: 1.25rem; margin: 0 0 8px; }
-    .muted { color: #9aa8b8; font-size: 0.9rem; }
-    nav a { color: #8ec5ff; margin-right: 12px; }
-    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 0.82rem; }
-    th, td { border-bottom: 1px solid #2a3544; padding: 7px 8px; text-align: left; vertical-align: top; }
-    th { color: #8ec5ff; font-weight: 600; }
-    code { font-size: 0.78rem; word-break: break-all; }
-    .num { text-align: right; white-space: nowrap; }
-    .win.good { color: #9ee6a8; font-weight: 700; }
-    .win.bad { color: #f0a8a8; font-weight: 700; }
+    .page { max-width: 1440px; margin: 0 auto; padding: 20px 24px 40px; }
+    .page-header { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px 24px; margin-bottom: 12px; }
+    .page-header-main { min-width: 0; flex: 1; }
+    h1 { margin: 0 0 4px; font-size: 1.45rem; letter-spacing: -0.02em; }
+    h2 { margin: 0; font-size: 1.05rem; }
+    .subtitle, .section-lead, .muted { color: #9fb3d1; }
+    .subtitle { margin: 0; font-size: 0.88rem; }
+    .card { border: 1px solid #243044; border-radius: 8px; background: #151d28; }
+    .intro { padding: 10px 14px; margin-bottom: 12px; }
+    .intro-lead { margin: 0; color: #c8d4e8; font-size: 0.88rem; }
+    .page-nav { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 4px; border: 1px solid #243044; border-radius: 8px; background: #121820; }
+    .page-nav a { color: #c8d4e8; text-decoration: none; padding: 6px 10px; border-radius: 6px; font-size: 0.82rem; }
+    .page-nav a:hover, .page-nav a[aria-current="page"] { background: #243044; color: #fff; }
+    .section { margin-bottom: 22px; }
+    .section-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; margin-bottom: 10px; }
+    .section-lead { margin: 0; font-size: 0.84rem; }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-bottom: 8px; }
+    .toolbar a, .filter-row button { color: #e7ecf3; background: #1a2433; border: 1px solid #2f3f57; border-radius: 6px; padding: 6px 10px; font-size: 0.84rem; text-decoration: none; cursor: pointer; }
+    .toolbar a:hover, .filter-row button:hover { background: #243044; }
+    .status { color: #9fb3d1; font-size: 0.84rem; margin-right: auto; }
+    .filters { padding: 14px 16px; margin-bottom: 16px; }
+    .filter-title { font-size: 0.88rem; font-weight: 600; }
+    .filter-help { margin: 4px 0 8px; font-size: 0.78rem; }
+    .filter-row { display: flex; gap: 8px; align-items: center; }
+    .tester-select { flex: 1; min-height: 38px; color: #e7ecf3; background: #1a2433; border: 1px solid #2f3f57; border-radius: 6px; padding: 7px 10px; font-size: 0.88rem; }
+    .table-wrap { overflow: auto; border: 1px solid #243044; border-radius: 8px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #243044; vertical-align: top; }
+    th { color: #9fb3d1; font-weight: 600; position: sticky; top: 0; background: #151d28; white-space: nowrap; }
+    th .sort-link { color: inherit; text-decoration: none; }
+    th .sort-link:hover { color: #fff; }
+    th[aria-sort]:not([aria-sort="none"]) .sort-link { color: #9fc5ff; }
+    .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
     .nowrap { white-space: nowrap; }
-    section { margin-top: 28px; }
-    details { margin-top: 20px; }
-    .pager { margin-top: 12px; font-size: 0.9rem; }
-    .pager a { color: #8ec5ff; }
+    .muted { color: #8b9bb4; font-size: 0.82rem; }
+    .win { font-weight: 600; }
+    .good { color: #6ee7a0; }
+    .mid { color: #f6d365; }
+    .bad { color: #f87171; }
+    .badge { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 999px; font-size: 0.7rem; font-weight: 600; vertical-align: middle; background: #1a3d2e; color: #6ee7a0; border: 1px solid #2d6a4f; }
+    a { color: #7cb8ff; }
+    .matchup-side { display: flex; align-items: flex-start; gap: 8px; }
+    .matchup-k { flex: 0 0 auto; margin-top: 2px; font-size: 0.68rem; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: #8b9bb4; }
+    .matchup-vs { width: 2.2rem; text-align: center; font-size: 0.78rem; font-weight: 600; vertical-align: middle; }
+    .matchup-meta { margin-top: 4px; font-size: 0.78rem; }
+    .combo-label { line-height: 1.6; }
+    .unit-sep { color: #8b9bb4; }
+    details { margin-top: 8px; }
+    summary { cursor: pointer; color: #9fb3d1; }
   </style>
 </head>
 <body>
   <div class="page">
-    <nav><a href="/training/view">Training</a><a href="/training/simlab-view">SimLab</a><a href="/training/meta-view">Meta</a><a href="/training/titan-view" aria-current="page">Titans</a></nav>
-    <h1>Titan Arena Training</h1>
-    <p class="muted">Saved demo / counter-train runs from in-game <strong>Titans</strong> menu and AoC Counter Suggest · bridge <code>POST /training/titan/save</code></p>
+    <header class="page-header">
+      <div class="page-header-main">
+        <h1>Titan Arena Training</h1>
+        <p class="subtitle">Same columns as the arena training log.</p>
+      </div>
+      <nav class="page-nav" aria-label="Training pages">
+        <a href="/training/view">Training</a>
+        <a href="/training/simlab-view">SimLab</a>
+        <a href="/training/meta-view">Meta</a>
+        <a href="/training/titan-view" aria-current="page">Titans</a>
+      </nav>
+    </header>
 
-    <section id="results">
-      <h2>Training results</h2>
-      <p class="muted">Showing ${shownFrom}–${shownTo} of ${total}</p>
-      <table>
-        <thead><tr>
-          <th>When</th><th>Kind</th><th>Attack</th><th>ATK titans</th><th>Defense</th><th>DEF titans</th>
-          <th>Win</th><th>W/L</th><th>Mode</th><th>Tester</th>
-        </tr></thead>
-        <tbody>${resultRows || '<tr><td colspan="10" class="muted">No titan training saved yet — run Train on an AoC titan bridge or Demo from the Titans panel.</td></tr>'}</tbody>
-      </table>
-      <p class="pager">${nextLink ? `<a href="${nextLink}">Next page →</a>` : (total > 0 ? 'End of log' : '')}</p>
+    <section class="intro card">
+      <p class="intro-lead">
+        Titan battles from Counter Suggest (no attempts spent). Goal: <strong>${escapeHtml(String(minWinRate))}%+</strong>.
+        <strong>maxHeros</strong> is max titans vs a max defense. A name is your titans at your power vs that same max defense.
+      </p>
+    </section>
+
+    <section class="filters card" id="filters">
+      <div class="filter-title">Tester</div>
+      <p class="filter-help muted"><strong>maxHeros</strong> = max sims · name = your power</p>
+      <div class="filter-row">
+        <select id="tester-select" class="tester-select" aria-label="Filter by tester account" onchange="applyTesterFilter(this.value)">
+          <option value=""${!paging.testerUserId ? ' selected' : ''}>All testers</option>
+          ${testerOptions}
+        </select>
+        ${paging.testerUserId ? '<button type="button" onclick="applyTesterFilter(\'\')">Clear</button>' : ''}
+      </div>
+    </section>
+
+    <section class="section" id="results">
+      <div class="section-head">
+        <h2>Test log</h2>
+        <p class="section-lead">${renderTestLogLead({ ...paging, sort: titanSortState(paging).sort, order: titanSortState(paging).order })}</p>
+      </div>
+      <div class="toolbar">
+        <span class="status">${shownFrom}–${shownTo} / ${total}</span>
+        ${pageSize > 0 && offset + pageSize < total ? `<a href="${allLink}">All</a>` : ''}
+        ${hasMore ? `<a href="${nextLink}">+${Math.min(pageSize, total - nextOffset)}</a>` : ''}
+        ${offset > 0 ? `<a href="${startLink}">Start</a>` : ''}
+      </div>
+      <div class="table-wrap card">
+        <table class="data-table">
+          <thead>
+            <tr>
+              ${renderSortableTh('#', 'list', titanSortState(paging), 'num', titanSortHref('list', paging))}
+              ${renderSortableTh('Opponent', 'opponent', titanSortState(paging), '', titanSortHref('opponent', paging))}
+              ${renderSortableTh('Label', 'label', titanSortState(paging), '', titanSortHref('label', paging))}
+              ${renderSortableTh('Tester', 'tester', titanSortState(paging), '', titanSortHref('tester', paging))}
+              ${renderSortableTh('Your team', 'team', titanSortState(paging), '', titanSortHref('team', paging))}
+              ${renderSortableTh('Win %', 'winRate', titanSortState(paging), 'num', titanSortHref('winRate', paging))}
+              ${renderSortableTh('W/L', 'record', titanSortState(paging), 'num', titanSortHref('record', paging))}
+              ${renderSortableTh('When', 'when', titanSortState(paging), '', titanSortHref('when', paging))}
+            </tr>
+          </thead>
+          <tbody>
+            ${resultRows || '<tr><td colspan="8" class="muted">No titan training saved yet — run Demo or Train from Counter Suggest.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
     </section>
 
     <details>
-      <summary class="muted">HWDaily reference defenses (${teams.length} teams)</summary>
-      <p class="muted">Static meta list from <a href="https://hwdaily.win/titan-teams">hwdaily.win</a> — not the same as saved training rows above.</p>
-      <table>
-        <thead><tr><th>ID</th><th>Label</th><th>Titans</th><th>Totems</th><th>Notes</th></tr></thead>
-        <tbody>${refRows || '<tr><td colspan="5" class="muted">Embed not loaded</td></tr>'}</tbody>
-      </table>
+      <summary>HWDaily reference defenses (${teams.length})</summary>
+      <div class="table-wrap card" style="margin-top:10px">
+        <table>
+          <thead><tr><th>Label</th><th>Titans</th><th>Totems</th><th>Notes</th></tr></thead>
+          <tbody>${refRows || '<tr><td colspan="4" class="muted">Embed not loaded</td></tr>'}</tbody>
+        </table>
+      </div>
     </details>
   </div>
+  <script>
+    function applyTesterFilter(value) {
+      const url = new URL(window.location.href);
+      if (value) url.searchParams.set('tester', value);
+      else {
+        url.searchParams.delete('tester');
+        url.searchParams.delete('testerUserId');
+      }
+      url.searchParams.delete('offset');
+      window.location.href = url.toString();
+    }
+  </script>
 </body>
 </html>`;
 }

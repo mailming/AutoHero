@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.68
+// @version      3.5.74
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -15,7 +15,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.68";
+    const EXTENSION_VERSION = "3.5.74";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -29,9 +29,17 @@
         const runAfterArenaLoss = typeof simLab?.runAfterArenaLoss === 'function'
             ? (opts) => simLab.runAfterArenaLoss(opts)
             : null;
+        const attackTitanArena = typeof simLab?.attackTitanArena === 'function'
+            ? (opts) => simLab.attackTitanArena(opts)
+            : null;
+        const trainBestTitanPowerCounter = typeof simLab?.trainBestTitanPowerCounter === 'function'
+            ? (opts) => simLab.trainBestTitanPowerCounter(opts)
+            : null;
         return {
-            installed: !!(training || runAfterArenaLoss),
+            installed: !!(training || runAfterArenaLoss || attackTitanArena),
             runAfterArenaLoss,
+            attackTitanArena,
+            trainBestTitanPowerCounter,
         };
     }
 
@@ -7560,6 +7568,13 @@
         let isCheckCurrentTier = false;
         let currTier = 0;
         let countRivalsTier = 0;
+        /** Stop the tier after this many losses in a row, including trained retries. */
+        const TOE_MAX_FAIL_STREAK = 3;
+        /** Saved team plus one trained retry. A later pass will not attack this rival again. */
+        const TOE_MAX_FAILS_PER_RIVAL = 2;
+        let toeFailStreak = 0;
+        let toeRivalFails = {};
+        let toeEnded = false;
 
         const TOE_COUNTER_ELEMENT = {
             water: 'earth',
@@ -7837,6 +7852,7 @@
         }
 
         function checkTier(titanArena) {
+            if (toeEnded) return;
             if (titanArena.status === 'peace_time') {
                 endTitanArena('Peace_time', titanArena);
                 return;
@@ -7864,6 +7880,7 @@
         }
 
         function checkResultInfo(data) {
+            if (toeEnded) return;
             if (!data?.results) {
                 console.error(data);
                 startAgain();
@@ -7884,19 +7901,57 @@
             }, checkResultInfo);
         }
 
+        function toeRecordBattleWin() {
+            toeFailStreak = 0;
+        }
+
+        function toeRecordBattleFailure(rivalId, reason) {
+            const id = String(rivalId);
+            toeRivalFails[id] = (toeRivalFails[id] || 0) + 1;
+            toeFailStreak += 1;
+            console.log(
+                `[ToE] failure ${toeFailStreak}/${TOE_MAX_FAIL_STREAK}`,
+                id,
+                reason,
+                `rival ${toeRivalFails[id]}/${TOE_MAX_FAILS_PER_RIVAL}`
+            );
+            if (toeFailStreak >= TOE_MAX_FAIL_STREAK) {
+                console.log('[ToE] max failing loop reached, stopping');
+                setProgress(`${I18N('TITAN_ARENA')}: stopped after ${toeFailStreak} failures`);
+                endTitanArena('max failing loop', { streak: toeFailStreak, rivalId: id, reason });
+                return true;
+            }
+            return false;
+        }
+
         function checkRivals(rivals) {
+            if (toeEnded) return;
             finishListBattle = [];
+            let unfinished = 0;
             for (const n in rivals) {
-                if (rivals[n].attackScore < 250) {
+                if (!(rivals[n].attackScore < 250)) continue;
+                unfinished += 1;
+                if ((toeRivalFails[String(n)] || 0) < TOE_MAX_FAILS_PER_RIVAL) {
                     finishListBattle.push(n);
                 }
             }
-            console.log('[ToE] checkRivals', finishListBattle);
+            console.log('[ToE] checkRivals', finishListBattle.slice(), 'unfinished', unfinished);
+            if (!finishListBattle.length) {
+                if (unfinished > 0) {
+                    console.log('[ToE] unfinished rivals already hit the fail cap');
+                    endTitanArena('max failing loop', { unfinished, fails: toeRivalFails });
+                    return;
+                }
+                isCheckCurrentTier = true;
+                titanArenaGetStatus();
+                return;
+            }
             countRivalsTier = finishListBattle.length;
             roundRivals();
         }
 
         function roundRivals() {
+            if (toeEnded) return;
             const countRivals = finishListBattle.length;
             if (!countRivals) {
                 isCheckCurrentTier = true;
@@ -7904,13 +7959,126 @@
                 return;
             }
             currentRival = finishListBattle.pop();
+            if ((toeRivalFails[String(currentRival)] || 0) >= TOE_MAX_FAILS_PER_RIVAL) {
+                console.log('[ToE] skip rival at fail cap', currentRival);
+                roundRivals();
+                return;
+            }
             attempts = +currentRival;
             autoFixBestTeamPending = false;
             delete bestLossByRival[String(currentRival)];
             titanArenaStartBattle(currentRival);
         }
 
+        function toeAttackIds(team) {
+            return (Array.isArray(team) ? team : [])
+                .map(Number)
+                .filter((id) => id >= 4000 && id < 5000)
+                .slice(0, 5);
+        }
+
+        async function trainAndRetryToeRival(rivalId, savedTeam) {
+            const features = getArenaTrainingFeatures();
+            if (typeof features.trainBestTitanPowerCounter !== 'function') {
+                console.log('[ToE] titan training is not available');
+                return false;
+            }
+            setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>loss — training`);
+            const attackBelowTarget = getSimAttackMaxUpgrade();
+            console.log(
+                attackBelowTarget
+                    ? '[ToE] attack failed — training, then attack the best team even if power is under 90%'
+                    : '[ToE] attack failed — training for a 90% power counter',
+                rivalId
+            );
+            const trained = await features.trainBestTitanPowerCounter({
+                rivalId: String(rivalId),
+                minWinRate: 90,
+                attackBelowTarget,
+                excludeTitans: savedTeam,
+            });
+            if (!trained?.titans || toeAttackIds(trained.titans).length !== 5) {
+                console.log('[ToE] no 90% my-power counter, leaving this rival');
+                setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>no 90% counter`);
+                return false;
+            }
+            if (trained.belowTarget) {
+                console.log('[ToE] power test under 90% — attacking in game because Attack team max power is on', trained);
+            }
+
+            titan_arena = toeAttackIds(trained.titans);
+            setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${trained.winRate.toFixed(0)}% ${trained.label || ''}`.trim());
+            console.log('[ToE] retrying with trained power team', titan_arena, trained);
+            try {
+                const retry = await features.attackTitanArena({
+                    rivalId: String(rivalId),
+                    titans: titan_arena,
+                });
+                console.log('[ToE] trained attack', retry);
+                const retryScore = retry.attackScore != null ? retry.attackScore : (retry.win === true ? 'win' : 'loss');
+                setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${retryScore}`);
+                if (retry.win === true) {
+                    toeRecordBattleWin();
+                    return true;
+                }
+                return false;
+            } finally {
+                titan_arena = savedTeam;
+            }
+        }
+
+        async function runLiveToeRival(rivalId) {
+            const features = getArenaTrainingFeatures();
+            const savedTeam = toeAttackIds(titan_arena);
+            const titans = savedTeam.slice();
+            if (titans.length !== 5) throw new Error('ToE team needs 5 titans');
+            setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>attacking`);
+            let needsTraining = false;
+            try {
+                const first = await features.attackTitanArena({
+                    rivalId: String(rivalId),
+                    titans,
+                });
+                console.log('[ToE] live attack', first);
+                if (first.win === true) {
+                    toeRecordBattleWin();
+                    const scoreLabel = first.attackScore != null ? first.attackScore : 'OK';
+                    setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${scoreLabel}`);
+                    roundRivals();
+                    return;
+                }
+                needsTraining = true;
+            } catch (error) {
+                console.error('[ToE] live attack failed, starting training', error);
+                setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${error?.message || error}`);
+                needsTraining = true;
+            }
+            if (!needsTraining || toeEnded) return;
+
+            let trainedWin = false;
+            try {
+                trainedWin = await trainAndRetryToeRival(rivalId, savedTeam);
+            } catch (error) {
+                console.error('[ToE] training failed', error);
+                setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${error?.message || error}`);
+            }
+            if (toeEnded) return;
+            if (!trainedWin && toeRecordBattleFailure(rivalId, 'trained counter did not win')) return;
+            roundRivals();
+        }
+
         function titanArenaStartBattle(rivalId) {
+            if (toeEnded) return;
+            const features = getArenaTrainingFeatures();
+            if (typeof features.attackTitanArena === 'function') {
+                runLiveToeRival(rivalId).catch((error) => {
+                    console.error('[ToE] live attack failed', error);
+                    setProgress(`${I18N('TITAN_ARENA')}: ${error?.message || error}`);
+                    if (toeRecordBattleFailure(rivalId, error?.message || 'attack failed')) return;
+                    roundRivals();
+                });
+                return;
+            }
             send({
                 calls: [{
                     name: 'titanArenaStartBattle',
@@ -8056,6 +8224,7 @@
         }
 
         function titanArenaGetStatus() {
+            if (toeEnded) return;
             send({
                 calls: [{
                     name: 'titanArenaGetStatus',
@@ -8144,7 +8313,9 @@
         }
 
         function endTitanArena(reason, info) {
-            if (!['Peace_time', 'disabled'].includes(reason)) {
+            if (toeEnded) return;
+            toeEnded = true;
+            if (!['Peace_time', 'disabled', 'max failing loop'].includes(reason)) {
                 titanArenaFarmDailyReward();
             }
             if (info != null) console.log('[ToE]', reason, info);

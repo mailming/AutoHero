@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.34.5
+// @version      1.34.33
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.34.5';
+    const EXTENSION_VERSION = '1.34.33';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -799,6 +799,10 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             .slice(0, 5);
     }
 
+    function titanSetKey(titanIds) {
+        return filterFiveTitans(titanIds).sort((a, b) => a - b).join(',');
+    }
+
     function listConfiguredTitanAttackTeams(teams) {
         const out = [];
         const seen = new Set();
@@ -914,6 +918,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             const skills = root?.skills || root;
             const skill = skills?.[skillId] || skills?.[String(skillId)];
             if (!skill || typeof skill !== 'object') return null;
+            const element = String(skill.element || '').trim().toLowerCase();
+            if (element === 'primal') return 'primal';
+            if (element) return 'elemental';
             const label = String(
                 skill.type || skill.group || skill.category || skill.kind || skill.slot || ''
             ).toLowerCase();
@@ -923,6 +930,99 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             // fall through
         }
         return null;
+    }
+
+    let spiritArtifactCache = { at: 0, rows: [] };
+
+    function findPlayerTitanData() {
+        const root = window.$haxe;
+        if (!root) return null;
+        const Manager = Object.values(root).find(
+            (value) => typeof value === 'function' && value.j === 'game.mediator.gui.popup.GamePopupManager'
+        );
+        if (!Manager) return null;
+        let getInstance = null;
+        const props = Manager.__properties__ || {};
+        for (const key in props) {
+            if (props[key] === 'get_instance') getInstance = key;
+        }
+        let manager = null;
+        try {
+            manager = getInstance ? Manager[getInstance]() : null;
+        } catch {
+            manager = null;
+        }
+        if (!manager) return null;
+        const seen = new Set();
+        let found = null;
+        const walk = (value, depth) => {
+            if (found || !value || typeof value !== 'object' || depth > 6 || seen.has(value)) return;
+            seen.add(value);
+            if (seen.size > 5000) return;
+            if (value.__class__?.j === 'game.model.user.hero.PlayerTitanData') {
+                found = value;
+                return;
+            }
+            const children = Array.isArray(value) ? value : Object.values(value);
+            for (const child of children) {
+                if (child && typeof child === 'object') walk(child, depth + 1);
+            }
+        };
+        walk(manager, 0);
+        return found;
+    }
+
+    /** Equipped elemental + primal skill on each spirit totem. */
+    function collectPlayerSpiritArtifacts() {
+        if (Date.now() - spiritArtifactCache.at < 5000) return spiritArtifactCache.rows;
+        const data = findPlayerTitanData();
+        const rows = [];
+        if (data) {
+            const seen = new Set();
+            const artifacts = [];
+            const walk = (value, depth) => {
+                if (!value || typeof value !== 'object' || depth > 3 || seen.has(value)) return;
+                seen.add(value);
+                if (value.__class__?.j === 'game.model.user.hero.PlayerTitanSpiritArtifact') {
+                    artifacts.push(value);
+                    return;
+                }
+                for (const child of Object.values(value)) {
+                    if (child && typeof child === 'object') walk(child, depth + 1);
+                }
+            };
+            walk(data, 0);
+            for (const artifact of artifacts) {
+                const desc = Object.values(artifact).find(
+                    (value) => value?.__class__?.j === 'game.data.storage.artifact.TitanArtifactDescription'
+                );
+                let element = null;
+                try {
+                    const props = desc?.__class__?.prototype?.__properties__ || {};
+                    let key = null;
+                    for (const name in props) {
+                        if (props[name] === 'get_element') key = name;
+                    }
+                    const value = key && typeof desc[key] === 'function' ? desc[key]() : null;
+                    if (typeof value === 'string' && value.trim()) element = value.trim().toLowerCase();
+                } catch {
+                    element = null;
+                }
+                let elemental = null;
+                let primal = null;
+                for (const skill of Object.values(artifact)) {
+                    if (skill?.__class__?.j !== 'game.model.user.hero.PlayerTitanSpiritSkill') continue;
+                    const id = Number(skill.id);
+                    if (!Number.isFinite(id) || id <= 0) continue;
+                    const kind = titanSpiritSkillKind(id, lib);
+                    if (kind === 'elemental' && elemental == null) elemental = id;
+                    if (kind === 'primal' && primal == null) primal = id;
+                }
+                if (elemental || primal) rows.push({ element, elemental, primal });
+            }
+        }
+        spiritArtifactCache = { at: Date.now(), rows };
+        return rows;
     }
 
     function titanSpiritSkillPair(unit, lib) {
@@ -988,14 +1088,15 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         for (const [rawId, skill] of Object.entries(skills)) {
             const id = Number(rawId);
             if (!Number.isFinite(id)) continue;
+            const kind = titanSpiritSkillKind(id, lib);
             const el = String(skill?.element || skill?.totemElement || skill?.spiritElement || '')
                 .trim()
                 .toLowerCase();
-            if (!el) continue;
-            const bucket = ensure(el);
-            const kind = titanSpiritSkillKind(id, lib);
-            if (kind === 'elemental') bucket.elementals.push(id);
-            else if (kind === 'primal') bucket.primals.push(id);
+            if (kind === 'primal') {
+                ensure('primal').primals.push(id);
+                continue;
+            }
+            if (kind === 'elemental' && el) ensure(el).elementals.push(id);
         }
         return byEl;
     }
@@ -1019,20 +1120,32 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
     function spiritSkillPairsForElement(element, ownedById, lib, ownedOnly) {
         let elementals = [];
         let primals = [];
-        if (ownedOnly) {
-            const owned = collectOwnedSpiritSkillIdsForElement(element, ownedById, lib);
-            elementals = owned.elementals;
-            primals = owned.primals;
-        } else {
-            const indexed = indexSpiritSkillsByElement(lib)[element] || {};
-            elementals = indexed.elementals || [];
-            primals = indexed.primals || [];
-        }
         const pairs = [];
-        for (const elemental of elementals) {
-            for (const primal of primals) {
-                if (elemental && primal) pairs.push({ elemental, primal });
+        const pushPair = (elemental, primal) => {
+            if (!elemental || !primal) return;
+            if (pairs.some((pair) => pair.elemental === elemental && pair.primal === primal)) return;
+            pairs.push({ elemental, primal });
+        };
+        if (ownedOnly) {
+            const artifacts = collectPlayerSpiritArtifacts();
+            const equipped = artifacts.find((row) => row.element === element);
+            pushPair(equipped?.elemental, equipped?.primal);
+            elementals = [...new Set(artifacts.map((row) => row.elemental).filter(Boolean))];
+            primals = [...new Set(artifacts.map((row) => row.primal).filter(Boolean))];
+            if (!elementals.length || !primals.length) {
+                const owned = collectOwnedSpiritSkillIdsForElement(element, ownedById, lib);
+                if (!elementals.length) elementals = owned.elementals;
+                if (!primals.length) primals = owned.primals;
             }
+        }
+        if (!elementals.length || !primals.length) {
+            const indexed = indexSpiritSkillsByElement(lib);
+            const bucket = indexed[element] || {};
+            if (!elementals.length) elementals = bucket.elementals || [];
+            if (!primals.length) primals = bucket.primals?.length ? bucket.primals : (indexed.primal?.primals || []);
+        }
+        for (const elemental of elementals) {
+            for (const primal of primals) pushPair(elemental, primal);
         }
         return pairs;
     }
@@ -2016,14 +2129,64 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
 
         async function persistTitanRun(saveOpts) {
             if (saveOpts?.skipSave || saveOpts?.saveToBridge === false) return false;
-            const testerUserId = saveOpts.testerUserId != null
-                ? saveOpts.testerUserId
-                : await resolveCurrentTesterUserId();
+            const isMax = String(saveOpts?.powerMode || '').startsWith('max')
+                || saveOpts?.kind === 'titan-counter-max';
+            const needsProfile = !isMax && (saveOpts.testerUserId == null || !saveOpts.testerName);
+            const profile = needsProfile ? await resolveCurrentTesterProfile() : null;
+            const testerUserId = isMax
+                ? '0'
+                : (saveOpts.testerUserId != null ? saveOpts.testerUserId : profile?.userId);
+            const testerName = isMax
+                ? 'maxHeros'
+                : (saveOpts.testerName || profile?.name || null);
             const body = buildTitanBridgeSaveBody({
                 ...saveOpts,
                 testerUserId,
+                testerName,
             });
             return saveTitanResultToBridge(body);
+        }
+
+        async function fetchTitanCachedMaxCounters(titanIds, minWinRate) {
+            const ids = filterFiveTitans(titanIds);
+            if (ids.length !== 5) return [];
+            const floor = Number(minWinRate) > 0 ? Number(minWinRate) : CONSTANTS.DEFAULT_TARGET_WIN_RATE;
+            const params = new URLSearchParams({
+                comboKey: buildTitanComboKey(ids),
+                minWinRate: String(floor),
+                limit: '24',
+            });
+            try {
+                const res = await fetch(`${BRIDGE_URL}/training/titan/counters?${params}`);
+                if (!res.ok) {
+                    console.warn('[Arena Training] Titan max cache lookup failed:', res.status);
+                    return [];
+                }
+                const data = await res.json();
+                if (!data?.ok || !Array.isArray(data.max)) return [];
+                return data.max.filter((row) => (
+                    filterFiveTitans(row?.titans).length === 5 && Number(row.winRate) >= floor
+                ));
+            } catch (error) {
+                console.warn('[Arena Training] Titan max cache lookup error:', error.message);
+                return [];
+            }
+        }
+
+        function candidateFromCachedMax(row) {
+            const titans = filterFiveTitans(row.titans);
+            const label = row.label
+                || titans.map((id) => resolveTitanName(id, window.cheats, window.lib)).join(' · ');
+            return {
+                kind: 'cached-max',
+                id: row.teamId || row.attackKey || titans.join(','),
+                label,
+                titans,
+                mechanic: TITAN_DEMO_MECHANIC,
+                cachedMaxWinRate: Number(row.winRate),
+                cachedMaxWins: row.wins,
+                cachedMaxLosses: row.losses,
+            };
         }
 
         function resolveOpponentComboContext(opponentRaw, opponentMeta = {}) {
@@ -2072,18 +2235,27 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             }
         }
 
-        async function resolveCurrentTesterUserId() {
+        async function resolveCurrentTesterProfile() {
             try {
                 const response = await Send({
                     calls: [{ name: 'userGetInfo', args: {}, ident: 'userGetInfo' }],
                 });
                 const userInfo = response.results?.find((r) => r.ident === 'userGetInfo')?.result?.response || {};
                 const userId = userInfo?.userId ?? userInfo?.id ?? null;
-                return userId != null ? String(userId) : null;
+                const name = userInfo?.name ?? userInfo?.nickname ?? null;
+                return {
+                    userId: userId != null ? String(userId) : null,
+                    name: name != null && String(name).trim() ? String(name).trim() : null,
+                };
             } catch (e) {
                 console.warn('[Arena Training] Could not resolve tester user id:', e.message);
-                return null;
+                return { userId: null, name: null };
             }
+        }
+
+        async function resolveCurrentTesterUserId() {
+            const profile = await resolveCurrentTesterProfile();
+            return profile.userId;
         }
 
         async function fetchOpponentSkipCheck(comboKey, options = {}) {
@@ -4307,7 +4479,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             },
 
             /**
-             * Counter Suggest titan train: multi-sim each candidate; rotate meta on heavy losses.
+             * Counter Suggest titan train, same loop as hero counters:
+             * max→max until a lineup clears the max threshold, then that lineup at your power vs max defense.
+             * If your power misses the user threshold, exclude it and search the next max→max lineup.
              */
             async runTitanCounterSuggestTrain(defenseEntry, options = {}) {
                 if (!defenseEntry?.titans?.length) throw new Error('Invalid titan defense');
@@ -4317,20 +4491,42 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 const sims = Number(options.simulationsPerCombo) > 0
                     ? Number(options.simulationsPerCombo)
                     : TITAN_COUNTER_TRAIN_SIMS;
-                const rotateBelow = Number.isFinite(Number(options.rotateBelowWinRate))
-                    ? Number(options.rotateBelowWinRate)
-                    : TITAN_COUNTER_ROTATE_WIN_RATE;
-                const stopAt = Number.isFinite(Number(options.stopWinRate))
-                    ? Number(options.stopWinRate)
-                    : TITAN_COUNTER_STOP_WIN_RATE;
-                const candidates = buildTitanAttackCandidates(
+                const maxTargetWinRate = Number(
+                    options.maxTargetWinRate ?? options.targetWinRate ?? CONSTANTS.DEFAULT_TARGET_WIN_RATE
+                );
+                const userTargetWinRate = Number(
+                    options.userTeamTargetWinRate ?? CONSTANTS.DEFAULT_USER_TEAM_TARGET_WIN_RATE
+                );
+                const freshCandidates = buildTitanAttackCandidates(
                     options.attackTeamId,
                     attackContext.attackTeams,
                     options.metaLimit || TITAN_COUNTER_META_LIMIT
                 );
-                if (!candidates.length) {
+                const cachedMaxRows = options.skipCachedMax === false
+                    ? []
+                    : await fetchTitanCachedMaxCounters(defenseEntry.titans, maxTargetWinRate);
+                const cachedBySet = new Map();
+                const ordered = [];
+                for (const row of cachedMaxRows) {
+                    const cand = candidateFromCachedMax(row);
+                    const key = titanSetKey(cand.titans);
+                    if (!key || cachedBySet.has(key)) continue;
+                    cachedBySet.set(key, cand);
+                    ordered.push(cand);
+                }
+                for (const cand of freshCandidates) {
+                    if (cachedBySet.has(titanSetKey(cand.titans))) continue;
+                    ordered.push(cand);
+                }
+                if (!ordered.length) {
                     throw new Error('No attack or meta titan lineups to test');
                 }
+                if (cachedBySet.size) {
+                    console.log(
+                        `[Arena Training] Titan defense ${buildTitanComboKey(defenseEntry.titans)} has ${cachedBySet.size} cached max counter(s) — user power next, max training skipped for those`
+                    );
+                }
+                const maxAttempts = Number(options.maxCounterAttempts);
                 const defRanked = rankTitanElements(defenseEntry.titans, lib).slice(0, 2);
                 const defSlots = defenseSpiritPairsFromFusionList(
                     defenseEntry.titans,
@@ -4338,19 +4534,17 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     lib,
                     window.cheats
                 );
+                const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
                 const tried = [];
                 let best = null;
+                let bestMax = null;
                 let stoppedReason = null;
-                for (let index = 0; index < candidates.length; index += 1) {
-                    if (stopRequested) {
-                        stoppedReason = 'stopped';
-                        break;
-                    }
-                    await waitWhilePaused();
-                    const cand = candidates[index];
+                let userTargetMet = false;
+
+                const simCandidate = async (cand, attackMaxUpgrade) => {
                     const atkRanked = rankTitanElements(cand.titans, lib).slice(0, 2);
                     const atkSlots = atkRanked.map((el) => {
-                        if (cand.attackMaxUpgrade) {
+                        if (attackMaxUpgrade) {
                             const libPairs = spiritSkillPairsForElement(el, ownedById, lib, false);
                             return {
                                 element: el,
@@ -4363,19 +4557,6 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                             pair: skillsForTitanElement(el, cand.titans, ownedById, lib),
                         };
                     });
-                    const spiritArgsOverride = buildExplicitSpiritArgs(
-                        atkRanked,
-                        defRanked,
-                        atkSlots,
-                        defSlots
-                    );
-                    const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
-                    onProgress?.({
-                        index: index + 1,
-                        total: candidates.length,
-                        label: cand.label,
-                        phase: 'running',
-                    });
                     const summary = await runLocalSeededTitanDemo({
                         send: Send,
                         battleCalc: BattleCalc,
@@ -4386,10 +4567,15 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         count: sims,
                         mechanic: cand.mechanic || TITAN_DEMO_MECHANIC,
                         battleOptions: {
-                            attackMaxUpgrade: cand.attackMaxUpgrade === true,
+                            attackMaxUpgrade,
                             defenceMaxUpgrade: true,
                             clearSpiritsWhenMaxUpgrade: false,
-                            spiritArgsOverride,
+                            spiritArgsOverride: buildExplicitSpiritArgs(
+                                atkRanked,
+                                defRanked,
+                                atkSlots,
+                                defSlots
+                            ),
                         },
                         log: (msg) => console.log(msg),
                         setProgress: (msg) => HWHFuncs.setProgress?.(msg, true),
@@ -4398,79 +4584,179 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         getActionTs,
                         throwIfSendError,
                     });
-                    const row = {
+                    return {
+                        ...summary,
                         kind: cand.kind,
                         candidateId: cand.id,
                         label: cand.label,
                         attackTitans: cand.titans,
-                        attackMaxUpgrade: !!cand.attackMaxUpgrade,
-                        ...summary,
+                        mechanic: cand.mechanic || TITAN_DEMO_MECHANIC,
+                        attackMaxUpgrade,
+                        phase: attackMaxUpgrade ? 'max' : 'power',
                     };
-                    tried.push(row);
-                    if (!best || row.winRate > best.winRate) best = row;
-                    if (options.saveToBridge !== false) {
-                        await persistTitanRun({
-                            sessionId: `titan-counter-${defenseEntry.id || 'live'}-${index}-${Date.now()}`,
-                            kind: cand.kind === 'meta' ? 'titan-counter-meta' : 'titan-counter-team',
-                            powerMode: cand.attackMaxUpgrade ? 'max→max' : 'power→max',
-                            defenseEntry,
-                            attackTitans: cand.titans,
-                            attackLabel: cand.label,
-                            attackTeamId: cand.id,
-                            mechanic: cand.mechanic,
-                            summary: row,
-                        });
-                    }
-                    onProgress?.({
-                        index: index + 1,
-                        total: candidates.length,
-                        label: cand.label,
-                        phase: 'done',
-                        winRate: row.winRate,
-                        wins: row.wins,
-                        losses: row.losses,
-                        totalSims: row.total,
+                };
+
+                const saveRow = async (row, index, phase) => {
+                    if (options.saveToBridge === false) return;
+                    await persistTitanRun({
+                        sessionId: `titan-counter-${phase}-${defenseEntry.id || 'live'}-${index}-${Date.now()}`,
+                        kind: phase === 'max' ? 'titan-counter-max' : 'titan-counter-power',
+                        powerMode: phase === 'max' ? 'max→max' : 'power→max',
+                        defenseEntry,
+                        attackTitans: row.attackTitans,
+                        attackLabel: row.label,
+                        attackTeamId: row.candidateId,
+                        mechanic: row.mechanic,
+                        summary: row,
                     });
-                    if (row.winRate >= stopAt) {
-                        stoppedReason = 'target';
+                };
+
+                for (let index = 0; index < ordered.length; index += 1) {
+                    if (stopRequested) {
+                        stoppedReason = 'stopped';
                         break;
                     }
-                    if (row.winRate < rotateBelow) {
-                        continue;
+                    if (Number.isFinite(maxAttempts) && maxAttempts > 0 && index >= maxAttempts) {
+                        stoppedReason = 'max-attempts';
+                        break;
                     }
+                    await waitWhilePaused();
+                    const cand = ordered[index];
+                    const progressBase = {
+                        index: index + 1,
+                        total: ordered.length,
+                        label: cand.label,
+                        maxTargetWinRate,
+                        userTargetWinRate,
+                    };
+                    let maxRow = null;
+                    if (cand.kind === 'cached-max') {
+                        maxRow = {
+                            kind: cand.kind,
+                            candidateId: cand.id,
+                            label: cand.label,
+                            attackTitans: cand.titans,
+                            mechanic: cand.mechanic,
+                            winRate: cand.cachedMaxWinRate,
+                            wins: cand.cachedMaxWins,
+                            losses: cand.cachedMaxLosses,
+                            phase: 'max',
+                            attackMaxUpgrade: true,
+                            skipped: true,
+                            skipReason: 'cached_max',
+                        };
+                        tried.push(maxRow);
+                        if (!bestMax || maxRow.winRate > bestMax.winRate) bestMax = maxRow;
+                        console.log(
+                            `[Arena Training] Titan max→max cached ${cand.cachedMaxWinRate.toFixed(1)}% ${cand.label} — testing your power`
+                        );
+                        onProgress?.({
+                            ...progressBase,
+                            phase: 'max-cached',
+                            winRate: maxRow.winRate,
+                            wins: maxRow.wins,
+                            losses: maxRow.losses,
+                        });
+                    } else {
+                        onProgress?.({ ...progressBase, phase: 'max-running' });
+                        maxRow = await simCandidate(cand, true);
+                        tried.push(maxRow);
+                        if (!bestMax || maxRow.winRate > bestMax.winRate) bestMax = maxRow;
+                        await saveRow(maxRow, index, 'max');
+                        onProgress?.({
+                            ...progressBase,
+                            phase: 'max-done',
+                            winRate: maxRow.winRate,
+                            wins: maxRow.wins,
+                            losses: maxRow.losses,
+                            totalSims: maxRow.total,
+                        });
+                        if (stopRequested) {
+                            stoppedReason = 'stopped';
+                            break;
+                        }
+                        if (maxRow.winRate < maxTargetWinRate) {
+                            console.log(
+                                `[Arena Training] Titan max→max ${cand.label} ${maxRow.winRate?.toFixed?.(1) ?? maxRow.winRate}% < ${maxTargetWinRate}% — next lineup`
+                            );
+                            continue;
+                        }
+                    }
+
+                    onProgress?.({
+                        ...progressBase,
+                        phase: 'power-running',
+                        maxWinRate: maxRow.winRate,
+                    });
+                    const powerRow = await simCandidate(cand, false);
+                    powerRow.maxWinRate = maxRow.winRate;
+                    tried.push(powerRow);
+                    if (!best || powerRow.winRate > best.winRate) best = powerRow;
+                    await saveRow(powerRow, index, 'power');
+                    onProgress?.({
+                        ...progressBase,
+                        phase: 'power-done',
+                        winRate: powerRow.winRate,
+                        wins: powerRow.wins,
+                        losses: powerRow.losses,
+                        totalSims: powerRow.total,
+                        maxWinRate: maxRow.winRate,
+                    });
+                    if (powerRow.winRate >= userTargetWinRate) {
+                        userTargetMet = true;
+                        if (options.findBestPower === true) {
+                            console.log(
+                                `[Arena Training] Titan power→max ${cand.label} ${powerRow.winRate?.toFixed?.(1) ?? powerRow.winRate}% — keep looking for a higher one`
+                            );
+                            continue;
+                        }
+                        stoppedReason = 'user-target';
+                        console.log(
+                            `[Arena Training] Titan power→max ${cand.label} reached ${userTargetWinRate}%+`
+                        );
+                        break;
+                    }
+                    console.log(
+                        `[Arena Training] Titan power→max ${cand.label} ${powerRow.winRate?.toFixed?.(1) ?? powerRow.winRate}% < ${userTargetWinRate}% — another max→max`
+                    );
                 }
-                if (!stoppedReason && tried.length) stoppedReason = 'exhausted';
+                if (!stoppedReason) {
+                    stoppedReason = bestMax && bestMax.winRate >= maxTargetWinRate ? 'exhausted' : 'no-max-counter';
+                }
                 const trainPayload = {
                     kind: 'titan-counter-train',
                     defenseId: defenseEntry.id,
                     label: defenseEntry.label,
                     simsPerCandidate: sims,
-                    rotateBelowWinRate: rotateBelow,
-                    stopWinRate: stopAt,
+                    cachedMaxCount: cachedBySet.size,
+                    maxTargetWinRate,
+                    userTargetWinRate,
+                    userTargetMet,
                     stoppedReason,
-                    best,
+                    best: best || bestMax,
+                    bestMax,
+                    bestPower: best,
                     tried,
-                    candidatesTested: tried.length,
+                    candidatesTested: ordered.length
+                        ? new Set(tried.map((row) => row.candidateId)).size
+                        : 0,
                 };
-                if (options.saveToBridge !== false && best) {
+                if (options.saveToBridge !== false && trainPayload.best) {
                     await persistTitanRun({
                         sessionId: `titan-counter-session-${defenseEntry.id || 'live'}-${Date.now()}`,
                         kind: 'titan-counter-train',
-                        powerMode: best.attackMaxUpgrade ? 'max→max' : 'power→max',
+                        powerMode: trainPayload.best.attackMaxUpgrade ? 'max→max' : 'power→max',
                         defenseEntry,
-                        attackTitans: best.attackTitans,
-                        attackLabel: best.label,
-                        attackTeamId: best.candidateId,
-                        summary: best,
+                        attackTitans: trainPayload.best.attackTitans,
+                        attackLabel: trainPayload.best.label,
+                        attackTeamId: trainPayload.best.candidateId,
+                        summary: trainPayload.best,
                         payload: {
                             stoppedReason,
-                            candidatesTested: tried.length,
-                            tried: tried.map((t) => ({
-                                label: t.label,
-                                winRate: t.winRate,
-                                wins: t.wins,
-                                losses: t.losses,
-                            })),
+                            userTargetMet,
+                            maxTargetWinRate,
+                            userTargetWinRate,
+                            candidatesTested: trainPayload.candidatesTested,
                         },
                     });
                 }
@@ -4884,7 +5170,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         return { open, refreshAttackTeam };
     }
     // --- Counter Suggest panel (merged from Arena Counter Suggest HwH Ext) ---
-    const COUNTER_SUGGEST_VERSION = '1.34.5';
+        const COUNTER_SUGGEST_VERSION = '1.34.33';
     function initializeCounterSuggestPanel({ HWHClasses, HWHFuncs, Send, cheats, lib, training }) {
         let titanTrainingPageRef = null;
         const EXTENSION_NAME = 'Arena Counter Suggest';
@@ -4919,6 +5205,12 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         const POLL_IDLE_MS = 2500;
         const POPUP_CLASS = 'game.view.popup.team.ArenaAttackTeamGatherPopupWithEnemyTeam';
         const MEDIATOR_CLASS = 'game.mediator.gui.popup.arena.ArenaAttackTeamGatherPopupMediator';
+        const TEAM_GATHER_POPUP_CLASSES = [
+            POPUP_CLASS,
+            'game.view.popup.team.TeamGatherPopup',
+            'game.common.statedTeamGather.StateBasedTeamGatherPopup',
+        ];
+        const TEAM_GATHER_MEDIATOR_PATTERN = /ArenaAttackTeamGatherPopupMediator|TitanArenaEnemyPopupMediator|TeamGatherPopupMediator/i;
         const CD_ATTACK_POPUP_CLASS = 'game.mechanics.clanDomination.popup.ClanDominationSelectAttackTargetPopup';
         const CD_ATTACK_MEDIATOR_CLASS = 'game.mechanics.clanDomination.mediator.ClanDominationSelectAttackTargetPopupMediator';
         const CD_MAP_POPUP_CLASS = 'game.mechanics.clanDomination.popup.ClanDominationMapPopup';
@@ -4972,6 +5264,8 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             selectedTitanAttackId: null,
             titanLabBest: { fusion: null, team: null },
             titanCounterBest: null,
+            /** Saved titan counters for the open defense: { mine, max }. */
+            titanSavedCounters: { mine: [], max: [], bestByAttack: {} },
         };
         const clanDominationEnemyCache = new Map();
         let clanDominationFetchInFlight = new Map();
@@ -5085,6 +5379,37 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         function clearSelection() {
             panelState.selected = null;
             panelState.simBest = null;
+            panelState.selectedTitanCombo = null;
+            panelState.selectedTitanCounterKey = null;
+        }
+
+        function titanCounterKey(entry) {
+            return `${entry?.source || 'titan'}:${entry?.id || titanLineupKey(entry?.titans)}`;
+        }
+
+        function rememberTitanCounter(entry) {
+            const titans = (entry?.titans || []).map(Number).filter((id) => id >= TITAN_ID_MIN);
+            if (titans.length !== 5) return false;
+            panelState.selectedTitanCounterKey = titanCounterKey(entry);
+            panelState.selectedTitanCombo = {
+                titans,
+                label: entry.label || entry.teamLabel || '',
+                source: entry.source || '',
+            };
+            if (entry.source === 'team' && entry.id) panelState.selectedTitanAttackId = entry.id;
+            return true;
+        }
+
+        function resolveSelectedTitanCombo() {
+            const picked = panelState.selectedTitanCombo;
+            const titans = (picked?.titans || []).map(Number).filter((id) => id >= TITAN_ID_MIN);
+            if (titans.length === 5) return { ...picked, titans };
+            const team = resolveTitanAttackForPanel();
+            const teamTitans = (team?.titans || []).map(Number).filter((id) => id >= TITAN_ID_MIN);
+            if (teamTitans.length === 5) {
+                return { titans: teamTitans, label: team.label || '', source: team.id || 'team' };
+            }
+            return null;
         }
 
         function resolveTitanAttackForPanel() {
@@ -5559,7 +5884,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
 
             // Catch game-initiated RPCs (map player click), not only extension Send().
             const originalXhrSend = XMLHttpRequest.prototype.send;
-            XMLHttpRequest.prototype.send = function ahCounterSuggestCdXhrSend(body) {
+            function ahCounterSuggestCdXhrSend(body) {
                 let tracked = [];
                 try {
                     tracked = parseRpcCalls(body).filter((call) => call.name === 'clanDomination_getEnemyTeams');
@@ -5580,7 +5905,8 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     }, { once: true });
                 }
                 return originalXhrSend.apply(this, arguments);
-            };
+            }
+            XMLHttpRequest.prototype.send = ahCounterSuggestCdXhrSend;
 
             const currentSend = typeof window.Send === 'function' ? window.Send : Send;
             const wrappedSend = typeof currentSend === 'function'
@@ -5695,8 +6021,19 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             return Number.isFinite(raw) && raw > 0 ? raw : 0;
         }
 
+        function isTitanUnitId(id) {
+            const n = Number(id);
+            return Number.isFinite(n) && n >= TITAN_ID_MIN && n < TITAN_ID_MAX + 1000;
+        }
+
         function unitsArrayFromBattleTeam(team) {
             if (!team) return [];
+            try {
+                const viaTitans = callSemantic(team, 'get_titans');
+                if (Array.isArray(viaTitans) && viaTitans.length) return viaTitans;
+            } catch {
+                // continue
+            }
             try {
                 const viaHeroes = callSemantic(team, 'get_heroes');
                 if (Array.isArray(viaHeroes) && viaHeroes.length) return viaHeroes;
@@ -5726,6 +6063,8 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         return id > 0 && id < 6000;
                     });
                     if (heroish.length >= 4) return value;
+                    const titanish = value.filter((entry) => isTitanUnitId(callUnitId(entry)));
+                    if (titanish.length >= 4) return value;
                 }
             } catch {
                 // continue
@@ -5740,6 +6079,68 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 return units.map(Number).filter((id) => id > 0 && id < 6000);
             }
             return units.map(callUnitId).filter((id) => id > 0 && id < 6000);
+        }
+
+        function extractTitansFromBattleTeam(team) {
+            const units = unitsArrayFromBattleTeam(team);
+            if (!units.length) return [];
+            if (typeof units[0] === 'number' || typeof units[0] === 'string') {
+                return units.map(Number).filter(isTitanUnitId);
+            }
+            return units.map(callUnitId).filter(isTitanUnitId);
+        }
+
+        function titanIdFromEntry(entry) {
+            if (entry == null) return 0;
+            const direct = Number(entry.id ?? entry._id ?? entry.titanId);
+            if (isTitanUnitId(direct)) return direct;
+            try {
+                const titan = callSemantic(entry, 'get_titan')
+                    || callSemantic(entry, 'get_titanEntry')
+                    || null;
+                const nested = Number(
+                    titan?._id ?? titan?.id
+                    ?? callSemantic(titan, 'get_id')
+                    ?? callSemantic(callSemantic(titan, 'get_titan'), 'get_id')
+                );
+                if (isTitanUnitId(nested)) return nested;
+                const desc = callSemantic(titan, 'get_titan');
+                const fromDesc = Number(desc?._id ?? desc?.id);
+                if (isTitanUnitId(fromDesc)) return fromDesc;
+            } catch {
+                // continue
+            }
+            return 0;
+        }
+
+        /**
+         * ToE gather stores PlayerTitanArenaEnemy, not a hero BattleTeam.
+         * Slot order lives on TitanEntryValueObject arrays; rawData.titans is an id map.
+         */
+        function extractTitansFromTitanArenaEnemy(enemy) {
+            if (!enemy || typeof enemy !== 'object') return [];
+            try {
+                for (const value of Object.values(enemy)) {
+                    if (!Array.isArray(value) || value.length < 5) continue;
+                    const ids = value.map(titanIdFromEntry).filter(isTitanUnitId);
+                    if (ids.length >= 5) return ids.slice(0, 5);
+                }
+            } catch {
+                // continue
+            }
+            try {
+                const raw = callSemantic(enemy, 'get_rawData') || enemy.rawData || null;
+                const map = raw?.titans;
+                if (map && typeof map === 'object') {
+                    const ids = Object.values(map)
+                        .map((unit) => Number(unit?.id ?? unit))
+                        .filter(isTitanUnitId);
+                    if (ids.length >= 5) return ids.slice(0, 5);
+                }
+            } catch {
+                // continue
+            }
+            return [];
         }
 
         function pickDefenceTeamFromEnemy(enemy) {
@@ -5778,6 +6179,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             }
             for (const team of teamCandidates) {
                 if (extractHeroesFromBattleTeam(team).length === 5) return team;
+                if (extractTitansFromBattleTeam(team).length === 5) return team;
             }
             return null;
         }
@@ -6171,26 +6573,110 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             return deepCollectFavorMap(entry, heroIds);
         }
 
-        function extractFromPlayerArenaEnemy(enemy) {
-            if (!enemy || typeof enemy !== 'object') return null;
-
-            // Prefer UserInfo.get_id — _id / name-prefix parsing often disagrees with arenaFindEnemies.
+        function readEnemyIdentity(enemy) {
             let userId = Number(
                 callSemantic(enemy, 'get_id')
                 ?? enemy._id
                 ?? enemy.userId
                 ?? enemy.id
             );
-            if (!Number.isFinite(userId) || userId <= 0) {
-                const named = callSemantic(enemy, 'get_name');
+            let raw = null;
+            try {
+                raw = callSemantic(enemy, 'get_rawData') || null;
+            } catch {
+                raw = null;
+            }
+            if (!Number.isFinite(userId) || userId === 0) {
+                const rawId = Number(raw?.userId);
+                if (Number.isFinite(rawId) && rawId !== 0) userId = rawId;
+            }
+            if (!Number.isFinite(userId) || userId === 0) {
+                const named = callSemantic(enemy, 'get_name') || callSemantic(enemy, 'get_nickname');
                 if (typeof named === 'string') {
                     const fromName = Number(String(named).split(/\s+/)[0]);
                     if (Number.isFinite(fromName) && fromName > 0) userId = fromName;
                 }
             }
+            let isBot = raw?.isBot === true;
+            try {
+                if (callSemantic(enemy, 'get_isBot') === true) isBot = true;
+            } catch {
+                // continue
+            }
+            return { userId, raw, isBot };
+        }
+
+        /** Skip localization keys such as LIB_TITAN_ARENA_GRAND_GUARDIAN_SLOT_9_LIGHT. */
+        function readableEnemyName(enemy, raw) {
+            const candidates = [];
+            try {
+                const nick = callSemantic(enemy, 'get_nickname');
+                if (typeof nick === 'string') candidates.push(nick);
+            } catch {
+                // continue
+            }
+            try {
+                const named = callSemantic(enemy, 'get_name');
+                if (typeof named === 'string') candidates.push(named);
+            } catch {
+                // continue
+            }
+            const userData = raw?.userData;
+            if (userData) candidates.push(userData.nickname, userData.nick, userData.name);
+            if (typeof enemy?.name === 'string') candidates.push(enemy.name);
+            for (const value of candidates) {
+                if (typeof value !== 'string') continue;
+                const trimmed = value.trim();
+                if (!trimmed || trimmed.startsWith('LIB_')) continue;
+                return trimmed;
+            }
+            return null;
+        }
+
+        function extractFromPlayerArenaEnemy(enemy) {
+            if (!enemy || typeof enemy !== 'object') return null;
+
+            // Computer ToE guardians use a negative userId (isBot). Real players stay positive.
+            const { userId, raw, isBot } = readEnemyIdentity(enemy);
+            const titanLineup = extractTitansFromTitanArenaEnemy(enemy);
+            if (titanLineup.length === 5 && Number.isFinite(userId) && userId !== 0) {
+                return {
+                    mode: 'titanArena',
+                    unitKind: 'titan',
+                    userId,
+                    isBot,
+                    name: readableEnemyName(enemy, raw),
+                    titans: titanLineup,
+                    heroes: [],
+                    pet: 0,
+                    banner: 0,
+                    bannerStones: {},
+                    favor: {},
+                    comboKey: buildTitanComboKey(titanLineup),
+                };
+            }
+
             if (!Number.isFinite(userId) || userId <= 0) return null;
 
             const team = pickDefenceTeamFromEnemy(enemy);
+            const titans = extractTitansFromBattleTeam(team);
+            if (titans.length === 5) {
+                return {
+                    mode: 'titanArena',
+                    unitKind: 'titan',
+                    userId,
+                    isBot,
+                    name: readableEnemyName(enemy, raw),
+                    titans,
+                    heroes: [],
+                    pet: 0,
+                    banner: 0,
+                    bannerStones: {},
+                    favor: {},
+                    comboKey: buildTitanComboKey(titans),
+                };
+            }
+
             const heroes = extractHeroesFromBattleTeam(team);
             if (heroes.length !== 5) return null;
 
@@ -6236,7 +6722,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         ?? enemyUser?.id
                         ?? enemyUser?.userId
                     );
-                    if (Number.isFinite(userId) && userId > 0 && enemy) {
+                    if (Number.isFinite(userId) && userId !== 0 && enemy) {
                         fromEnemy = extractFromPlayerArenaEnemy({ ...enemy, _id: userId });
                     }
                 } catch {
@@ -6266,14 +6752,29 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             return fromEnemy;
         }
 
+        function findOpenTeamGatherPopup() {
+            for (const className of TEAM_GATHER_POPUP_CLASSES) {
+                const popups = getOpenPopupsByClass(className);
+                if (popups.length) return popups[0];
+            }
+            return null;
+        }
+
         function readEnemyFromGather() {
-            const popups = getOpenPopupsByClass(POPUP_CLASS);
-            if (!popups.length) return null;
-            const popup = popups[0];
-            const mediator = getMediatorFromPopup(popup);
+            const popup = findOpenTeamGatherPopup();
+            if (!popup) return null;
+            const mediator = getMediatorFromPopup(
+                popup,
+                null,
+                TEAM_GATHER_MEDIATOR_PATTERN
+            );
             const extracted = extractEnemyFromMediator(mediator);
 
             if (!extracted) return { popup, mediator, enemy: null };
+
+            if (isTitanConquestEnemy(extracted)) {
+                return { popup, mediator, enemy: { ...extracted } };
+            }
 
             return {
                 popup,
@@ -6970,6 +7471,16 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             });
 
             attackBtn.addEventListener('click', () => {
+                if (isTitanConquestEnemy(panelState.enemy)) {
+                    onTitanCounterAttack().catch((error) => {
+                        console.error(`[${EXTENSION_NAME}] titan attack failed:`, error);
+                        panelState.status = 'error';
+                        panelState.message = error?.message || String(error);
+                        panelState.attacking = false;
+                        render();
+                    });
+                    return;
+                }
                 const selected = panelState.selected;
                 if (!selected?.match) return;
                 onSuggestClick(selected.match, selected.source).catch((error) => {
@@ -7116,6 +7627,116 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     wrap.style.gridTemplateColumns = '1fr';
                 }
 
+                return wrap;
+            }
+
+            function savedRateForTitans(titanIds) {
+                const saved = panelState.titanSavedCounters?.bestByAttack?.[titanLineupKey(titanIds)];
+                if (!saved || saved.winRate == null) return null;
+                return saved;
+            }
+
+            function titanSavedIsMax(row) {
+                const mode = String(row?.powerMode || '');
+                return mode.startsWith('max') || row?.kind === 'titan-counter-max';
+            }
+
+            function titanSavedMeetsTarget(row) {
+                return row?.winRate != null && Number(row.winRate) >= 90;
+            }
+
+            function counterEntryFromSaved(row, source) {
+                return {
+                    id: row.teamId || row.attackKey,
+                    source,
+                    label: row.label || (source === 'max' ? 'Max counter' : 'Saved counter'),
+                    titans: row.titans,
+                    mechanic: 'clan_pvp_titan',
+                    winRate: row.winRate,
+                    wins: row.wins,
+                    losses: row.losses,
+                    note: source === 'max' ? 'max→max' : 'your power',
+                    attackMaxUpgrade: source === 'max',
+                };
+            }
+
+            function myTitanCounterEntries() {
+                return (panelState.titanSavedCounters?.mine || [])
+                    .filter((row) => titanSavedMeetsTarget(row) && !titanSavedIsMax(row))
+                    .map((row) => counterEntryFromSaved(row, 'mine'));
+            }
+
+            function maxTitanCounterEntries() {
+                const explicit = panelState.titanSavedCounters?.max;
+                const rows = Array.isArray(explicit)
+                    ? explicit
+                    : (panelState.titanSavedCounters?.mine || []).filter(titanSavedIsMax);
+                return rows
+                    .filter(titanSavedMeetsTarget)
+                    .map((row) => counterEntryFromSaved(row, 'max'));
+            }
+
+            function hwdailyTitanCounterEntries(enemy) {
+                return hwdailyCountersForEnemy(enemy?.titans).map((preset) => {
+                    const saved = savedRateForTitans(preset.titans);
+                    return {
+                        id: preset.id,
+                        source: 'hwdaily',
+                        label: preset.label,
+                        titans: preset.titans,
+                        mechanic: TITAN_DEMO_MECHANIC,
+                        winRate: saved?.winRate ?? null,
+                        wins: saved?.wins ?? null,
+                        losses: saved?.losses ?? null,
+                        note: preset.note || (preset.totems || []).join('+'),
+                        attackMaxUpgrade: true,
+                    };
+                });
+            }
+
+            function renderTitanCounterRow(entry) {
+                const wrap = document.createElement('div');
+                const selected = panelState.selectedTitanCounterKey === titanCounterKey(entry);
+                wrap.className = ['row-wrap', selected ? 'selected' : ''].filter(Boolean).join(' ');
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'row';
+                button.disabled = isBusy();
+                button.title = 'Select this titan counter';
+                const rate = entry.winRate != null && Number.isFinite(Number(entry.winRate))
+                    ? `${Math.round(Number(entry.winRate))}%`
+                    : '';
+                button.innerHTML = `
+                    <div class="row-main">${escapePanelText(formatTitanLineup(entry.titans, (id) => resolveTitanName(id, cheats, lib)))}</div>
+                    <div class="row-meta">
+                        <span>${escapePanelText(entry.label || '')}${entry.note ? ` · ${escapePanelText(entry.note)}` : ''}</span>
+                        <span class="row-rate">${escapePanelText(rate)}</span>
+                    </div>
+                `;
+                button.addEventListener('click', () => {
+                    if (isBusy()) return;
+                    rememberTitanCounter(entry);
+                    render(true);
+                });
+                const demoBtn = document.createElement('button');
+                demoBtn.type = 'button';
+                demoBtn.className = 'simlab-btn';
+                demoBtn.textContent = 'Demo';
+                demoBtn.title = 'Demo this lineup against the open titan defense';
+                demoBtn.disabled = isBusy();
+                demoBtn.addEventListener('click', (event) => {
+                    event.stopPropagation();
+                    rememberTitanCounter(entry);
+                    runLiveTitanCounterDemo(entry).catch((error) => {
+                        console.error(`[${EXTENSION_NAME}] Titan counter demo failed:`, error);
+                        panelState.status = 'error';
+                        panelState.message = error?.message || String(error);
+                        panelState.training = false;
+                        render();
+                    });
+                });
+                wrap.appendChild(button);
+                wrap.appendChild(demoBtn);
                 return wrap;
             }
 
@@ -7278,8 +7899,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                             panelState.selected.source
                         );
                     }
-                } else {
-                    clearSelection();
+                } else if (panelState.selected || panelState.simBest) {
+                    panelState.selected = null;
+                    panelState.simBest = null;
                 }
 
                 const signature = [
@@ -7305,6 +7927,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     panelState.titanLabBest?.team?.winRate ?? '',
                     panelState.titanCounterBest?.winRate ?? '',
                     Object.entries(panelState.titanDemoResults || {}).map(([k, v]) => `${k}:${v?.winRate}`).join(';'),
+                    panelState.selectedTitanCounterKey || '',
+                    (panelState.titanSavedCounters?.mine || []).map((row) => `${row.attackKey}:${row.winRate}`).join(';'),
+                    (panelState.titanSavedCounters?.max || []).map((row) => `${row.attackKey}:${row.winRate}`).join(';'),
                     atPower.map((m) => selectionKey(m, 'power')).join(';'),
                     maxBeat.map((m) => selectionKey(m, 'max')).join(';'),
                 ].join('|');
@@ -7316,7 +7941,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     : (isCd ? 'Counter · Domination' : 'Counter Suggest');
                 panelNote.textContent = showPicker && !enemy
                     ? 'Pick a defense · or open Arena gather / CD attack'
-                    : (isTitanEnemy ? 'Fusion lab max→max · Team lab power→max' : 'Select · Attack · Sim / Train');
+                    : (isTitanEnemy ? 'My counters · Max counters · 90%+' : 'Select · Attack · Sim / Train');
                 enemyLabel.textContent = enemy
                     ? (isTitanEnemy
                         ? `vs ${enemy.name || enemy.userId}${enemy.levelId != null ? ` @${enemy.levelId}` : ''} · ${enemy.titans.map((id) => resolveTitanName(id, cheats, lib)).join(', ')}`
@@ -7389,16 +8014,18 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
 
                 maxBeatEl.innerHTML = '';
                 if (isTitanEnemy && maxSectionTitle) {
-                    const myTeams = panelState.titanAttackTeams || [];
-                    maxSectionTitle.innerHTML = `My attack teams <span class="count" id="maxBeatCount">${myTeams.length}</span>`;
-                    if (!myTeams.length) {
+                    const maxCounters = maxTitanCounterEntries();
+                    maxSectionTitle.innerHTML = `Max counters <span class="count" id="maxBeatCount">${maxCounters.length}</span>`;
+                    if (!maxCounters.length) {
                         const empty = document.createElement('div');
                         empty.className = 'empty';
-                        empty.textContent = 'Set clan_pvp_titan, clan_global_pvp_titan, or titan_arena in-game';
+                        empty.textContent = panelState.status === 'loading'
+                            ? 'Loading max counters…'
+                            : 'No 90%+ max counters yet';
                         maxBeatEl.appendChild(empty);
                     } else {
-                        for (const team of myTeams) {
-                            maxBeatEl.appendChild(renderMyTitanAttackRow(team));
+                        for (const entry of maxCounters) {
+                            maxBeatEl.appendChild(renderTitanCounterRow(entry));
                         }
                     }
                 } else {
@@ -7419,10 +8046,19 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
 
                 atPowerEl.innerHTML = '';
                 if (isTitanEnemy && powerSectionTitle) {
-                    const shown = Math.min(HWDAILY_TITAN_COUNTER_LIST.length, TITAN_HWDLIST_LIMIT);
-                    powerSectionTitle.innerHTML = `HWDaily counters <span class="count" id="atPowerCount">${shown}</span>`;
-                    for (const preset of HWDAILY_TITAN_COUNTER_LIST.slice(0, TITAN_HWDLIST_LIMIT)) {
-                        atPowerEl.appendChild(renderTitanPresetRow(preset));
+                    const mine = myTitanCounterEntries();
+                    powerSectionTitle.innerHTML = `My counters <span class="count" id="atPowerCount">${mine.length}</span>`;
+                    if (!mine.length) {
+                        const empty = document.createElement('div');
+                        empty.className = 'empty';
+                        empty.textContent = panelState.status === 'loading'
+                            ? 'Loading your counters…'
+                            : 'No 90%+ counters at your power yet';
+                        atPowerEl.appendChild(empty);
+                    } else {
+                        for (const entry of mine) {
+                            atPowerEl.appendChild(renderTitanCounterRow(entry));
+                        }
                     }
                 } else {
                     if (powerSectionTitle) {
@@ -7449,7 +8085,10 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 }
 
                 const selected = panelState.selected;
-                const canAttack = !!(selected?.match && enemy?.userId && !isBusy() && !isTitanEnemy);
+                const titanCombo = isTitanEnemy ? resolveSelectedTitanCombo() : null;
+                const canAttack = isTitanEnemy
+                    ? !!(titanCombo && enemy?.userId && !isBusy())
+                    : !!(selected?.match && enemy?.userId && !isBusy());
                 if (selected?.match) {
                     const simBest = panelState.simBest?.key === selected.key ? panelState.simBest : null;
                     const isSimSel = selected.source === 'simlab';
@@ -7473,7 +8112,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     `;
                     attackBtn.textContent = panelState.attacking ? 'Attacking…' : 'Attack';
                 } else if (isTitanEnemy) {
-                    const atkPick = resolveTitanAttackForPanel();
+                    const atkPick = titanCombo || resolveTitanAttackForPanel();
                     const liveId = `aoc-live-${enemy.userId}`;
                     const live = atkPick
                         ? panelState.titanDemoResults[titanDemoResultKey(atkPick.id, liveId)]
@@ -7511,7 +8150,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         ? 'Set Guild War (clan_pvp_titan) and/or CoW (clan_global_pvp_titan) team'
                         : '';
                 } else if (isTitanEnemy) {
-                    trainHint.textContent = `Train = ${TITAN_COUNTER_TRAIN_SIMS} sims/candidate, rotate meta if <${TITAN_COUNTER_ROTATE_WIN_RATE}% wins`;
+                    trainHint.textContent = `Train: max→max until ${CONSTANTS.DEFAULT_TARGET_WIN_RATE}%, then your power vs max until ${CONSTANTS.DEFAULT_USER_TEAM_TARGET_WIN_RATE}%`;
                 } else if (needsTrainingData()) {
                     trainHint.textContent = panelState.counters?.reason === 'opponent_not_found'
                         ? 'No DB data — Train to gather'
@@ -7523,7 +8162,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     ? '…'
                     : (isTitanEnemy ? 'Train' : 'Train');
                 trainBtn.title = isTitanEnemy
-                    ? `Run ${TITAN_COUNTER_TRAIN_SIMS} demo battles per lineup; rotate HWDaily meta on heavy losses`
+                    ? `Max vs max first (${CONSTANTS.DEFAULT_TARGET_WIN_RATE}%+), then your power vs max (${CONSTANTS.DEFAULT_USER_TEAM_TARGET_WIN_RATE}%+). Miss the power bar and the next max lineup is tested.`
                     : 'Run Arena Training on this defense (demo battles)';
                 trainBtn.disabled = !canTrain || panelState.training || (isBusy() && !panelState.training);
                 if (titanLabBox) titanLabBox.hidden = !isTitanEnemy || !showCounterSections;
@@ -8266,29 +8905,105 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             };
         }
 
+        function titanElementFromId(titanId) {
+            const id = Number(titanId);
+            if (id >= 4050) return 'distortion';
+            if (id >= 4040) return 'light';
+            if (id >= 4030) return 'dark';
+            if (id >= 4020) return 'earth';
+            if (id >= 4010) return 'fire';
+            return 'water';
+        }
+
+        function titanLineupKey(titanIds) {
+            return (Array.isArray(titanIds) ? titanIds : [])
+                .map(Number)
+                .filter((id) => id >= TITAN_ID_MIN && id < TITAN_ID_MAX + 1000)
+                .sort((a, b) => a - b)
+                .join(',');
+        }
+
+        function hwdailyCountersForEnemy(enemyTitans) {
+            const counts = {};
+            for (const id of enemyTitans || []) {
+                const element = titanElementFromId(id);
+                counts[element] = (counts[element] || 0) + 1;
+            }
+            const dominant = Object.entries(counts).sort((a, b) => b[1] - a[1])[0]?.[0];
+            const answer = {
+                water: 'earth',
+                fire: 'water',
+                earth: 'fire',
+                dark: 'light',
+                light: 'dark',
+                distortion: 'water',
+            }[dominant];
+            const scored = HWDAILY_TITAN_COUNTER_LIST.map((preset, index) => {
+                const totems = (preset.totems || []).map((totem) => String(totem).toLowerCase());
+                const titanHits = (preset.titans || [])
+                    .filter((id) => answer && titanElementFromId(id) === answer).length;
+                const totemHits = answer ? totems.filter((totem) => totem === answer).length : 0;
+                return { preset, index, score: totemHits * 3 + titanHits };
+            });
+            scored.sort((a, b) => b.score - a.score || a.index - b.index);
+            return scored.slice(0, TITAN_HWDLIST_LIMIT).map((row) => row.preset);
+        }
+
+        async function fetchTitanSavedCounters(enemy) {
+            if (!enemy?.comboKey) return { mine: [], max: [], bestByAttack: {} };
+            const { userId } = await resolveCurrentTesterUserId();
+            const params = new URLSearchParams({ comboKey: enemy.comboKey });
+            if (userId) params.set('testerUserId', String(userId));
+            const res = await fetch(`${BRIDGE_URL}/training/titan/counters?${params}`);
+            if (!res.ok) throw new Error(`Bridge HTTP ${res.status}`);
+            const data = await res.json();
+            if (!data?.ok) throw new Error(data?.reason || 'Titan counters unavailable');
+            return {
+                mine: Array.isArray(data.mine) ? data.mine : [],
+                max: Array.isArray(data.max) ? data.max : [],
+                bestByAttack: data.bestByAttack && typeof data.bestByAttack === 'object'
+                    ? data.bestByAttack
+                    : {},
+            };
+        }
+
         async function loadCountersForEnemy(enemy) {
             if (!enemy?.comboKey) return;
             if (isTitanConquestEnemy(enemy)) {
                 lastComboKey = enemy.comboKey;
                 panelState.status = 'loading';
-                panelState.message = 'Loading your titan teams…';
+                panelState.message = 'Loading titan counters…';
                 panelState.counters = { atPower: [], maxBeat: [] };
                 panelState.simOptions = [];
                 clearSelection();
                 panelController?.render();
                 try {
-                    panelState.titanAttackContext = await training.loadOwnedTitans({ preferClanPvpTitan: true });
-                    panelState.titanAttackTeams = panelState.titanAttackContext.attackTeams || [];
+                    const [attackContext, saved] = await Promise.all([
+                        training.loadOwnedTitans({ preferClanPvpTitan: true }),
+                        fetchTitanSavedCounters(enemy).catch((error) => {
+                            console.warn(`[${EXTENSION_NAME}] titan counter fetch failed:`, error);
+                            return { mine: [], max: [], bestByAttack: {} };
+                        }),
+                    ]);
+                    if (lastComboKey !== enemy.comboKey) return;
+                    panelState.titanAttackContext = attackContext;
+                    panelState.titanAttackTeams = attackContext?.attackTeams || [];
+                    panelState.titanSavedCounters = saved;
                     ensureDefaultTitanAttackSelection();
-                    const n = panelState.titanAttackTeams.length;
+                    const mineCount = (saved.mine || []).filter((row) => (
+                        row?.winRate != null && Number(row.winRate) >= 90
+                        && !String(row.powerMode || '').startsWith('max')
+                    )).length;
+                    const maxCount = (saved.max || []).filter((row) => (
+                        row?.winRate != null && Number(row.winRate) >= 90
+                    )).length;
                     panelState.status = 'ready';
-                    panelState.message = n
-                        ? `AoC titans — ${n} attack team(s); pick team · Demo live or HWDaily`
-                        : 'Set Guild War, CoW, or ToE titan team (5 titans) in-game';
+                    panelState.message = `My counters ${mineCount} · Max counters ${maxCount}`;
                 } catch (error) {
                     console.warn(`[${EXTENSION_NAME}] titan team load failed:`, error);
                     panelState.titanAttackTeams = [];
                     panelState.titanAttackContext = null;
+                    panelState.titanSavedCounters = { mine: [], max: [], bestByAttack: {} };
                     panelState.status = 'error';
                     panelState.message = error?.message || String(error);
                 }
@@ -8422,11 +9137,16 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         }
 
         function buildTitanDefenseEntryFromEnemy(enemy) {
+            const bot = enemy?.isBot === true || Number(enemy?.userId) < 0;
+            const name = enemy?.name && !String(enemy.name).startsWith('LIB_')
+                ? String(enemy.name).trim()
+                : '';
             return {
                 id: `aoc-live-${enemy.userId}`,
-                label: `AoC live @${enemy.levelId ?? enemy.userId}`,
+                userId: enemy?.userId != null ? String(enemy.userId) : null,
+                label: name || (bot ? 'Computer' : `AoC @${enemy.userId}`),
                 titans: enemy.titans,
-                note: enemy.name || '',
+                note: name,
                 totems: [],
             };
         }
@@ -8497,6 +9217,50 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             }
         }
 
+        async function runLiveTitanCounterDemo(entry) {
+            if (panelState.training || isBusy()) return;
+            const enemy = panelState.enemy;
+            if (!isTitanConquestEnemy(enemy) || enemy.titans?.length !== 5) {
+                throw new Error('Open a titan gather defense first');
+            }
+            if (!Array.isArray(entry?.titans) || entry.titans.length !== 5) {
+                throw new Error('Counter needs 5 titans');
+            }
+            if (typeof training?.runTitanDemoVsDefense !== 'function') {
+                throw new Error('Titan demo training API missing');
+            }
+            const defenseEntry = buildTitanDefenseEntryFromEnemy(enemy);
+            panelState.training = true;
+            panelState.status = 'training';
+            panelState.message = `Demo: ${entry.label || 'counter'} vs ${enemy.name || enemy.userId}…`;
+            panelController?.render();
+            try {
+                const result = await training.runTitanDemoVsDefense(defenseEntry, {
+                    preferClanPvpTitan: true,
+                    attackContext: panelState.titanAttackContext,
+                    attackTitans: entry.titans,
+                    attackTeamId: entry.id,
+                    attackLabel: entry.label,
+                    mechanic: entry.mechanic || TITAN_DEMO_MECHANIC,
+                    attackMaxUpgrade: entry.attackMaxUpgrade === true,
+                    simulationsPerCombo: DEFAULT_TITAN_DEMO_SIMULATIONS,
+                });
+                const key = titanDemoResultKey(entry.id, defenseEntry.id);
+                panelState.titanDemoResults[key] = result;
+                panelState.message = `${entry.label || 'Counter'}: ${result.winRate.toFixed(0)}% (${result.wins}W/${result.losses}L)`;
+                panelState.status = 'done';
+                try {
+                    panelState.titanSavedCounters = await fetchTitanSavedCounters(enemy);
+                } catch (error) {
+                    console.warn(`[${EXTENSION_NAME}] titan counter refresh failed:`, error);
+                }
+                return result;
+            } finally {
+                panelState.training = false;
+                panelController?.render(true);
+            }
+        }
+
         async function runTitanDemoFromPanel(defenseEntry, options = {}) {
             if (panelState.training) return;
             if (isBusy()) return;
@@ -8554,7 +9318,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             const attackPick = resolveTitanAttackForPanel();
             panelState.training = true;
             panelState.status = 'training';
-            panelState.message = `Titan train: scanning lineups (${TITAN_COUNTER_TRAIN_SIMS} sims each)…`;
+            panelState.message = `Titan train: max→max, then your power vs max (${TITAN_COUNTER_TRAIN_SIMS} sims)…`;
             panelController?.render();
             HWHFuncs.setProgress?.(`${EXTENSION_NAME}: titan counter train…`, true);
             try {
@@ -8565,10 +9329,22 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         attackTeamId: attackPick?.id,
                         preferClanPvpTitan: true,
                         onProgress: (ev) => {
-                            if (ev.phase === 'running') {
-                                panelState.message = `Train ${ev.index}/${ev.total}: ${ev.label} · ${TITAN_COUNTER_TRAIN_SIMS} sims…`;
+                            const rate = Number(ev.winRate);
+                            const rateText = Number.isFinite(rate)
+                                ? ` → ${rate.toFixed(0)}% (${ev.wins}W/${ev.losses}L)`
+                                : '';
+                            if (ev.phase === 'max-running') {
+                                panelState.message = `Max→max ${ev.index}/${ev.total}: ${ev.label}…`;
+                            } else if (ev.phase === 'max-cached') {
+                                panelState.message = `Cached max ${Number(ev.winRate).toFixed(0)}% · your power ${ev.index}/${ev.total}: ${ev.label}…`;
+                            } else if (ev.phase === 'max-done') {
+                                panelState.message = `Max→max ${ev.index}/${ev.total}: ${ev.label}${rateText}`;
+                            } else if (ev.phase === 'power-running') {
+                                panelState.message = `Your power vs max ${ev.index}/${ev.total}: ${ev.label}…`;
+                            } else if (ev.phase === 'power-done') {
+                                panelState.message = `Your power vs max ${ev.index}/${ev.total}: ${ev.label}${rateText}`;
                             } else {
-                                panelState.message = `Train ${ev.index}/${ev.total}: ${ev.label} → ${Number(ev.winRate || 0).toFixed(0)}% (${ev.wins}W/${ev.losses}L)`;
+                                panelState.message = `Train ${ev.index}/${ev.total}: ${ev.label}${rateText}`;
                             }
                             panelController?.render();
                         },
@@ -8576,12 +9352,19 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 );
                 panelState.titanCounterBest = payload.best;
                 const best = payload.best;
-                panelState.message = best
-                    ? `Best: ${best.winRate.toFixed(0)}% · ${best.label} (${best.wins}W/${best.losses}L, ${payload.candidatesTested} tried) · saved → bridge /training/titan-view`
-                    : `No viable counter (${payload.candidatesTested} tried)`;
+                panelState.message = payload.userTargetMet && best
+                    ? `Your power ${best.winRate.toFixed(0)}% · ${best.label} (max ${Number(best.maxWinRate ?? payload.bestMax?.winRate ?? 0).toFixed(0)}%)`
+                    : (best
+                        ? `Stopped: best ${best.phase === 'power' ? 'power' : 'max'} ${best.winRate.toFixed(0)}% · ${best.label} · ${payload.stoppedReason}`
+                        : `No titan counter tested (${payload.stoppedReason || 'empty'})`);
                 panelState.status = 'done';
                 if (best?.candidateId && best.kind === 'team') {
                     panelState.selectedTitanAttackId = best.candidateId;
+                }
+                try {
+                    panelState.titanSavedCounters = await fetchTitanSavedCounters(enemy);
+                } catch (error) {
+                    console.warn(`[${EXTENSION_NAME}] titan counter refresh failed:`, error);
                 }
                 console.log(`[${EXTENSION_NAME}] Titan counter train:`, payload);
             } finally {
@@ -9135,6 +9918,804 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 goldSimLab,
                 powerMode: best.powerMode || 'power→max',
             };
+        }
+
+        function normalizeUint32Seed(value) {
+            const seed = Number(value);
+            if (!Number.isFinite(seed)) return null;
+            return seed < 0 ? seed + 4294967296 : seed;
+        }
+
+        const TOE_ATTACKER_INPUT = ['auto', 0, 0, 'auto', 0, 0];
+
+        function toeProgressVersion(battle, wave) {
+            if (wave?.v != null) return wave.v;
+            try {
+                const typeKey = String(battle?.type || 'titan_arena');
+                const cfg = lib?.data?.battleConfig?.[typeKey]?.config
+                    || (typeof lib?.getData === 'function' ? lib.getData('battleConfig')?.[typeKey]?.config : null);
+                const fromLib = cfg?.battleVersion ?? cfg?.version;
+                if (fromLib != null) return Number(fromLib);
+            } catch (_) { /* ignore */ }
+            return 303;
+        }
+
+        function absorbToeReseed(session, resp) {
+            if (!resp) return;
+            const seed = normalizeUint32Seed(resp.seed);
+            if (seed != null && !session.rs.includes(seed)) session.rs.push(seed);
+            if (resp.issueProof) {
+                const nextIndex = Number(resp.issueProof.reseedIndex);
+                const prevIndex = Number(session.proof?.reseedIndex);
+                if (!session.proof || !Number.isFinite(prevIndex) || !Number.isFinite(nextIndex) || nextIndex >= prevIndex) {
+                    session.proof = structuredClone(resp.issueProof);
+                    if (session.proof.rejectedCount == null) session.proof.rejectedCount = 0;
+                }
+            }
+            session.sawReseed = true;
+        }
+
+        function installToeSeedCapture(session) {
+            const originalSend = XMLHttpRequest.prototype.send;
+            function ahToeReseedXhrSend(body) {
+                let saw = false;
+                try {
+                    const text = typeof body === 'string' ? body : null;
+                    const parsed = text ? JSON.parse(text) : null;
+                    saw = (parsed?.calls || []).some((call) => call?.name === 'battleSeed_next');
+                } catch (_) { /* ignore */ }
+                if (saw) {
+                    session.sawReseed = true;
+                    const xhr = this;
+                    const previous = xhr.onreadystatechange;
+                    xhr.onreadystatechange = function ahToeReseedStateChange() {
+                        if (xhr.readyState === 4) {
+                            try {
+                                let response = xhr.response;
+                                if (typeof response === 'string') response = JSON.parse(response);
+                                for (const row of response?.results || []) {
+                                    absorbToeReseed(session, row?.result?.response);
+                                }
+                            } catch (error) {
+                                console.warn(`[${EXTENSION_NAME}] ToE reseed capture failed:`, error);
+                            }
+                        }
+                        if (typeof previous === 'function') return previous.apply(this, arguments);
+                    };
+                }
+                return originalSend.apply(this, arguments);
+            }
+            XMLHttpRequest.prototype.send = ahToeReseedXhrSend;
+            return () => {
+                if (XMLHttpRequest.prototype.send === ahToeReseedXhrSend) {
+                    XMLHttpRequest.prototype.send = originalSend;
+                }
+            };
+        }
+
+        function shapeToeProgressWave(wave, battle, session) {
+            const shaped = { ...wave };
+            const startSeed = normalizeUint32Seed(battle?.seed ?? shaped.seed);
+            if (startSeed != null) shaped.seed = startSeed;
+            shaped.v = toeProgressVersion(battle, shaped);
+            shaped.b = shaped.b ?? 0;
+            const calcRs = Array.isArray(shaped.rs) ? shaped.rs.map((seed) => normalizeUint32Seed(seed) ?? seed) : [];
+            const sessionRs = session?.rs?.map((seed) => normalizeUint32Seed(seed) ?? seed) ?? [];
+            const rs = calcRs.length ? calcRs : sessionRs;
+            if (rs.length) shaped.rs = rs;
+            const proof = shaped.proof || session?.proof;
+            if (proof) {
+                shaped.proof = structuredClone(proof);
+                if (shaped.proof.rejectedCount == null) shaped.proof.rejectedCount = 0;
+            }
+            const atk = shaped.attackers && typeof shaped.attackers === 'object' ? { ...shaped.attackers } : {};
+            atk.input = Array.isArray(atk.input) && atk.input.length ? atk.input : [...TOE_ATTACKER_INPUT];
+            atk.heroes = atk.heroes && typeof atk.heroes === 'object' && !Array.isArray(atk.heroes) ? atk.heroes : {};
+            shaped.attackers = atk;
+            const def = shaped.defenders && typeof shaped.defenders === 'object' ? { ...shaped.defenders } : {};
+            def.input = Array.isArray(def.input) ? def.input : [];
+            const defHeroes = def.heroes;
+            const defEmpty = defHeroes == null
+                || (Array.isArray(defHeroes) && defHeroes.length === 0)
+                || (typeof defHeroes === 'object' && !Array.isArray(defHeroes) && Object.keys(defHeroes).length === 0);
+            def.heroes = defEmpty ? {} : defHeroes;
+            shaped.defenders = def;
+            return {
+                v: shaped.v,
+                b: shaped.b,
+                seed: shaped.seed,
+                attackers: { input: shaped.attackers.input, heroes: shaped.attackers.heroes },
+                defenders: { input: shaped.defenders.input, heroes: shaped.defenders.heroes },
+                ...(shaped.rs?.length ? { rs: shaped.rs } : {}),
+                ...(shaped.proof ? { proof: shaped.proof } : {}),
+            };
+        }
+
+        async function calcTitanArenaBattle(battle) {
+            const battleType = 'get_titanClanPvp';
+            const needsProof = !!battle?.effects?.ultReseed;
+            const session = { rs: [], proof: null, sawReseed: false };
+            const uninstall = needsProof ? installToeSeedCapture(session) : () => {};
+            try {
+                const calcFn = window.BattleCalc || cheats.BattleCalc;
+                const calc = await new Promise((resolve, reject) => {
+                    const timer = setTimeout(() => reject(new Error('BattleCalc timed out')), 120000);
+                    try {
+                        calcFn(battle, battleType, (result) => {
+                            clearTimeout(timer);
+                            resolve(result);
+                        });
+                    } catch (error) {
+                        clearTimeout(timer);
+                        reject(error);
+                    }
+                });
+                const progress = Array.isArray(calc?.progress) ? calc.progress.slice() : [];
+                if (progress[0]) progress[0] = shapeToeProgressWave(progress[0], battle, session);
+                const wave = progress[0];
+                if (needsProof && !(wave?.rs?.length && wave?.proof)) {
+                    throw new Error(
+                        session.sawReseed
+                            ? 'ToE reseed was seen but the server proof is incomplete, so the fight was not submitted'
+                            : 'ToE BattleCalc did not collect the server reseed proof, so the fight was not submitted'
+                    );
+                }
+                return { ...calc, progress };
+            } finally {
+                uninstall();
+            }
+        }
+
+        function readToeEndRecord(response) {
+            const body = response?.results?.[0]?.result?.response ?? response?.results?.[0]?.result ?? null;
+            if (!body || typeof body !== 'object') return null;
+            const score = body.attackScoreEarned ?? body.attackScore ?? body.scoreEarned ?? null;
+            if (score == null && !body.replay && !body.reward) return null;
+            return { body, score };
+        }
+
+        function findPrototypeMethod(obj, predicate) {
+            let proto = obj?.__class__?.prototype;
+            const seen = new Set();
+            while (proto && !seen.has(proto)) {
+                seen.add(proto);
+                for (const key of Object.getOwnPropertyNames(proto)) {
+                    const fn = proto[key];
+                    if (typeof fn !== 'function') continue;
+                    if (predicate(key, fn)) return fn;
+                }
+                proto = Object.getPrototypeOf(proto);
+            }
+            return null;
+        }
+
+        function findOpenTitanGatherMediator() {
+            const popups = getOpenPopupsByClass('game.view.popup.team.ArenaAttackTeamGatherPopupWithEnemyTeam');
+            for (const popup of popups) {
+                const mediator = getMediatorFromPopup(
+                    popup,
+                    'game.mechanics.titan_arena.mediator.TitanArenaAttackTeamGatherPopupMediator',
+                    /TitanArenaAttackTeamGatherPopupMediator/
+                );
+                if (mediator) return mediator;
+            }
+            return null;
+        }
+
+        function teamUnitIds(team) {
+            const units = callSemantic(team, 'get_units');
+            const list = Array.isArray(units) ? units : (Array.isArray(team?.tC) ? team.tC : []);
+            return list.map((unit) => Number(typeof unit?.G === 'function' ? unit.G() : unit)).filter((id) => id >= TITAN_ID_MIN);
+        }
+
+        function toeCommandHasResponse(command) {
+            try {
+                return command?.result?.Za?.() != null;
+            } catch (error) {
+                return false;
+            }
+        }
+
+        // Loss salvage listens on checkChangeSend and Events.emit waits for it.
+        // A losing first team then sits there for minutes, the submit timer fires,
+        // and the later winning retry is not held so it looks like only retries work.
+        function installToeLiveSendBypass() {
+            const Events = window.HWHFuncs?.Events;
+            if (!Events || typeof Events.emit !== 'function' || Events.emit.__ahToeLiveBypass) return;
+            const original = Events.emit.bind(Events);
+            const wrapped = async function ahToeEmit(event, ...args) {
+                const call = args[1];
+                if (event === 'checkChangeSend' && call?.name === 'titanArenaEndBattle' && window.AH_TOE_LIVE_BATTLE) {
+                    console.log(`[${EXTENSION_NAME}] live ToE end — sending without salvage`);
+                    return true;
+                }
+                return original(event, ...args);
+            };
+            wrapped.__ahToeLiveBypass = true;
+            Events.emit = wrapped;
+        }
+
+        let toeEndSentHook = null;
+        let toeEndResponseHook = null;
+
+        function toeOutcomeFromResponse(call, response) {
+            const replayResult = response?.replay?.result;
+            const sent = call?.args?.result;
+            const win = typeof replayResult?.win === 'boolean'
+                ? replayResult.win
+                : (typeof sent?.win === 'boolean' ? sent.win : null);
+            return {
+                ok: true,
+                win,
+                stars: replayResult?.stars ?? sent?.stars ?? null,
+                attackScoreEarned: response?.attackScoreEarned ?? null,
+                attackScore: response?.attackScore ?? response?.scoreEarned ?? null,
+            };
+        }
+
+        function installToeEndResponseWatch() {
+            const Events = window.HWHFuncs?.Events;
+            if (!Events?.on || Events.__ahToeEndWatch) return;
+            Events.on('checkChangeResponse', (_xhr, call) => {
+                if (call?.name !== 'titanArenaEndBattle' || typeof toeEndResponseHook !== 'function') return;
+                const error = call.result?.error;
+                if (error) {
+                    toeEndResponseHook(null, error);
+                    return;
+                }
+                toeEndResponseHook(toeOutcomeFromResponse(call, call.result?.response || null), null);
+            });
+            Events.__ahToeEndWatch = true;
+        }
+
+        function installToeSequenceLink() {
+            const Sequence = findClass('game.mechanics.titan_arena.model.TitanArenaBattleSequence');
+            const proto = Sequence?.prototype;
+            if (!proto || proto.__ahToeSdn || typeof proto.sDn !== 'function') return;
+            const original = proto.sDn;
+            proto.sDn = function ahToeSdn(command) {
+                window.__ahToeLiveSequence = this;
+                return original.apply(this, arguments);
+            };
+            proto.__ahToeSdn = true;
+        }
+
+        // Fkn attaches the finish callback after the end command returns. If that
+        // command already finished inside the send, the callback never runs.
+        function installToeFknBridge() {
+            const Sequence = findClass('game.mechanics.titan_arena.model.TitanArenaBattleSequence');
+            const proto = Sequence?.prototype;
+            if (!proto || proto.__ahToeFkn || typeof proto.Fkn !== 'function') return;
+            const originalFkn = proto.Fkn;
+            proto.Fkn = function ahToeFkn(battle) {
+                if (battle?.__ahToeFknCalled) return;
+                if (battle) battle.__ahToeFknCalled = true;
+                this.__ahToeCibRan = false;
+                if (typeof toeEndSentHook === 'function') toeEndSentHook();
+                const list = findToeCommandList(gameModelInstance());
+                const End = findClass('game.mechanics.titan_arena.model.command.CommandTitanArenaEndBattle');
+                const listProto = list?.__class__?.prototype;
+                let key = null;
+                if (listProto && End?.name) {
+                    for (const name of Object.getOwnPropertyNames(listProto)) {
+                        const fn = listProto[name];
+                        if (typeof fn !== 'function') continue;
+                        if (Function.prototype.toString.call(fn).includes(`new ${End.name}`)) {
+                            key = name;
+                            break;
+                        }
+                    }
+                }
+                const originalSend = key ? listProto[key] : null;
+                let command = null;
+                if (originalSend) {
+                    listProto[key] = function ahToeCaptureEnd() {
+                        command = originalSend.apply(this, arguments);
+                        return command;
+                    };
+                }
+                try {
+                    const result = originalFkn.apply(this, arguments);
+                    if (command && !this.__ahToeCibRan && toeCommandHasResponse(command)) {
+                        const sequence = this;
+                        const finished = command;
+                        setTimeout(() => {
+                            if (sequence.__ahToeCibRan) return;
+                            console.log(`[${EXTENSION_NAME}] ToE end finished before its callback, delivering it`);
+                            try {
+                                sequence.Cib(finished);
+                            } catch (error) {
+                                console.warn(`[${EXTENSION_NAME}] ToE end delivery failed:`, error);
+                            }
+                        }, 0);
+                    }
+                    return result;
+                } finally {
+                    if (originalSend) listProto[key] = originalSend;
+                }
+            };
+            proto.__ahToeFkn = true;
+        }
+
+        function installToeAutoSubmit() {
+            installToeLiveSendBypass();
+            installToeFknBridge();
+            installToeSequenceLink();
+            installToeEndResponseWatch();
+            const Thread = findClass('game.battle.controller.thread.TitanArenaBattleThread');
+            const proto = Thread?.prototype;
+            if (proto && !proto.__ahToeAutoSubmit && typeof proto.Dm === 'function') {
+                const originalDm = proto.Dm;
+                proto.Dm = function ahToeAutoDm() {
+                    const result = originalDm.apply(this, arguments);
+                    const thread = this;
+                    let forwarded = false;
+                    let skipError = '';
+                    // Do not call mU().then(). The game stores one completion callback
+                    // there, and a second listener replaces the submit.
+                    const drive = (attempt) => {
+                        if (thread.__ahToeFinished) {
+                            console.log(`[${EXTENSION_NAME}] ToE battle finished, submitting`);
+                            return;
+                        }
+                        try {
+                            const ui = typeof thread.Cu === 'function' ? thread.Cu() : thread.D2;
+                            if (ui?.Sr?.hza && typeof ui.Sr.hza.C$ === 'function') ui.Sr.hza.C$(true);
+                            // EAe nudges the clock with Ub() while time is still 0.
+                            // That nudge crashes until the battle view has ticked once.
+                            const wave = thread.FG;
+                            const time = Number(wave?.mc?.nd?.time);
+                            const skipReady = !!(
+                                wave
+                                && wave.Psa
+                                && wave.wd
+                                && typeof wave.EAe === 'function'
+                                && time > 0
+                            );
+                            if (!forwarded && skipReady) {
+                                wave.EAe();
+                                forwarded = true;
+                                console.log(`[${EXTENSION_NAME}] ToE battle fast-forwarded to submit`);
+                            } else if (!wave && attempt >= 8 && thread.wd && typeof thread.UPk === 'function' && !thread.Bpb) {
+                                thread.UPk();
+                            }
+                        } catch (error) {
+                            const message = error?.message || String(error);
+                            if (message !== skipError) {
+                                skipError = message;
+                                console.warn(`[${EXTENSION_NAME}] ToE auto submit failed:`, error);
+                            }
+                        }
+                        if (!thread.__ahToeFinished && attempt < 120) setTimeout(() => drive(attempt + 1), 500);
+                    };
+                    setTimeout(() => drive(0), 300);
+                    return result;
+                };
+                proto.__ahToeAutoSubmit = true;
+            }
+            if (proto && !proto.__ahToeFinishMark && typeof proto.xBj === 'function') {
+                const originalXBj = proto.xBj;
+                proto.xBj = function ahToeXBj() {
+                    this.__ahToeFinished = true;
+                    const result = originalXBj.apply(this, arguments);
+                    // Elc keeps one callback. If that callback is not the submit,
+                    // the fight ends and titanArenaEndBattle is never sent.
+                    if (window.AH_TOE_LIVE_BATTLE && !this.__ahToeFknCalled) {
+                        const sequence = window.__ahToeLiveSequence;
+                        if (sequence && typeof sequence.Fkn === 'function') {
+                            console.log(`[${EXTENSION_NAME}] ToE finished without a submit, sending the end now`);
+                            try {
+                                sequence.Fkn(this);
+                            } catch (error) {
+                                console.warn(`[${EXTENSION_NAME}] ToE end send failed:`, error);
+                            }
+                        }
+                    }
+                    return result;
+                };
+                proto.__ahToeFinishMark = true;
+            }
+
+            const RoundEnd = findClass('game.mechanics.titan_arena.mediator.TitanArenaRoundEndPopupMediator');
+            const roundProto = RoundEnd?.prototype;
+            if (roundProto && !roundProto.__ahToeAutoSkip && typeof roundProto.createPopup === 'function') {
+                const originalCreate = roundProto.createPopup;
+                roundProto.createPopup = function ahToeAutoRound() {
+                    const popup = originalCreate.apply(this, arguments);
+                    const mediator = this;
+                    setTimeout(() => {
+                        try {
+                            if (typeof mediator.$me === 'function') mediator.$me();
+                        } catch (error) {
+                            console.warn(`[${EXTENSION_NAME}] ToE round skip failed:`, error);
+                        }
+                    }, 0);
+                    return popup;
+                };
+                roundProto.__ahToeAutoSkip = true;
+            }
+        }
+
+        function startGameTitanArenaBattle(titans) {
+            const mediator = findOpenTitanGatherMediator();
+            if (!mediator) throw new Error('Open the ToE attack popup first');
+            const enemy = callSemantic(mediator, 'get_enemy');
+            const readTeam = findPrototypeMethod(mediator, (key) => key === 'mq');
+            const team = typeof readTeam === 'function' ? readTeam.call(mediator) : null;
+            const arena = mediator.player?.dl;
+            if (!enemy || !team || !arena) throw new Error('ToE battle starter is not available on the open popup');
+            const applyTeam = findPrototypeMethod(
+                team,
+                (_key, fn) => {
+                    const src = Function.prototype.toString.call(fn);
+                    return src.includes('this.tC') && src.includes('.Td.ib');
+                }
+            );
+            if (typeof applyTeam !== 'function') throw new Error('Could not apply the selected titan combo');
+            applyTeam.call(team, mediator.player, titans);
+            const applied = teamUnitIds(team);
+            if (applied.length !== 5 || applied.some((id, index) => id !== titans[index])) {
+                throw new Error(`Selected combo was not applied (${applied.join(', ')})`);
+            }
+            const Sequence = findClass('game.mechanics.titan_arena.model.TitanArenaBattleSequence');
+            const ctorName = Sequence?.name;
+            const startBattle = findPrototypeMethod(arena, (_key, fn) => {
+                const src = Function.prototype.toString.call(fn);
+                return ctorName
+                    ? src.includes(`new ${ctorName}(`) && src.includes('.start()')
+                    : src.includes('.start()') && src.includes('this.player');
+            });
+            if (typeof startBattle !== 'function') throw new Error('ToE battle sequence was not found');
+            return startBattle.call(arena, enemy, team);
+        }
+
+        function gameModelInstance() {
+            const GameModel = findClass('game.model.GameModel');
+            const key = findSemanticKey(GameModel?.__properties__, 'get_instance');
+            if (!key || typeof GameModel[key] !== 'function') return null;
+            return GameModel[key]();
+        }
+
+        function findPlayerTitanArena(model) {
+            const player = model?.player;
+            if (!player) return null;
+            for (const value of Object.values(player)) {
+                if (value?.__class__?.j === 'game.mechanics.titan_arena.model.PlayerTitanArenaData') {
+                    return { player, arena: value };
+                }
+            }
+            return null;
+        }
+
+        function findToeCommandList(model) {
+            const wanted = 'game.mechanics.titan_arena.model.command.TitanArenaCommandList';
+            for (const value of Object.values(model?.Ka || {})) {
+                if (value?.__class__?.j === wanted) return value;
+            }
+            return null;
+        }
+
+        function commandWhenDone(command, timeoutMs, label) {
+            return new Promise((resolve, reject) => {
+                if (!command || typeof command.cc !== 'function') {
+                    reject(new Error(`${label} did not return a command`));
+                    return;
+                }
+                const timer = setTimeout(() => reject(new Error(`${label} timed out`)), timeoutMs);
+                try {
+                    command.cc(() => {
+                        clearTimeout(timer);
+                        resolve(command);
+                    });
+                } catch (error) {
+                    clearTimeout(timer);
+                    reject(error);
+                }
+            });
+        }
+
+        async function refreshToeRivals() {
+            const model = gameModelInstance();
+            const list = findToeCommandList(model);
+            const GetStatus = findClass('game.mechanics.titan_arena.model.command.CommandTitanArenaGetStatus');
+            if (!list || !GetStatus?.name) throw new Error('ToE status command is not available');
+            const refresh = findPrototypeMethod(list, (_key, fn) => (
+                fn.length === 0 && Function.prototype.toString.call(fn).includes(`new ${GetStatus.name}`)
+            ));
+            if (typeof refresh !== 'function') throw new Error('ToE status refresh was not found');
+            await commandWhenDone(refresh.call(list), 30000, 'ToE status');
+            return findPlayerTitanArena(model);
+        }
+
+        function findToeRival(arena, rivalId) {
+            const rivals = callSemantic(arena, 'get_rivals');
+            const wanted = String(rivalId);
+            const list = Array.isArray(rivals) ? rivals : [];
+            for (const enemy of list) {
+                const raw = callSemantic(enemy, 'get_rawData') || {};
+                const gid = typeof enemy?.G === 'function' ? String(enemy.G()) : '';
+                const rawId = raw.userId != null ? String(raw.userId) : '';
+                if (gid === wanted || rawId === wanted) return { enemy, raw };
+            }
+            return null;
+        }
+
+        async function loadToeStatus() {
+            const response = await Send({
+                calls: [{ name: 'titanArenaGetStatus', args: {}, ident: 'titanArenaGetStatus' }],
+            });
+            const body = response?.results?.find((row) => row.ident === 'titanArenaGetStatus')?.result?.response
+                || response?.results?.[0]?.result?.response;
+            if (!body || typeof body !== 'object') throw new Error('ToE status was not returned');
+            return body;
+        }
+
+        function rivalPayloadFromStatus(status, rivalId) {
+            const rivals = status?.rivals;
+            if (!rivals || typeof rivals !== 'object') return null;
+            const wanted = String(rivalId);
+            if (rivals[wanted]) return rivals[wanted];
+            const numeric = Number(wanted);
+            if (Number.isFinite(numeric) && rivals[numeric]) return rivals[numeric];
+            return null;
+        }
+
+        function enemyFromStatusPayload(payload) {
+            const Enemy = findClass('game.mechanics.titan_arena.model.PlayerTitanArenaEnemy');
+            if (typeof Enemy !== 'function') throw new Error('ToE rival class was not found');
+            return new Enemy(payload);
+        }
+
+        async function resolveToeRival(rivalId) {
+            const model = gameModelInstance();
+            const loaded = findPlayerTitanArena(model);
+            if (!loaded?.arena || !loaded.player) throw new Error('ToE board is not loaded');
+            const fromBoard = findToeRival(loaded.arena, rivalId);
+            if (fromBoard) return { ...loaded, enemy: fromBoard.enemy, raw: fromBoard.raw };
+            // Computer rivals stay off the in-memory board until the ToE popup rebuilds it.
+            const payload = rivalPayloadFromStatus(await loadToeStatus(), rivalId);
+            if (!payload) throw new Error(`ToE rival ${rivalId} is not on the board`);
+            return { ...loaded, enemy: enemyFromStatusPayload(payload), raw: payload };
+        }
+
+        function defenseTitansFromEnemy(enemy, raw) {
+            const team = typeof enemy?.mq === 'function' ? enemy.mq() : null;
+            const fromTeam = teamUnitIds(team);
+            if (fromTeam.length === 5) return fromTeam;
+            return Object.keys(raw?.titans || {})
+                .map(Number)
+                .filter((id) => id >= TITAN_ID_MIN)
+                .slice(0, 5);
+        }
+
+        function readToeBattleOutcome(command) {
+            let submitted = null;
+            try {
+                const battleResult = typeof command?.Bk === 'function' ? command.Bk() : null;
+                submitted = battleResult && typeof battleResult.ag === 'function' ? battleResult.ag() : null;
+            } catch (error) {
+                console.warn(`[${EXTENSION_NAME}] ToE result read failed:`, error);
+            }
+            const ok = typeof command?.OI === 'function' ? !!command.OI() : false;
+            return {
+                ok,
+                win: submitted && typeof submitted.win === 'boolean' ? submitted.win : null,
+                stars: submitted?.stars ?? null,
+                attackScoreEarned: typeof command?.hwb === 'function' ? command.hwb() : null,
+                attackScore: typeof command?.kKe === 'function' ? command.kKe() : null,
+            };
+        }
+
+        function runToeSequence(arena, startBattle, enemy, team) {
+            const Sequence = findClass('game.mechanics.titan_arena.model.TitanArenaBattleSequence');
+            const original = Sequence?.prototype?.Cib;
+            if (typeof original !== 'function') {
+                return Promise.reject(new Error('ToE battle finish handler was not found'));
+            }
+            installToeLiveSendBypass();
+            installToeEndResponseWatch();
+            window.AH_TOE_LIVE_BATTLE = (Number(window.AH_TOE_LIVE_BATTLE) || 0) + 1;
+            const releaseLive = () => {
+                const next = (Number(window.AH_TOE_LIVE_BATTLE) || 1) - 1;
+                window.AH_TOE_LIVE_BATTLE = next > 0 ? next : 0;
+            };
+            return new Promise((resolve, reject) => {
+                let settled = false;
+                let timer = null;
+                const finish = (fn, value) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    toeEndSentHook = null;
+                    toeEndResponseHook = null;
+                    Sequence.prototype.Cib = original;
+                    releaseLive();
+                    fn(value);
+                };
+                const arm = (ms) => {
+                    clearTimeout(timer);
+                    timer = setTimeout(() => finish(reject, new Error('ToE battle did not submit')), ms);
+                };
+                arm(90000);
+                // Once the end command is on its way, time that submit on its own.
+                // The battle itself can use most of the first window on a cold start.
+                toeEndSentHook = () => arm(60000);
+                toeEndResponseHook = (outcome, error) => {
+                    if (error) {
+                        const message = error.description || error.name || 'ToE battle was rejected';
+                        finish(reject, new Error(message));
+                        return;
+                    }
+                    console.log(`[${EXTENSION_NAME}] ToE end accepted`, outcome);
+                    finish(resolve, outcome);
+                };
+                Sequence.prototype.Cib = function ahToeCib(command) {
+                    this.__ahToeCibRan = true;
+                    const outcome = readToeBattleOutcome(command);
+                    try {
+                        return original.apply(this, arguments);
+                    } finally {
+                        finish(resolve, outcome);
+                    }
+                };
+                try {
+                    const started = startBattle.call(arena, enemy, team);
+                    if (started && typeof started.cc === 'function') {
+                        started.cc((command) => {
+                            const err = typeof command?.C7a === 'function' ? command.C7a() : null;
+                            if (err) finish(reject, new Error(`ToE battle did not start (${err})`));
+                        });
+                    }
+                } catch (error) {
+                    finish(reject, error);
+                }
+            });
+        }
+
+        async function attackTitanArenaLive(options = {}) {
+            const titans = (options.titans || []).map(Number).filter((id) => id >= TITAN_ID_MIN);
+            if (titans.length !== 5) throw new Error('ToE attack needs 5 titans');
+            if (options.rivalId == null || options.rivalId === '') throw new Error('ToE rival is missing');
+            installToeAutoSubmit();
+            const found = await resolveToeRival(options.rivalId);
+            const Team = findClass('game.data.storage.battle.BattleTeam');
+            if (typeof Team !== 'function') throw new Error('Battle team class was not found');
+            const team = new Team();
+            const applyTeam = findPrototypeMethod(team, (_key, fn) => {
+                const src = Function.prototype.toString.call(fn);
+                return src.includes('this.tC') && src.includes('.Td.ib');
+            });
+            if (typeof applyTeam !== 'function') throw new Error('Could not apply the titan combo');
+            applyTeam.call(team, found.player, titans);
+            const applied = teamUnitIds(team);
+            if (applied.length !== 5 || applied.some((id, index) => id !== titans[index])) {
+                throw new Error(`Selected combo was not applied (${applied.join(', ')})`);
+            }
+            const Sequence = findClass('game.mechanics.titan_arena.model.TitanArenaBattleSequence');
+            const startBattle = findPrototypeMethod(found.arena, (_key, fn) => {
+                const src = Function.prototype.toString.call(fn);
+                return Sequence?.name
+                    ? src.includes(`new ${Sequence.name}(`) && src.includes('.start()')
+                    : src.includes('.start()') && src.includes('this.player');
+            });
+            if (typeof startBattle !== 'function') throw new Error('ToE battle sequence was not found');
+            const outcome = await runToeSequence(found.arena, startBattle, found.enemy, team);
+            const lineup = formatTitanLineup(applied, (id) => resolveTitanName(id, cheats, lib));
+            console.log(`[${EXTENSION_NAME}] ToE live attack finished`, {
+                rivalId: String(options.rivalId),
+                titans: applied,
+                lineup,
+                ...outcome,
+            });
+            return {
+                ...outcome,
+                rivalId: String(options.rivalId),
+                titans: applied,
+                lineup,
+            };
+        }
+
+        async function trainBestTitanPowerCounter(options = {}) {
+            const minWinRate = Number(options.minWinRate) > 0 ? Number(options.minWinRate) : 90;
+            if (options.rivalId == null || options.rivalId === '') throw new Error('ToE rival is missing');
+            if (typeof training?.runTitanCounterSuggestTrain !== 'function') {
+                throw new Error('Titan counter train API missing');
+            }
+            const found = await resolveToeRival(options.rivalId);
+            const titans = defenseTitansFromEnemy(found.enemy, found.raw);
+            if (titans.length !== 5) throw new Error('Rival titan defense is incomplete');
+            const name = found.raw?.userData?.name || `AoC ${options.rivalId}`;
+            const defense = {
+                id: `aoc-live-${options.rivalId}`,
+                userId: String(options.rivalId),
+                label: String(name),
+                titans,
+            };
+            const payload = await training.runTitanCounterSuggestTrain(defense, {
+                findBestPower: true,
+                userTeamTargetWinRate: minWinRate,
+                maxTargetWinRate: minWinRate,
+                preferClanPvpTitan: true,
+                onProgress: (ev) => {
+                    const rate = Number(ev?.winRate);
+                    const rateText = Number.isFinite(rate) ? ` ${rate.toFixed(0)}%` : '';
+                    const text = `ToE train ${ev?.index || '?'}/${ev?.total || '?'} ${ev?.label || ''}${rateText}`;
+                    HWHFuncs.setProgress?.(text, true);
+                    if (typeof options.onProgress === 'function') options.onProgress(ev);
+                },
+            });
+            const powerRows = (payload?.tried || [])
+                .filter((row) => row?.phase === 'power' && Array.isArray(row.attackTitans) && row.attackTitans.length === 5)
+                .sort((a, b) => Number(b.winRate) - Number(a.winRate));
+            const excludeKey = titanSetKey(options.excludeTitans);
+            const otherRows = excludeKey
+                ? powerRows.filter((row) => titanSetKey(row.attackTitans) !== excludeKey)
+                : powerRows;
+            // The team that just lost stays out of the live retry when another tested lineup exists.
+            const pool = otherRows.length ? otherRows : powerRows;
+            const passing = pool.filter((row) => Number(row.winRate) >= minWinRate);
+            const best = passing[0] || (options.attackBelowTarget === true ? pool[0] : null);
+            if (!best) {
+                console.log(`[${EXTENSION_NAME}] No ${minWinRate}% power counter for ${options.rivalId}`, payload?.stoppedReason);
+                return null;
+            }
+            const belowTarget = Number(best.winRate) < minWinRate;
+            if (otherRows.length && otherRows.length !== powerRows.length) {
+                console.log(
+                    `[${EXTENSION_NAME}] Live fight switches off the team that just lost`,
+                    best.attackTitans,
+                    best.label
+                );
+            }
+            if (belowTarget) {
+                console.log(
+                    `[${EXTENSION_NAME}] Power test ${Number(best.winRate).toFixed(0)}% < ${minWinRate}% — attacking in game anyway`,
+                    best.label
+                );
+            }
+            return {
+                titans: best.attackTitans.map(Number),
+                winRate: Number(best.winRate),
+                wins: best.wins,
+                losses: best.losses,
+                label: best.label,
+                maxWinRate: best.maxWinRate ?? null,
+                belowTarget,
+            };
+        }
+
+        async function onTitanCounterAttack() {
+            if (isBusy()) return;
+            const enemy = panelState.enemy;
+            if (!isTitanConquestEnemy(enemy)) throw new Error('Open a ToE titan fight first');
+            if (enemy.userId == null || enemy.userId === '' || Number(enemy.userId) === 0) {
+                throw new Error('Enemy userId missing');
+            }
+            const combo = resolveSelectedTitanCombo();
+            const titans = (combo?.titans || []).map(Number).filter((id) => id >= TITAN_ID_MIN);
+            if (titans.length !== 5) throw new Error('Select a titan combo (5 titans)');
+            const lineup = formatTitanLineup(titans, (id) => resolveTitanName(id, cheats, lib));
+
+            panelState.attacking = true;
+            panelState.status = 'attacking';
+            panelState.message = `ToE attack: ${combo.label || lineup}`;
+            panelController?.render();
+            HWHFuncs.setProgress?.(`${EXTENSION_NAME}: ToE attack…`, true);
+
+            installToeAutoSubmit();
+            const command = startGameTitanArenaBattle(titans);
+            panelState.attacking = false;
+            panelState.status = 'done';
+            panelState.message = 'ToE battle started';
+            panelState.visible = false;
+            panelController?.render();
+            HWHFuncs.setProgress?.(`${EXTENSION_NAME}: ToE battle started`, false);
+            console.log(`[${EXTENSION_NAME}] ToE battle handed to the game`, {
+                rivalId: String(enemy.userId),
+                titans,
+                lineup,
+                command: command?.__class__?.j || null,
+            });
         }
 
         async function onSuggestClick(match, source) {
@@ -9749,9 +11330,15 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             const gather = readEnemyFromGather();
             if (gather?.enemy) {
                 panelState.pinned = false;
-                showEnemyPanel({ ...gather.enemy, mode: 'arena' }, 'arena');
+                const gatherMode = isTitanConquestEnemy(gather.enemy) ? 'titanArena' : 'arena';
+                showEnemyPanel({ ...gather.enemy, mode: gatherMode }, gatherMode);
                 setPollDelay(POLL_ACTIVE_MS);
-                HWHFuncs.setProgress?.(`${EXTENSION_NAME}: Counters — live Arena gather`, false);
+                HWHFuncs.setProgress?.(
+                    gatherMode === 'titanArena'
+                        ? `${EXTENSION_NAME}: Counters — live ToE / titan gather`
+                        : `${EXTENSION_NAME}: Counters — live Arena gather`,
+                    false
+                );
                 return;
             }
             const cdTarget = readClanDominationTarget();
@@ -9929,6 +11516,8 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             extractDefenceFromAttackResponse: extractDefenceFromArenaAttackResponse,
             runForDefender,
             runAfterArenaLoss,
+            attackTitanArena: attackTitanArenaLive,
+            trainBestTitanPowerCounter,
         };
 
         function tick() {
@@ -9948,11 +11537,13 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     panelState.enemy = null;
                     panelState.counters = null;
                     panelState.status = 'error';
-                    panelState.message = 'Could not read enemy lineup from gather popup';
+                    panelState.message = 'Could not read enemy lineup from gather popup'
+                        + ' (heroes or titans)';
                     panelController?.render();
                     return;
                 }
-                showEnemyPanel({ ...gather.enemy, mode: 'arena' }, 'arena');
+                const gatherMode = isTitanConquestEnemy(gather.enemy) ? 'titanArena' : 'arena';
+                showEnemyPanel({ ...gather.enemy, mode: gatherMode }, gatherMode);
                 return;
             }
 

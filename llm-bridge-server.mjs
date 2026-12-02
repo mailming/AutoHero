@@ -17,6 +17,7 @@
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import {
     initDatabase,
     saveTrainingRound,
@@ -46,6 +47,8 @@ import {
     saveTitanTrainingRun,
     getTitanTrainingResults,
     getTitanTrainingResultCount,
+    getTitanTrainingTesters,
+    getTitanTrainingCounters,
     closeDatabase,
 } from './training-db.mjs';
 import {
@@ -63,6 +66,7 @@ import { ICONS_DIR, LOCAL_ICON_WEB_PATH } from './hero-icons.mjs';
 const PORT = 9876;
 const HOST = '127.0.0.1';
 const DEFAULT_TIMEOUT_MS = 120000;
+const REPO_ROOT = path.dirname(fileURLToPath(import.meta.url));
 
 let commandQueue = [];
 let lastBrowserPollAt = 0;
@@ -134,6 +138,42 @@ function serveCachedIcon(req, res, url) {
     return true;
 }
 
+/** Tampermonkey dev: GET /scripts/<name>.user.js from repo root (no cache). */
+function serveUserscript(req, res, url) {
+    if (req.method !== 'GET' || !url.pathname.startsWith('/scripts/')) {
+        return false;
+    }
+
+    const raw = decodeURIComponent(url.pathname.slice('/scripts/'.length));
+    if (!raw || raw.includes('/') || raw.includes('..') || !raw.endsWith('.user.js')) {
+        res.writeHead(400, { 'Content-Type': 'text/plain' });
+        res.end('Invalid script path');
+        return true;
+    }
+
+    const filePath = path.join(REPO_ROOT, raw);
+    const resolvedRoot = path.resolve(REPO_ROOT);
+    if (!path.resolve(filePath).startsWith(resolvedRoot)) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        res.end('Forbidden');
+        return true;
+    }
+
+    if (!fs.existsSync(filePath)) {
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        res.end('Script not found');
+        return true;
+    }
+
+    res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+    });
+    fs.createReadStream(filePath).pipe(res);
+    return true;
+}
+
 const server = http.createServer(async (req, res) => {
     if (req.method === 'OPTIONS') {
         res.writeHead(204, {
@@ -148,6 +188,10 @@ const server = http.createServer(async (req, res) => {
         const url = new URL(req.url, `http://${HOST}`);
 
         if (serveCachedIcon(req, res, url)) {
+            return;
+        }
+
+        if (serveUserscript(req, res, url)) {
             return;
         }
 
@@ -458,6 +502,29 @@ const server = http.createServer(async (req, res) => {
             return sendJson(res, 200, counters);
         }
 
+        if (req.method === 'GET' && url.pathname === '/training/titan/counters') {
+            if (!databaseReady) {
+                return sendJson(res, 503, {
+                    ok: false,
+                    error: 'Database not ready',
+                    database: getDatabaseStatus(),
+                });
+            }
+            const comboKey = url.searchParams.get('comboKey') || '';
+            const testerUserId = url.searchParams.get('testerUserId')
+                || url.searchParams.get('tester')
+                || undefined;
+            const minWinRate = Number(url.searchParams.get('minWinRate'));
+            const limit = Number(url.searchParams.get('limit'));
+            const counters = await getTitanTrainingCounters({
+                comboKey,
+                testerUserId,
+                minWinRate: Number.isFinite(minWinRate) && minWinRate > 0 ? minWinRate : 90,
+                limit: Number.isFinite(limit) && limit > 0 ? limit : 24,
+            });
+            return sendJson(res, counters.ok === false ? 400 : 200, counters);
+        }
+
         if (req.method === 'GET' && url.pathname === '/training/titan-results') {
             if (!databaseReady) {
                 return sendJson(res, 503, {
@@ -469,11 +536,18 @@ const server = http.createServer(async (req, res) => {
             const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
             const limitParam = url.searchParams.get('limit');
             const limit = limitParam == null ? 100 : Math.max(0, Number(limitParam) || 0);
+            const testerUserId = url.searchParams.get('tester')
+                || url.searchParams.get('testerUserId')
+                || undefined;
             const [rows, total] = await Promise.all([
-                getTitanTrainingResults({ offset, limit: limit > 0 ? limit : undefined }),
-                getTitanTrainingResultCount(),
+                getTitanTrainingResults({
+                    offset,
+                    limit: limit > 0 ? limit : undefined,
+                    testerUserId,
+                }),
+                getTitanTrainingResultCount({ testerUserId }),
             ]);
-            return sendJson(res, 200, { ok: true, total, offset, results: rows });
+            return sendJson(res, 200, { ok: true, total, offset, testerUserId: testerUserId || null, results: rows });
         }
 
         if (req.method === 'POST' && url.pathname === '/training/titan/save') {
@@ -500,16 +574,30 @@ const server = http.createServer(async (req, res) => {
             const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
             const limitParam = url.searchParams.get('limit');
             const pageSize = limitParam == null ? 100 : Math.max(0, Number(limitParam) || 0);
+            const testerUserId = url.searchParams.get('tester')
+                || url.searchParams.get('testerUserId')
+                || '';
+            const sort = url.searchParams.get('sort') || 'when';
+            const order = url.searchParams.get('order') === 'asc' ? 'asc' : 'desc';
             let rows = [];
             let total = 0;
+            let testers = [];
             if (databaseReady) {
                 try {
-                    [rows, total] = await Promise.all([
+                    [rows, total, testers] = await Promise.all([
                         getTitanTrainingResults({
                             offset,
                             limit: pageSize > 0 ? pageSize : undefined,
+                            testerUserId: testerUserId || undefined,
+                            logOnly: true,
+                            sort,
+                            order,
                         }),
-                        getTitanTrainingResultCount(),
+                        getTitanTrainingResultCount({
+                            testerUserId: testerUserId || undefined,
+                            logOnly: true,
+                        }),
+                        getTitanTrainingTesters(),
                     ]);
                 } catch (error) {
                     console.warn('[training/titan-view] DB read failed:', error.message);
@@ -520,6 +608,10 @@ const server = http.createServer(async (req, res) => {
                 total,
                 offset,
                 pageSize: pageSize > 0 ? pageSize : total,
+                testerUserId,
+                testers,
+                sort,
+                order,
             }));
         }
 
@@ -733,6 +825,7 @@ async function startServer() {
 
     server.listen(PORT, HOST, () => {
         console.log(`LLM bridge listening on http://${HOST}:${PORT}`);
+        console.log('Userscripts (Tampermonkey): GET /scripts/<file>.user.js (repo root, no-cache)');
         console.log('Arena training: GET /training, /training/view, /training/titan-view (HTML), /training/titan-results (JSON), POST /training/titan/save, /training/simlab-view, /training/meta-view, /training/results, /training/counters');
         console.log('Waiting for Hero Wars tab (LLM Controller) to poll /poll ...');
     });

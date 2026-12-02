@@ -3,7 +3,7 @@
 // @name:en			HWHAutoFixBattleExt
 // @name:ru			HWHAutoFixBattleExt
 // @namespace		HeroWarsHelper
-// @version			0.0.28
+// @version			0.0.29
 // @description		Extension for HeroWarsHelper script. Enables fixes for Asgard boss fights, Guild Wars, Worlds Collide, and Brawls
 // @description:en	Extension for HeroWarsHelper script. Enables fixes for Asgard boss fights, Guild Wars, Worlds Collide, and Brawls
 // @description:ru	Р Р°СЃС€РёСЂРµРЅРёРµ РґР»СЏ СЃРєСЂРёРїС‚Р° HeroWarsHelper. Р’РєР»СЋС‡Р°РµС‚ РёСЃРїСЂР°РІР»РµРЅРёРµ Р±РѕРµРІ РЅР° Р±РѕСЃСЃРµ РђСЃРіР°СЂРґР°, РІ Р’РѕР№РЅРµ Р“РёР»СЊРґРёР№, РЎС‚РѕР»РєРЅРѕРІРµРЅРёРё РњРёСЂРѕРІ Рё РџРѕС‚Р°СЃРѕРІРєР°С…
@@ -970,6 +970,12 @@
 		});
 
 		Events.on('checkChangeSend', async (request, call) => {
+			// A live ToE fight already built its server reseed proof. Holding the
+			// end command here for offline salvage blocks that submit for minutes.
+			if (call.name == 'titanArenaEndBattle' && window.AH_TOE_LIVE_BATTLE) {
+				console.log(LOG_PREFIX, 'live ToE end — sending without salvage');
+				return;
+			}
 			if (
 				isChecked('autoFixIt') &&
 				(call.name == 'titanArenaEndBattle' || // Турнир стихий

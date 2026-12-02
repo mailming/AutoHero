@@ -364,20 +364,113 @@ export async function saveTitanTrainingRun(body) {
     return result.rows[0];
 }
 
-export async function getTitanTrainingResultCount() {
-    if (!pool) {
-        pool = createPool();
-    }
-    const result = await pool.query('SELECT COUNT(*)::int AS count FROM titan_training_runs');
-    return result.rows[0]?.count || 0;
+const TITAN_LOG_SKIP_KINDS = ['titan-counter-train', 'titan-team-lab-best'];
+
+function titanIsMaxSql(alias = '') {
+    const kind = alias ? `${alias}.kind` : 'kind';
+    const mode = alias ? `${alias}.power_mode` : 'power_mode';
+    return `(${mode} LIKE 'max%' OR ${kind} = 'titan-counter-max')`;
 }
 
-export async function getTitanTrainingResults({ limit = 100, offset = 0 } = {}) {
+function titanTrainingTesterClause(testerUserId, params, { logOnly = false } = {}) {
+    const clauses = [];
+    if (logOnly) {
+        params.push(TITAN_LOG_SKIP_KINDS);
+        clauses.push(`kind <> ALL($${params.length}::text[])`);
+    }
+    if (testerUserId != null && testerUserId !== '') {
+        if (String(testerUserId) === '0') {
+            clauses.push(titanIsMaxSql());
+        } else {
+            params.push(String(testerUserId));
+            clauses.push(`tester_user_id = $${params.length}`);
+            clauses.push(`NOT ${titanIsMaxSql()}`);
+        }
+    }
+    return clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '';
+}
+
+export async function getTitanTrainingResultCount({ testerUserId, logOnly = false } = {}) {
     if (!pool) {
         pool = createPool();
     }
     const params = [];
-    let paging = ' ORDER BY tested_at DESC';
+    const where = titanTrainingTesterClause(testerUserId, params, { logOnly });
+    const result = await pool.query(
+        `SELECT COUNT(*)::int AS count FROM titan_training_runs${where}`,
+        params
+    );
+    return result.rows[0]?.count || 0;
+}
+
+export async function getTitanTrainingTesters() {
+    if (!pool) {
+        pool = createPool();
+    }
+    const result = await pool.query(
+        `SELECT
+            is_max,
+            tester_user_id,
+            MAX(tester_name) AS tester_name,
+            COUNT(*)::int AS test_count
+         FROM (
+            SELECT
+                ${titanIsMaxSql()} AS is_max,
+                CASE WHEN ${titanIsMaxSql()} THEN '0'
+                     ELSE COALESCE(tester_user_id, '') END AS tester_user_id,
+                CASE WHEN ${titanIsMaxSql()} THEN NULL
+                     ELSE NULLIF(tester_name, '') END AS tester_name
+            FROM titan_training_runs
+            WHERE kind <> ALL($1::text[])
+         ) grouped
+         GROUP BY is_max, tester_user_id
+         ORDER BY is_max DESC, test_count DESC, tester_name ASC NULLS LAST`,
+        [TITAN_LOG_SKIP_KINDS]
+    );
+    return result.rows.map((row) => ({
+        testerUserId: row.is_max ? '0' : (row.tester_user_id || null),
+        testerName: row.is_max ? 'maxHeros' : row.tester_name,
+        testCount: row.test_count,
+        maxUpgrade: row.is_max === true,
+    }));
+}
+
+const TITAN_RESULT_SORTS = {
+    list: 'id',
+    opponent: "array_to_string(defender_titan_ids, ',')",
+    label: "COALESCE(defender_label, '')",
+    tester: `CASE WHEN ${titanIsMaxSql()} THEN 'maxHeros' ELSE COALESCE(tester_name, tester_user_id, '') END`,
+    team: "array_to_string(attack_titan_ids, ',')",
+    winRate: 'win_rate',
+    record: 'wins',
+    when: 'tested_at',
+};
+
+function titanResultOrderBy(sort = 'when', order = 'desc') {
+    const sortKey = TITAN_RESULT_SORTS[sort] ? sort : 'when';
+    const direction = order === 'asc' ? 'ASC' : 'DESC';
+    const nulls = order === 'asc' ? 'NULLS FIRST' : 'NULLS LAST';
+    const parts = [`${TITAN_RESULT_SORTS[sortKey]} ${direction} ${nulls}`];
+    if (sortKey === 'record') parts.push(`losses ${direction} ${nulls}`);
+    if (sortKey !== 'when') parts.push('tested_at DESC NULLS LAST');
+    parts.push('id DESC');
+    return parts.join(', ');
+}
+
+export async function getTitanTrainingResults({
+    limit = 100,
+    offset = 0,
+    testerUserId,
+    logOnly = false,
+    sort = 'when',
+    order = 'desc',
+} = {}) {
+    if (!pool) {
+        pool = createPool();
+    }
+    const params = [];
+    const where = titanTrainingTesterClause(testerUserId, params, { logOnly });
+    let paging = ` ORDER BY ${titanResultOrderBy(sort, order)}`;
     if (offset > 0) {
         params.push(offset);
         paging += ` OFFSET $${params.length}`;
@@ -394,10 +487,120 @@ export async function getTitanTrainingResults({ limit = 100, offset = 0 } = {}) 
             win_rate, wins, losses, simulations,
             tested_at, tester_user_id, tester_name
          FROM titan_training_runs
+         ${where}
          ${paging}`,
         params
     );
     return result.rows;
+}
+
+function titanAttackKey(ids) {
+    return (Array.isArray(ids) ? ids : [])
+        .map(Number)
+        .filter((id) => id >= 4000 && id < 5000)
+        .sort((a, b) => a - b)
+        .join(',');
+}
+
+function titanCounterRow(row) {
+    const titans = (row.attack_titan_ids || []).map(Number);
+    return {
+        titans,
+        attackKey: titanAttackKey(titans),
+        label: row.attack_label || null,
+        teamId: row.attack_team_id || null,
+        winRate: row.win_rate != null ? Number(row.win_rate) : null,
+        wins: row.wins != null ? Number(row.wins) : null,
+        losses: row.losses != null ? Number(row.losses) : null,
+        powerMode: row.power_mode || null,
+        testerUserId: row.tester_user_id != null ? String(row.tester_user_id) : null,
+        testerName: row.tester_name || null,
+        testedAt: row.tested_at,
+        kind: row.kind || null,
+    };
+}
+
+function titanCounterIsMax(row) {
+    const mode = String(row?.powerMode || '');
+    return mode.startsWith('max') || row?.kind === 'titan-counter-max';
+}
+
+function bestTitanCounterPerAttack(rows) {
+    const byAttack = new Map();
+    for (const row of rows) {
+        if (!row?.attackKey || row.winRate == null) continue;
+        const prev = byAttack.get(row.attackKey);
+        if (!prev || row.winRate > prev.winRate) byAttack.set(row.attackKey, row);
+    }
+    return [...byAttack.values()].sort((a, b) => b.winRate - a.winRate);
+}
+
+/**
+ * Saved titan counters for one defense, split like hero training.
+ * mine = this tester's power→max results at 90%+.
+ * max = max→max results at 90%+, best lineup per attack set.
+ */
+export async function getTitanTrainingCounters({
+    comboKey,
+    titanIds,
+    testerUserId,
+    minWinRate = 90,
+    limit = 8,
+} = {}) {
+    const fromKey = String(comboKey || '').replace(/^titan:/, '').split(',');
+    const ids = (Array.isArray(titanIds) && titanIds.length ? titanIds : fromKey)
+        .map(Number)
+        .filter((id) => id >= 4000 && id < 5000)
+        .slice(0, 5);
+    if (ids.length !== 5) {
+        return { ok: false, reason: 'missing_combo_key', mine: [], max: [], bestByAttack: {} };
+    }
+    if (!pool) {
+        pool = createPool();
+    }
+    const floor = Number.isFinite(Number(minWinRate)) ? Number(minWinRate) : 90;
+    const result = await pool.query(
+        `SELECT DISTINCT ON (
+            attack_titan_ids,
+            (power_mode LIKE 'max%' OR kind = 'titan-counter-max'),
+            COALESCE(tester_user_id, '')
+         )
+            attack_titan_ids, attack_label, attack_team_id,
+            win_rate, wins, losses, power_mode,
+            tester_user_id, tester_name, tested_at, kind
+         FROM titan_training_runs
+         WHERE cardinality(defender_titan_ids) = 5
+           AND defender_titan_ids @> $1::int[]
+           AND defender_titan_ids <@ $1::int[]
+           AND attack_titan_ids IS NOT NULL
+           AND cardinality(attack_titan_ids) = 5
+           AND win_rate >= $2
+         ORDER BY attack_titan_ids,
+                  (power_mode LIKE 'max%' OR kind = 'titan-counter-max'),
+                  COALESCE(tester_user_id, ''),
+                  win_rate DESC NULLS LAST, tested_at DESC`,
+        [ids, floor]
+    );
+    const rows = result.rows.map(titanCounterRow);
+    const cap = Math.max(1, Math.min(24, Number(limit) || 24));
+    const tester = testerUserId != null && testerUserId !== '' ? String(testerUserId) : null;
+    const mine = tester
+        ? bestTitanCounterPerAttack(rows.filter((row) => (
+            !titanCounterIsMax(row) && row.testerUserId === tester
+        ))).slice(0, cap)
+        : [];
+    const max = bestTitanCounterPerAttack(rows.filter(titanCounterIsMax)).slice(0, cap);
+    const bestByAttack = {};
+    for (const row of max) bestByAttack[row.attackKey] = row;
+    return {
+        ok: true,
+        comboKey: comboKey || `titan:${ids.join(',')}`,
+        testerUserId: tester,
+        minWinRate: floor,
+        mine,
+        max,
+        bestByAttack,
+    };
 }
 
 function extractOpponentTeam(body) {
