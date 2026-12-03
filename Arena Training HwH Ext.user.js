@@ -324,7 +324,7 @@
             6011: 'Robin',
         },
         HERO_NAMES: {
-            71: 'Fluffy', 72: 'Byrna', 73: 'Adam', 74: 'Somna', 75: 'Eva',
+            71: 'Fluffy', 72: 'Byrna', 73: 'Adam', 74: 'Somna', 75: 'Eva', 76: 'Wodryn',
         },
         DEFAULT_SIMULATIONS: 10,
         DEFAULT_MAX_COMBOS: 40,
