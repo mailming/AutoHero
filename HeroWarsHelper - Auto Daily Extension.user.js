@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.74
+// @version      3.5.75
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -15,7 +15,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.74";
+    const EXTENSION_VERSION = "3.5.75";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -7568,11 +7568,8 @@
         let isCheckCurrentTier = false;
         let currTier = 0;
         let countRivalsTier = 0;
-        /** Stop the tier after this many losses in a row, including trained retries. */
-        const TOE_MAX_FAIL_STREAK = 3;
         /** Saved team plus one trained retry. A later pass will not attack this rival again. */
         const TOE_MAX_FAILS_PER_RIVAL = 2;
-        let toeFailStreak = 0;
         let toeRivalFails = {};
         let toeEnded = false;
 
@@ -7901,26 +7898,13 @@
             }, checkResultInfo);
         }
 
-        function toeRecordBattleWin() {
-            toeFailStreak = 0;
-        }
-
         function toeRecordBattleFailure(rivalId, reason) {
             const id = String(rivalId);
             toeRivalFails[id] = (toeRivalFails[id] || 0) + 1;
-            toeFailStreak += 1;
             console.log(
-                `[ToE] failure ${toeFailStreak}/${TOE_MAX_FAIL_STREAK}`,
-                id,
-                reason,
-                `rival ${toeRivalFails[id]}/${TOE_MAX_FAILS_PER_RIVAL}`
+                `[ToE] rival ${id} failed ${toeRivalFails[id]}/${TOE_MAX_FAILS_PER_RIVAL}, continuing the other rivals`,
+                reason
             );
-            if (toeFailStreak >= TOE_MAX_FAIL_STREAK) {
-                console.log('[ToE] max failing loop reached, stopping');
-                setProgress(`${I18N('TITAN_ARENA')}: stopped after ${toeFailStreak} failures`);
-                endTitanArena('max failing loop', { streak: toeFailStreak, rivalId: id, reason });
-                return true;
-            }
             return false;
         }
 
@@ -8018,7 +8002,6 @@
                 const retryScore = retry.attackScore != null ? retry.attackScore : (retry.win === true ? 'win' : 'loss');
                 setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${retryScore}`);
                 if (retry.win === true) {
-                    toeRecordBattleWin();
                     return true;
                 }
                 return false;
@@ -8041,7 +8024,6 @@
                 });
                 console.log('[ToE] live attack', first);
                 if (first.win === true) {
-                    toeRecordBattleWin();
                     const scoreLabel = first.attackScore != null ? first.attackScore : 'OK';
                     setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${scoreLabel}`);
                     roundRivals();

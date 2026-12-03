@@ -1,4 +1,4 @@
-import { formatCombo, HERO_NAMES, PET_NAMES, resolveHeroName } from './hero-names.mjs';
+import { formatCombo, HERO_NAMES, PET_NAMES, TITAN_NAMES, resolveHeroName } from './hero-names.mjs';
 import {
     BANNER_EFFECTS,
     BANNER_NAMES,
@@ -18,6 +18,14 @@ export function parseHeroFilterParams(searchParams, key) {
         .map((value) => Number(value))
         .filter((id) => Number.isFinite(id) && id > 0);
     return [...new Set(ids)];
+}
+
+export function parseTitanTeamFilters(searchParams) {
+    const titanId = (id) => id >= 4000 && id < 5000;
+    return {
+        defenderTitanIds: parseHeroFilterParams(searchParams, 'opponentTitan').filter(titanId),
+        attackTitanIds: parseHeroFilterParams(searchParams, 'myTitan').filter(titanId),
+    };
 }
 
 function buildHeroFilterOptions(selectedIds = []) {
@@ -2571,6 +2579,10 @@ function titanViewQuery(paging, extra = {}) {
     const params = new URLSearchParams();
     const tester = extra.testerUserId !== undefined ? extra.testerUserId : paging.testerUserId;
     if (tester) params.set('tester', String(tester));
+    const defenderIds = extra.defenderTitanIds !== undefined ? extra.defenderTitanIds : paging.defenderTitanIds;
+    const attackIds = extra.attackTitanIds !== undefined ? extra.attackTitanIds : paging.attackTitanIds;
+    for (const id of defenderIds || []) params.append('opponentTitan', String(id));
+    for (const id of attackIds || []) params.append('myTitan', String(id));
     const { sort, order } = titanSortState(paging, extra);
     params.set('sort', sort);
     params.set('order', order);
@@ -2580,6 +2592,130 @@ function titanViewQuery(paging, extra = {}) {
     if (limit != null) params.set('limit', String(limit));
     const query = params.toString();
     return query ? `?${query}` : '';
+}
+
+function renderTitanFilterChips(side, titanIds) {
+    return (titanIds || []).map((id) => {
+        const label = resolveHeroName(id);
+        return `<button type="button" class="chip" onclick="removeTitanFilter('${side}', ${Number(id)})" title="Remove ${escapeHtml(label)}">${escapeHtml(label)} <span class="chip-x">×</span></button>`;
+    }).join('');
+}
+
+function renderTitanPickerOption(option) {
+    return `<button type="button" class="filter-picker-option" data-id="${option.id}" data-search="${escapeHtml(option.label.toLowerCase())}" role="option"><span class="filter-picker-icon filter-picker-icon-fallback" aria-hidden="true"></span><span>${escapeHtml(option.label)}</span></button>`;
+}
+
+function renderTitanFilterSelect(side, titanIds) {
+    const selected = new Set((titanIds || []).map(Number));
+    const options = Object.entries(TITAN_NAMES)
+        .map(([id, name]) => ({ id: Number(id), label: name }))
+        .filter((option) => !selected.has(option.id))
+        .sort((a, b) => a.label.localeCompare(b.label));
+    const sideLabel = side === 'opponent' ? 'opponent' : 'your team';
+    return `
+        <div class="filter-picker" id="${side}-titan-picker" data-side="${side}">
+          <input type="hidden" id="${side}-titan-select" value="">
+          <button type="button" class="filter-picker-trigger" aria-haspopup="listbox" aria-expanded="false" aria-label="Choose ${sideLabel} titan">
+            <span class="filter-picker-placeholder">Add titan…</span>
+            <span class="filter-picker-caret" aria-hidden="true">▾</span>
+          </button>
+          <div class="filter-picker-menu" role="listbox" hidden>
+            <div class="filter-picker-search-wrap">
+              <input type="search" class="filter-picker-search" placeholder="Type to search titans…" autocomplete="off" aria-label="Search ${sideLabel} titans">
+            </div>
+            <div class="filter-picker-options">
+              ${options.map(renderTitanPickerOption).join('')}
+              <div class="filter-picker-empty muted" hidden>No matches — try a different name</div>
+            </div>
+          </div>
+        </div>`;
+}
+
+function renderClickableTitanTeam(side, titanIds) {
+    const ids = (Array.isArray(titanIds) ? titanIds : [])
+        .map(Number)
+        .filter((id) => id >= 4000 && id < 5000);
+    const lineup = renderTitanLineupHtml(ids);
+    if (!ids.length) return lineup;
+    const label = side === 'my' ? 'your titan team' : 'opponent titan team';
+    return `<button type="button" class="team-filter-btn" data-side="${side}" data-ids="${ids.join(',')}" title="Filter to this ${label}" onclick="applyTitanTeamFilter(this)">${lineup}</button>`;
+}
+
+function renderTitanInsights(stats = {}) {
+    const minWinRate = stats.minWinRate ?? 90;
+    const topTeams = stats.topTeams || [];
+    const topTitans = stats.topTitans || [];
+    const teamRows = topTeams.map((row, index) => `
+        <tr>
+            <td class="num">${index + 1}</td>
+            <td>${renderClickableTitanTeam('my', row.attackTitans)}</td>
+            <td class="num win good">${escapeHtml(formatPct(row.avgWinRate))}</td>
+            <td class="num win">${escapeHtml(formatPct(row.bestWinRate))}</td>
+            <td class="num">${row.highWinCount ?? 0}</td>
+            <td class="num muted">${row.testCount ?? 0}</td>
+        </tr>`).join('');
+    const titanRows = topTitans.map((row, index) => `
+        <tr>
+            <td class="num">${index + 1}</td>
+            <td>${escapeHtml(resolveHeroName(row.titanId))}</td>
+            <td class="num">${row.wins90 ?? 0}</td>
+            <td class="num win good">${escapeHtml(formatPct(row.avgWinRate))}</td>
+            <td class="num muted">${row.appearances ?? 0}</td>
+        </tr>`).join('');
+    return `
+    <section class="section" id="insights">
+      <div class="section-head">
+        <h2>Best counters</h2>
+        <p class="section-lead">Top titan lineups and titans at ${minWinRate}%+ vs the current filters.</p>
+      </div>
+      <div class="stats-grid">
+        <div class="stats-panel card">
+          <div class="panel-head">
+            <h3>Top ${TRAINING_INSIGHTS_TOP_N} teams</h3>
+            <p class="muted stats-note">${minWinRate}%+ frequency</p>
+          </div>
+          <div class="table-wrap stats-table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th class="num">#</th>
+                  <th>Your team</th>
+                  <th class="num">Avg</th>
+                  <th class="num">Best</th>
+                  <th class="num">${minWinRate}%+</th>
+                  <th class="num">Tests</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${teamRows || '<tr><td colspan="6" class="muted">No data yet</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="stats-panel card">
+          <div class="panel-head">
+            <h3>Top ${TRAINING_INSIGHTS_TOP_N} titans</h3>
+            <p class="muted stats-note">In ${minWinRate}%+ lineups</p>
+          </div>
+          <div class="table-wrap stats-table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th class="num">#</th>
+                  <th>Titan</th>
+                  <th class="num">${minWinRate}%+</th>
+                  <th class="num">Avg</th>
+                  <th class="num">Lineups</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${titanRows || '<tr><td colspan="5" class="muted">No data yet</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>`;
 }
 
 function titanSortHref(columnKey, paging) {
@@ -2595,8 +2731,11 @@ export function renderTitanTrainingViewPage(results = [], teams = [], paging = {
     const total = paging.total ?? results.length;
     const offset = paging.offset ?? 0;
     const pageSize = paging.pageSize ?? results.length;
-    const minWinRate = paging.minWinRate ?? 90;
+    const minWinRate = paging.minWinRate ?? paging.stats?.minWinRate ?? 90;
     const testers = Array.isArray(paging.testers) ? paging.testers : [];
+    const defenderTitanIds = paging.defenderTitanIds || [];
+    const attackTitanIds = paging.attackTitanIds || [];
+    const hasTeamFilters = defenderTitanIds.length > 0 || attackTitanIds.length > 0 || !!paging.testerUserId;
     const shownFrom = total === 0 ? 0 : offset + 1;
     const shownTo = Math.min(offset + results.length, total);
     const nextOffset = offset + results.length;
@@ -2623,11 +2762,11 @@ export function renderTitanTrainingViewPage(results = [], teams = [], paging = {
         return `
         <tr>
             <td class="num muted">—</td>
-            <td>${renderTitanLineupHtml(r.defenderTitans)}</td>
+            <td>${renderClickableTitanTeam('opponent', r.defenderTitans)}</td>
             <td class="muted">${escapeHtml(defendCaption || '—')}</td>
             <td class="muted">${escapeHtml(testerLabel)}</td>
             <td>
-              ${renderTitanLineupHtml(r.attackTitans)}
+              ${renderClickableTitanTeam('my', r.attackTitans)}
               ${attackCaption ? `<div class="muted matchup-meta">${escapeHtml(attackCaption)}</div>` : ''}
             </td>
             <td class="num">${renderWinRateCell(r.winRate, minWinRate)}</td>
@@ -2678,14 +2817,51 @@ export function renderTitanTrainingViewPage(results = [], teams = [], paging = {
     .section-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; margin-bottom: 10px; }
     .section-lead { margin: 0; font-size: 0.84rem; }
     .toolbar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-bottom: 8px; }
-    .toolbar a, .filter-row button { color: #e7ecf3; background: #1a2433; border: 1px solid #2f3f57; border-radius: 6px; padding: 6px 10px; font-size: 0.84rem; text-decoration: none; cursor: pointer; }
-    .toolbar a:hover, .filter-row button:hover { background: #243044; }
+    .toolbar a { color: #e7ecf3; background: #1a2433; border: 1px solid #2f3f57; border-radius: 6px; padding: 6px 10px; font-size: 0.84rem; text-decoration: none; cursor: pointer; }
+    .toolbar a:hover { background: #243044; }
     .status { color: #9fb3d1; font-size: 0.84rem; margin-right: auto; }
-    .filters { padding: 14px 16px; margin-bottom: 16px; }
+    .filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 20px; padding: 14px 16px; margin-bottom: 16px; align-items: start; }
+    @media (max-width: 820px) { .filters { grid-template-columns: 1fr; } }
+    .filter-group { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+    .filter-group-tester { grid-column: 1 / -1; padding-bottom: 12px; border-bottom: 1px solid #243044; }
     .filter-title { font-size: 0.88rem; font-weight: 600; }
-    .filter-help { margin: 4px 0 8px; font-size: 0.78rem; }
+    .filter-help { margin: 0; font-size: 0.78rem; }
     .filter-row { display: flex; gap: 8px; align-items: center; }
+    .filter-row button { color: #e7ecf3; background: #243044; border: 1px solid #3a4f6d; border-radius: 6px; padding: 7px 12px; font-size: 0.84rem; cursor: pointer; flex-shrink: 0; min-height: 38px; }
+    .filter-row button.ghost { background: transparent; border-color: #2f3f57; }
+    .filter-row button:hover { background: #2f3f57; }
     .tester-select { flex: 1; min-height: 38px; color: #e7ecf3; background: #1a2433; border: 1px solid #2f3f57; border-radius: 6px; padding: 7px 10px; font-size: 0.88rem; }
+    .filter-picker { position: relative; min-width: 0; flex: 1; }
+    .filter-picker-trigger { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 38px; color: #e7ecf3; background: #1a2433; border: 1px solid #2f3f57; border-radius: 6px; padding: 5px 10px; font-size: 0.88rem; cursor: pointer; text-align: left; }
+    .filter-picker-trigger:hover, .filter-picker.open .filter-picker-trigger { background: #243044; border-color: #3a5a8a; }
+    .filter-picker-placeholder, .filter-picker-value { color: #e7ecf3; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .filter-picker-placeholder { color: #8b9bb4; }
+    .filter-picker-caret { color: #9fb3d1; font-size: 0.75rem; margin-left: auto; }
+    .filter-picker-menu { position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 30; max-height: 320px; overflow: hidden; display: flex; flex-direction: column; background: #151d28; border: 1px solid #3a5a8a; border-radius: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); padding: 6px; }
+    .filter-picker-menu[hidden] { display: none; }
+    .filter-picker-search-wrap { padding: 4px 4px 8px; border-bottom: 1px solid #243044; margin-bottom: 4px; }
+    .filter-picker-search { width: 100%; box-sizing: border-box; color: #e7ecf3; background: #1a2433; border: 1px solid #2f3f57; border-radius: 6px; padding: 8px 10px; font-size: 0.88rem; }
+    .filter-picker-search:focus { outline: none; border-color: #3a5a8a; }
+    .filter-picker-options { overflow: auto; max-height: 240px; }
+    .filter-picker-empty { padding: 12px 8px; font-size: 0.85rem; text-align: center; }
+    .filter-picker-option[hidden] { display: none; }
+    .filter-picker-option { display: flex; align-items: center; gap: 10px; width: 100%; padding: 6px 8px; border: none; border-radius: 6px; background: transparent; color: #e7ecf3; font-size: 0.88rem; text-align: left; cursor: pointer; }
+    .filter-picker-option:hover, .filter-picker-option:focus { background: #243044; outline: none; }
+    .filter-picker-icon-fallback { display: inline-block; width: 24px; height: 24px; background: #243044; border-radius: 4px; flex-shrink: 0; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; min-height: 30px; align-items: center; }
+    .chip { display: inline-flex; align-items: center; gap: 6px; color: #e7ecf3; background: #243044; border: 1px solid #3a4f6d; border-radius: 999px; padding: 3px 9px; font-size: 0.82rem; cursor: pointer; }
+    .chip:hover { background: #2f3f57; }
+    .chip-x { color: #9fb3d1; font-weight: 700; }
+    .filter-active { grid-column: 1 / -1; padding: 8px 12px; border-radius: 6px; background: #1a2a40; border: 1px solid #3a5a8a; color: #9fc5ff; font-size: 0.82rem; }
+    .stats-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    @media (max-width: 980px) { .stats-grid { grid-template-columns: 1fr; } }
+    .stats-panel { padding: 12px 12px 10px; display: flex; flex-direction: column; min-width: 0; }
+    .panel-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; margin-bottom: 8px; }
+    .stats-panel h3 { margin: 0; font-size: 0.95rem; }
+    .stats-note { margin: 0; font-size: 0.78rem; }
+    .stats-table-wrap { max-height: 520px; }
+    .team-filter-btn { display: inline; margin: 0; padding: 0; border: none; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; border-radius: 4px; }
+    .team-filter-btn:hover .combo-label, .team-filter-btn:focus-visible .combo-label { color: #9fc5ff; text-decoration: underline; text-underline-offset: 2px; }
     .table-wrap { overflow: auto; border: 1px solid #243044; border-radius: 8px; }
     table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
     th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #243044; vertical-align: top; }
@@ -2735,16 +2911,43 @@ export function renderTitanTrainingViewPage(results = [], teams = [], paging = {
     </section>
 
     <section class="filters card" id="filters">
-      <div class="filter-title">Tester</div>
-      <p class="filter-help muted"><strong>maxHeros</strong> = max sims · name = your power</p>
-      <div class="filter-row">
-        <select id="tester-select" class="tester-select" aria-label="Filter by tester account" onchange="applyTesterFilter(this.value)">
-          <option value=""${!paging.testerUserId ? ' selected' : ''}>All testers</option>
-          ${testerOptions}
-        </select>
-        ${paging.testerUserId ? '<button type="button" onclick="applyTesterFilter(\'\')">Clear</button>' : ''}
+      <div class="filter-group filter-group-tester">
+        <div class="filter-title">Tester</div>
+        <p class="filter-help muted">Must include every selected titan. Click a team in the log or the winning-team board to set that filter. <strong>maxHeros</strong> is max sims; a name is your power.</p>
+        <div class="filter-row">
+          <select id="tester-select" class="tester-select" aria-label="Filter by tester account" onchange="applyTesterFilter(this.value)">
+            <option value=""${!paging.testerUserId ? ' selected' : ''}>All testers</option>
+            ${testerOptions}
+          </select>
+          ${paging.testerUserId ? '<button type="button" onclick="applyTesterFilter(\'\')">Clear</button>' : ''}
+        </div>
       </div>
+      <div class="filter-group">
+        <div class="filter-title">Opponent includes</div>
+        <div class="chips" id="opponent-chips">
+          ${renderTitanFilterChips('opponent', defenderTitanIds) || '<span class="muted">Any</span>'}
+        </div>
+        <div class="filter-row">
+          ${renderTitanFilterSelect('opponent', defenderTitanIds)}
+          <button type="button" onclick="addTitanFilter('opponent')">Add</button>
+          ${defenderTitanIds.length ? '<button type="button" class="ghost" onclick="clearTitanFilter(\'opponent\')">Clear</button>' : ''}
+        </div>
+      </div>
+      <div class="filter-group">
+        <div class="filter-title">Your counter includes</div>
+        <div class="chips" id="my-chips">
+          ${renderTitanFilterChips('my', attackTitanIds) || '<span class="muted">Any</span>'}
+        </div>
+        <div class="filter-row">
+          ${renderTitanFilterSelect('my', attackTitanIds)}
+          <button type="button" onclick="addTitanFilter('my')">Add</button>
+          ${attackTitanIds.length ? '<button type="button" class="ghost" onclick="clearTitanFilter(\'my\')">Clear</button>' : ''}
+        </div>
+      </div>
+      ${hasTeamFilters ? '<div class="filter-active">Filters active</div>' : ''}
     </section>
+
+    ${renderTitanInsights(paging.stats || { minWinRate })}
 
     <section class="section" id="results">
       <div class="section-head">
@@ -2789,8 +2992,60 @@ export function renderTitanTrainingViewPage(results = [], teams = [], paging = {
     </details>
   </div>
   <script>
+    function currentParams() {
+      return new URL(window.location.href);
+    }
+    function titanFilterKey(side) {
+      return side === 'opponent' ? 'opponentTitan' : 'myTitan';
+    }
+    function addTitanFilter(side) {
+      const select = document.getElementById(side + '-titan-select');
+      const id = select && select.value;
+      if (!id) return;
+      const url = currentParams();
+      const key = titanFilterKey(side);
+      if (!url.searchParams.getAll(key).includes(String(id))) {
+        url.searchParams.append(key, id);
+      }
+      url.searchParams.delete('offset');
+      url.hash = 'filters';
+      window.location.href = url.toString();
+    }
+    function removeTitanFilter(side, id) {
+      const url = currentParams();
+      const key = titanFilterKey(side);
+      const remaining = url.searchParams.getAll(key).filter((value) => value !== String(id));
+      url.searchParams.delete(key);
+      remaining.forEach((value) => url.searchParams.append(key, value));
+      url.searchParams.delete('offset');
+      url.hash = 'filters';
+      window.location.href = url.toString();
+    }
+    function clearTitanFilter(side) {
+      const url = currentParams();
+      url.searchParams.delete(titanFilterKey(side));
+      url.searchParams.delete('offset');
+      url.hash = 'filters';
+      window.location.href = url.toString();
+    }
+    function applyTitanTeamFilter(button) {
+      const side = button && button.dataset ? button.dataset.side : '';
+      const key = titanFilterKey(side);
+      if (!key || (side !== 'opponent' && side !== 'my')) return;
+      const ids = String(button.dataset.ids || '')
+        .split(',')
+        .map(Number)
+        .filter((id) => id >= 4000 && id < 5000);
+      if (!ids.length) return;
+      const url = currentParams();
+      url.searchParams.delete(key);
+      ids.forEach((id) => url.searchParams.append(key, String(id)));
+      url.searchParams.delete('offset');
+      url.hash = 'filters';
+      window.location.href = url.toString();
+    }
     function applyTesterFilter(value) {
-      const url = new URL(window.location.href);
+      const url = currentParams();
       if (value) url.searchParams.set('tester', value);
       else {
         url.searchParams.delete('tester');
@@ -2799,6 +3054,106 @@ export function renderTitanTrainingViewPage(results = [], teams = [], paging = {
       url.searchParams.delete('offset');
       window.location.href = url.toString();
     }
+    function closeAllFilterPickers() {
+      document.querySelectorAll('.filter-picker.open').forEach((picker) => {
+        picker.classList.remove('open');
+        const menu = picker.querySelector('.filter-picker-menu');
+        const trigger = picker.querySelector('.filter-picker-trigger');
+        const search = picker.querySelector('.filter-picker-search');
+        if (menu) menu.hidden = true;
+        if (trigger) trigger.setAttribute('aria-expanded', 'false');
+        if (search) search.value = '';
+        filterPickerByText(picker, '');
+      });
+    }
+    function filterPickerByText(picker, query) {
+      const normalized = String(query || '').trim().toLowerCase();
+      const options = picker.querySelectorAll('.filter-picker-option');
+      let visibleCount = 0;
+      options.forEach((option) => {
+        const searchText = option.dataset.search || option.textContent.toLowerCase();
+        const match = !normalized || searchText.includes(normalized);
+        option.hidden = !match;
+        if (match) visibleCount += 1;
+      });
+      const empty = picker.querySelector('.filter-picker-empty');
+      if (empty) empty.hidden = visibleCount > 0;
+      return visibleCount;
+    }
+    function visibleFilterPickerOptions(picker) {
+      return [...picker.querySelectorAll('.filter-picker-option')].filter((option) => !option.hidden);
+    }
+    function openFilterPicker(picker) {
+      const menu = picker.querySelector('.filter-picker-menu');
+      const trigger = picker.querySelector('.filter-picker-trigger');
+      const search = picker.querySelector('.filter-picker-search');
+      picker.classList.add('open');
+      if (menu) menu.hidden = false;
+      if (trigger) trigger.setAttribute('aria-expanded', 'true');
+      if (search) {
+        search.value = '';
+        filterPickerByText(picker, '');
+        setTimeout(() => search.focus(), 0);
+      }
+    }
+    function setFilterPickerSelection(picker, optionButton) {
+      const hidden = picker.querySelector('input[type="hidden"]');
+      const trigger = picker.querySelector('.filter-picker-trigger');
+      if (!hidden || !trigger || !optionButton) return;
+      hidden.value = optionButton.dataset.id || '';
+      const label = optionButton.querySelector('span:last-child');
+      trigger.innerHTML = '';
+      const valueSpan = document.createElement('span');
+      valueSpan.className = 'filter-picker-value';
+      valueSpan.textContent = label ? label.textContent : '';
+      trigger.appendChild(valueSpan);
+      const caret = document.createElement('span');
+      caret.className = 'filter-picker-caret';
+      caret.setAttribute('aria-hidden', 'true');
+      caret.textContent = '▾';
+      trigger.appendChild(caret);
+    }
+    function initFilterPickers() {
+      document.querySelectorAll('.filter-picker').forEach((picker) => {
+        const trigger = picker.querySelector('.filter-picker-trigger');
+        const menu = picker.querySelector('.filter-picker-menu');
+        const side = picker.dataset.side;
+        if (!trigger || !menu) return;
+        trigger.addEventListener('click', (event) => {
+          event.stopPropagation();
+          const isOpen = picker.classList.contains('open');
+          closeAllFilterPickers();
+          if (!isOpen) openFilterPicker(picker);
+        });
+        menu.addEventListener('click', (event) => event.stopPropagation());
+        const search = picker.querySelector('.filter-picker-search');
+        if (search) {
+          search.addEventListener('input', () => filterPickerByText(picker, search.value));
+          search.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape') closeAllFilterPickers();
+            if (event.key !== 'Enter') return;
+            event.preventDefault();
+            const query = search.value.trim().toLowerCase();
+            const visible = visibleFilterPickerOptions(picker);
+            const match = visible.find((option) => option.dataset.search === query)
+              || (visible.length === 1 ? visible[0] : visible.find((option) => option.dataset.search.startsWith(query)));
+            if (!match) return;
+            setFilterPickerSelection(picker, match);
+            closeAllFilterPickers();
+            addTitanFilter(side);
+          });
+        }
+        menu.querySelectorAll('.filter-picker-option').forEach((option) => {
+          option.addEventListener('click', (event) => {
+            event.stopPropagation();
+            setFilterPickerSelection(picker, option);
+            closeAllFilterPickers();
+          });
+        });
+      });
+      document.addEventListener('click', closeAllFilterPickers);
+    }
+    initFilterPickers();
   </script>
 </body>
 </html>`;

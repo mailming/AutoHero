@@ -49,6 +49,7 @@ import {
     getTitanTrainingResultCount,
     getTitanTrainingTesters,
     getTitanTrainingCounters,
+    getTitanTrainingInsights,
     closeDatabase,
 } from './training-db.mjs';
 import {
@@ -60,6 +61,7 @@ import {
     renderHwdailyTitanTeamsPage,
     renderTitanTrainingViewPage,
     parseHeroFilterParams,
+    parseTitanTeamFilters,
 } from './training-view.mjs';
 import { ICONS_DIR, LOCAL_ICON_WEB_PATH } from './hero-icons.mjs';
 
@@ -539,15 +541,26 @@ const server = http.createServer(async (req, res) => {
             const testerUserId = url.searchParams.get('tester')
                 || url.searchParams.get('testerUserId')
                 || undefined;
+            const { defenderTitanIds, attackTitanIds } = parseTitanTeamFilters(url.searchParams);
             const [rows, total] = await Promise.all([
                 getTitanTrainingResults({
                     offset,
                     limit: limit > 0 ? limit : undefined,
                     testerUserId,
+                    defenderTitanIds,
+                    attackTitanIds,
                 }),
-                getTitanTrainingResultCount({ testerUserId }),
+                getTitanTrainingResultCount({ testerUserId, defenderTitanIds, attackTitanIds }),
             ]);
-            return sendJson(res, 200, { ok: true, total, offset, testerUserId: testerUserId || null, results: rows });
+            return sendJson(res, 200, {
+                ok: true,
+                total,
+                offset,
+                testerUserId: testerUserId || null,
+                defenderTitanIds,
+                attackTitanIds,
+                results: rows,
+            });
         }
 
         if (req.method === 'POST' && url.pathname === '/training/titan/save') {
@@ -579,25 +592,30 @@ const server = http.createServer(async (req, res) => {
                 || '';
             const sort = url.searchParams.get('sort') || 'when';
             const order = url.searchParams.get('order') === 'asc' ? 'asc' : 'desc';
+            const { defenderTitanIds, attackTitanIds } = parseTitanTeamFilters(url.searchParams);
             let rows = [];
             let total = 0;
             let testers = [];
+            let stats = { minWinRate: 90, topTeams: [], topTitans: [] };
             if (databaseReady) {
                 try {
-                    [rows, total, testers] = await Promise.all([
+                    const filter = {
+                        testerUserId: testerUserId || undefined,
+                        defenderTitanIds,
+                        attackTitanIds,
+                        logOnly: true,
+                    };
+                    [rows, total, testers, stats] = await Promise.all([
                         getTitanTrainingResults({
+                            ...filter,
                             offset,
                             limit: pageSize > 0 ? pageSize : undefined,
-                            testerUserId: testerUserId || undefined,
-                            logOnly: true,
                             sort,
                             order,
                         }),
-                        getTitanTrainingResultCount({
-                            testerUserId: testerUserId || undefined,
-                            logOnly: true,
-                        }),
+                        getTitanTrainingResultCount(filter),
                         getTitanTrainingTesters(),
+                        getTitanTrainingInsights(filter),
                     ]);
                 } catch (error) {
                     console.warn('[training/titan-view] DB read failed:', error.message);
@@ -610,6 +628,9 @@ const server = http.createServer(async (req, res) => {
                 pageSize: pageSize > 0 ? pageSize : total,
                 testerUserId,
                 testers,
+                defenderTitanIds,
+                attackTitanIds,
+                stats,
                 sort,
                 order,
             }));

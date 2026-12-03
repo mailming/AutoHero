@@ -372,7 +372,27 @@ function titanIsMaxSql(alias = '') {
     return `(${mode} LIKE 'max%' OR ${kind} = 'titan-counter-max')`;
 }
 
-function titanTrainingTesterClause(testerUserId, params, { logOnly = false } = {}) {
+function normalizeTitanFilterIds(titanIds) {
+    if (!Array.isArray(titanIds)) return [];
+    return [...new Set(
+        titanIds
+            .map(Number)
+            .filter((id) => Number.isFinite(id) && id >= 4000 && id < 5000)
+    )];
+}
+
+function appendTitanContainsClause(column, titanIds, params) {
+    const ids = normalizeTitanFilterIds(titanIds);
+    if (!ids.length) return [];
+    params.push(ids);
+    return [`${column} @> $${params.length}::int[]`];
+}
+
+function titanTrainingTesterClause(testerUserId, params, {
+    logOnly = false,
+    defenderTitanIds,
+    attackTitanIds,
+} = {}) {
     const clauses = [];
     if (logOnly) {
         params.push(TITAN_LOG_SKIP_KINDS);
@@ -387,15 +407,26 @@ function titanTrainingTesterClause(testerUserId, params, { logOnly = false } = {
             clauses.push(`NOT ${titanIsMaxSql()}`);
         }
     }
+    clauses.push(...appendTitanContainsClause('defender_titan_ids', defenderTitanIds, params));
+    clauses.push(...appendTitanContainsClause('attack_titan_ids', attackTitanIds, params));
     return clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '';
 }
 
-export async function getTitanTrainingResultCount({ testerUserId, logOnly = false } = {}) {
+export async function getTitanTrainingResultCount({
+    testerUserId,
+    logOnly = false,
+    defenderTitanIds,
+    attackTitanIds,
+} = {}) {
     if (!pool) {
         pool = createPool();
     }
     const params = [];
-    const where = titanTrainingTesterClause(testerUserId, params, { logOnly });
+    const where = titanTrainingTesterClause(testerUserId, params, {
+        logOnly,
+        defenderTitanIds,
+        attackTitanIds,
+    });
     const result = await pool.query(
         `SELECT COUNT(*)::int AS count FROM titan_training_runs${where}`,
         params
@@ -464,12 +495,18 @@ export async function getTitanTrainingResults({
     logOnly = false,
     sort = 'when',
     order = 'desc',
+    defenderTitanIds,
+    attackTitanIds,
 } = {}) {
     if (!pool) {
         pool = createPool();
     }
     const params = [];
-    const where = titanTrainingTesterClause(testerUserId, params, { logOnly });
+    const where = titanTrainingTesterClause(testerUserId, params, {
+        logOnly,
+        defenderTitanIds,
+        attackTitanIds,
+    });
     let paging = ` ORDER BY ${titanResultOrderBy(sort, order)}`;
     if (offset > 0) {
         params.push(offset);
@@ -492,6 +529,127 @@ export async function getTitanTrainingResults({
         params
     );
     return result.rows;
+}
+
+/**
+ * Winning titan lineups and titans for the current titan-view filters.
+ * Same shape as the hero board: 90%+ frequency, then average win rate.
+ */
+export async function getTitanTrainingInsights({
+    testerUserId,
+    defenderTitanIds,
+    attackTitanIds,
+    topN = TRAINING_INSIGHTS_TOP_N,
+    minWinRate = 90,
+    logOnly = true,
+} = {}) {
+    if (!pool) {
+        pool = createPool();
+    }
+    const limit = topN > 0 ? topN : TRAINING_INSIGHTS_TOP_N;
+    const params = [];
+    const where = titanTrainingTesterClause(testerUserId, params, {
+        logOnly,
+        defenderTitanIds,
+        attackTitanIds,
+    });
+    params.push(minWinRate);
+    const minWinRateParam = `$${params.length}`;
+    params.push(limit);
+    const limitParam = `$${params.length}`;
+
+    const [teams, titans] = await Promise.all([
+        pool.query(
+            `WITH filtered AS (
+                SELECT
+                    attack_titan_ids,
+                    NULLIF(attack_label, '') AS attack_label,
+                    win_rate,
+                    tested_at,
+                    (
+                        SELECT array_agg(unit_id ORDER BY unit_id)
+                        FROM unnest(attack_titan_ids) AS unit_id
+                    ) AS attack_key
+                FROM titan_training_runs
+                ${where}
+             ),
+             grouped AS (
+                SELECT
+                    attack_key,
+                    COUNT(*)::int AS test_count,
+                    ROUND(AVG(win_rate)::numeric, 1) AS avg_win_rate,
+                    COUNT(*) FILTER (WHERE win_rate >= ${minWinRateParam})::int AS high_win_count,
+                    ROUND(MAX(win_rate)::numeric, 1) AS best_win_rate
+                FROM filtered
+                WHERE cardinality(attack_key) = 5
+                GROUP BY attack_key
+             )
+             SELECT
+                (
+                    SELECT f.attack_titan_ids
+                    FROM filtered f
+                    WHERE f.attack_key = g.attack_key
+                    ORDER BY f.tested_at DESC NULLS LAST
+                    LIMIT 1
+                ) AS attack_titan_ids,
+                (
+                    SELECT f.attack_label
+                    FROM filtered f
+                    WHERE f.attack_key = g.attack_key AND f.attack_label IS NOT NULL
+                    ORDER BY f.tested_at DESC NULLS LAST
+                    LIMIT 1
+                ) AS attack_label,
+                g.test_count,
+                g.avg_win_rate,
+                g.high_win_count,
+                g.best_win_rate
+             FROM grouped g
+             ORDER BY g.high_win_count DESC, g.avg_win_rate DESC NULLS LAST, g.test_count DESC
+             LIMIT ${limitParam}`,
+            params
+        ),
+        pool.query(
+            `WITH filtered AS (
+                SELECT attack_titan_ids, win_rate
+                FROM titan_training_runs
+                ${where}
+             ),
+             titan_rows AS (
+                SELECT unnest(attack_titan_ids) AS titan_id, win_rate
+                FROM filtered
+                WHERE attack_titan_ids IS NOT NULL
+             )
+             SELECT
+                titan_id,
+                COUNT(*)::int AS appearances,
+                COUNT(*) FILTER (WHERE win_rate >= ${minWinRateParam})::int AS wins_90,
+                ROUND(AVG(win_rate)::numeric, 1) AS avg_win_rate
+             FROM titan_rows
+             WHERE titan_id >= 4000 AND titan_id < 5000
+             GROUP BY titan_id
+             ORDER BY wins_90 DESC, avg_win_rate DESC NULLS LAST, appearances DESC
+             LIMIT ${limitParam}`,
+            params
+        ),
+    ]);
+
+    return {
+        minWinRate,
+        topTeams: teams.rows.map((row) => ({
+            attackTitans: (row.attack_titan_ids || []).map(Number),
+            attackLabel: row.attack_label || null,
+            testCount: row.test_count,
+            avgWinRate: row.avg_win_rate != null ? Number(row.avg_win_rate) : null,
+            highWinCount: row.high_win_count,
+            bestWinRate: row.best_win_rate != null ? Number(row.best_win_rate) : null,
+        })),
+        topTitans: titans.rows.map((row) => ({
+            titanId: Number(row.titan_id),
+            appearances: row.appearances,
+            wins90: row.wins_90,
+            avgWinRate: row.avg_win_rate != null ? Number(row.avg_win_rate) : null,
+        })),
+    };
 }
 
 function titanAttackKey(ids) {
