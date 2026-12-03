@@ -1,13 +1,15 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.75
+// @version      3.5.88
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
 // @match        https://apps-1701433570146040.apps.fbsbx.com/*
 // @grant        none
 // @run-at       document-end
+// @downloadURL  http://127.0.0.1:9876/scripts/HeroWarsHelper%20-%20Auto%20Daily%20Extension.user.js
+// @updateURL    http://127.0.0.1:9876/scripts/HeroWarsHelper%20-%20Auto%20Daily%20Extension.user.js
 // ==/UserScript==
 
 (function() {
@@ -15,7 +17,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.75";
+    const EXTENSION_VERSION = "3.5.88";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -194,6 +196,30 @@
 
     function hasUltReseed(battle) {
         return !!(battle?.effects?.ultReseed);
+    }
+
+    // A losing ToE end must still be sent. AutoFix otherwise holds that command
+    // and the fight never records.
+    function holdToeEndForSubmit() {
+        const Events = window.HWHFuncs?.Events;
+        if (Events && typeof Events.emit === 'function' && !Events.emit.__ahToeLiveBypass) {
+            const original = Events.emit.bind(Events);
+            const wrapped = async function ahToeEmit(event, ...args) {
+                const call = args[1];
+                if (event === 'checkChangeSend' && call?.name === 'titanArenaEndBattle' && window.AH_TOE_LIVE_BATTLE) {
+                    console.log('[ToE] submitting end without salvage');
+                    return true;
+                }
+                return original(event, ...args);
+            };
+            wrapped.__ahToeLiveBypass = true;
+            Events.emit = wrapped;
+        }
+        window.AH_TOE_LIVE_BATTLE = (Number(window.AH_TOE_LIVE_BATTLE) || 0) + 1;
+        return () => {
+            const next = (Number(window.AH_TOE_LIVE_BATTLE) || 1) - 1;
+            window.AH_TOE_LIVE_BATTLE = next > 0 ? next : 0;
+        };
     }
 
     function resolveBattleCalcFn(fallback) {
@@ -3559,61 +3585,81 @@
             return null;
         }
 
-        this.executeBattles = async function() {
-            let battlesSkipped = 0;
-            const arenaName = this.arenaType === 'grand' ? 'Grand Arena' : 'Arena';
+        this.refreshArenaOpponents = async function() {
+            this.opponentsList = await this.getArenaOpponents();
+            this.findEasiestOpponents();
+            return this.opponents[0] || null;
+        }
 
-            // One real arenaAttack per trigger: try highest rank first, skip unsuitable, stop if none.
-            while (this.opponents.length > 0) {
-                const opponent = this.opponents.shift();
-                const opponentId = opponent.opponent.id;
+        this.executeTopOpponent = async function() {
+            const MAX_REFRESH = 6;
+            let refreshes = 0;
+            let lastOpponentId = null;
+            const arenaName = this.arenaType === 'grand' ? 'Grand Arena' : 'Arena';
+            const findApi = this.arenaType === 'grand' ? 'grandFindEnemies' : 'arenaFindEnemies';
+
+            const rollAgain = async (reason, opponentId) => {
+                if (refreshes >= MAX_REFRESH) {
+                    console.log(`[EXECUTE] Stopping ${arenaName} refresh after ${refreshes} (${reason}, ${opponentId || 'none'})`);
+                    this.end(`No suitable opponent (refreshed ${refreshes})`);
+                    return false;
+                }
+                refreshes++;
+                console.log(`[EXECUTE] ${reason} — ${findApi} ${refreshes}/${MAX_REFRESH}`);
+                setProgress(`${arenaName}: ${reason}, finding new opponents ${refreshes}/${MAX_REFRESH}`);
+                const next = await this.refreshArenaOpponents();
+                console.log('[EXECUTE] New lowest', next ? { id: next.opponent.id, place: next.rank, same: String(next.opponent.id) === String(opponentId) } : null);
+                return true;
+            };
+
+            while (true) {
+                const opponent = this.opponents[0];
+                if (!opponent?.opponent?.id) {
+                    if (!(await rollAgain('no opponents', null))) return;
+                    continue;
+                }
+
+                const opponentId = String(opponent.opponent.id);
                 const place = opponent.rank;
 
-                console.log(`[EXECUTE] Evaluating place ${place} opponent ${opponentId} (${this.opponents.length} remaining)`);
-                setProgress(`${arenaName}: Checking rank ${place} (${opponentId})`);
-
-                try {
-                    const allySkipReason = this.getAllySkipReason(opponent);
-                    if (allySkipReason) {
-                        console.log(`[EXECUTE] Skipping opponent ${opponentId} (${allySkipReason})`);
-                        battlesSkipped++;
-                        continue;
-                    }
-
-                    if (this.arenaType === 'grand') {
-                        const canAttack = await this.checkTargetRange(opponentId);
-                        if (!canAttack) {
-                            console.log(`[EXECUTE] Target ${opponentId} is not in range, skipping`);
-                            battlesSkipped++;
-                            continue;
-                        }
-                    }
-
-                    const result = await this.executeBattle(opponent);
-
-                    if (result.skipped) {
-                        console.log(`[EXECUTE] Opponent ${opponentId} not suitable (${result.reason || `win rate ${result.winRate?.toFixed(2)}%`})`);
-                        battlesSkipped++;
-                        continue;
-                    }
-
-                    if (result.win) {
-                        this.victories++;
-                        console.log(`[EXECUTE] ✓ Victory against rank ${place} opponent ${opponentId}`);
-                    } else {
-                        console.log(`[EXECUTE] ✗ Defeat against rank ${place} opponent ${opponentId}`);
-                    }
-
-                    this.end(`Attacked rank ${place}${result.win ? ' (win)' : ' (loss)'}${battlesSkipped > 0 ? `, skipped ${battlesSkipped}` : ''}`);
-                    return;
-                } catch (error) {
-                    console.error(`[EXECUTE] Battle error for opponent ${opponentId}:`, error);
-                    this.end(`Stopped after error at rank ${place}: ${error.message || error}`);
-                    return;
+                if (lastOpponentId && opponentId === lastOpponentId) {
+                    console.log(`[EXECUTE] ${findApi} returned the same player ${opponentId} again`);
+                    if (!(await rollAgain(`same player ${opponentId} again`, opponentId))) return;
+                    continue;
                 }
-            }
 
-            this.end(`No suitable opponent${battlesSkipped > 0 ? ` (${battlesSkipped} skipped)` : ''}`);
+                console.log(`[EXECUTE] ${arenaName} top place ${place} opponent ${opponentId} (refresh ${refreshes}/${MAX_REFRESH})`);
+                setProgress(`${arenaName}: Checking rank ${place} (${opponentId})`);
+                lastOpponentId = opponentId;
+
+                let refreshReason = null;
+                try {
+                    refreshReason = this.getAllySkipReason(opponent) ? 'in my team' : null;
+                    if (!refreshReason) {
+                        const canAttack = await this.checkTargetRange(opponentId);
+                        if (!canAttack) refreshReason = 'not in range';
+                    }
+                    if (!refreshReason) {
+                        const result = await this.executeBattle(opponent);
+                        if (!result.skipped) {
+                            if (result.win) this.victories++;
+                            console.log(`[EXECUTE] ${result.win ? '✓ Victory' : '✗ Defeat'} against rank ${place} opponent ${opponentId}`);
+                            this.end(`Attacked rank ${place}${result.win ? ' (win)' : ' (loss)'}${refreshes > 0 ? `, refreshed ${refreshes}` : ''}`);
+                            return;
+                        }
+                        refreshReason = result.reason || 'no winning match';
+                    }
+                } catch (error) {
+                    refreshReason = error?.message || 'check failed';
+                    console.error(`[EXECUTE] ${arenaName} check failed for ${opponentId}:`, error);
+                }
+
+                if (!(await rollAgain(`rank ${place} ${opponentId} ${refreshReason}`, opponentId))) return;
+            }
+        }
+
+        this.executeBattles = async function() {
+            await this.executeTopOpponent();
         }
 
         this.executeBattle = async function(opponent) {
@@ -3780,15 +3826,12 @@
         };
 
         this.checkTargetRange = async function(targetId) {
-            if (this.arenaType !== 'grand') {
-                return true;
-            }
-
             const targetIdStr = String(targetId);
+            const apiName = this.arenaType === 'grand' ? 'grandCheckTargetRange' : 'arenaCheckTargetRange';
 
             try {
                 const calls = [{
-                    name: "grandCheckTargetRange",
+                    name: apiName,
                     args: {
                         ids: [targetIdStr]
                     },
@@ -7572,6 +7615,7 @@
         const TOE_MAX_FAILS_PER_RIVAL = 2;
         let toeRivalFails = {};
         let toeEnded = false;
+        let toeModeOpened = false;
 
         const TOE_COUNTER_ELEMENT = {
             water: 'earth',
@@ -7598,8 +7642,81 @@
             }]
         };
 
+        function fastTravelToToeArena() {
+            try {
+                const goNav = window.cheats?.goNavigtor;
+                if (typeof goNav !== 'function') {
+                    console.warn('[ToE] cheats.goNavigtor unavailable — skipping UI fast travel');
+                    return;
+                }
+                console.log('[ToE] fast travel → TITAN_ARENA');
+                goNav.call(window.cheats, 'TITAN_ARENA');
+            } catch (error) {
+                console.warn('[ToE] fast travel to TITAN_ARENA failed', error);
+            }
+        }
+
+        function openToeMode(done) {
+            if (toeModeOpened) {
+                done();
+                return;
+            }
+            const now = () => (
+                (typeof Utils !== 'undefined' && typeof Utils.getActionTs === 'function')
+                    ? Utils.getActionTs()
+                    : Math.floor(performance.now())
+            );
+            const windowTs = now();
+            const stashTs = windowTs + 1;
+            const arenaTs = stashTs + 1;
+            console.log('[ToE] opening arena mode');
+            send({
+                calls: [
+                    {
+                        name: 'stashClient',
+                        args: {
+                            data: [{
+                                type: '.client.window.close',
+                                params: {
+                                    actionTs: windowTs,
+                                    windowName: 'game.mechanics.titan_arena.popup.TitanArenaPopup',
+                                    prevWindowName: 'game.mechanics.titan_arena.popup.TitanValleyPopup',
+                                    prevButtonName: 'titan_arena',
+                                    prevActionName: '.client.button.click',
+                                    timestamp: Math.floor(Date.now() / 1000),
+                                    sessionNumber: 1,
+                                    windowCounter: 1,
+                                    assetsReloadNum: 0,
+                                    assetsType: 'web',
+                                    assetsLoadingPercent: 0,
+                                    assetsLoadingTime: 0,
+                                },
+                            }],
+                        },
+                        context: { actionTs: stashTs },
+                        ident: 'group_0_body',
+                    },
+                    { name: 'titanArenaGetStatus', args: {}, context: { actionTs: arenaTs }, ident: 'group_1_body' },
+                    { name: 'titanArenaGetLog', args: {}, context: { actionTs: arenaTs }, ident: 'group_1_titanArenaGetLog' },
+                    { name: 'titanArenaGetDailyReward', args: {}, context: { actionTs: arenaTs }, ident: 'group_1_titanArenaGetDailyReward' },
+                ],
+            }, (data) => {
+                toeModeOpened = true;
+                if (!data?.results) {
+                    console.warn('[ToE] arena mode open returned no results', data);
+                } else {
+                    console.log('[ToE] arena mode open', data.results.map((row) => row?.ident));
+                }
+                done();
+            });
+        }
+
         this.start = function () {
-            send(callsStart, startTitanArena);
+            fastTravelToToeArena();
+            // One tick so GameNavigator can open ToE before stash / API warm-up.
+            setTimeout(() => {
+                openToeMode(() => send(callsStart, startTitanArena));
+            }, 0);
         };
 
         function startAgain() {
@@ -7868,8 +7985,15 @@
                 titanArenaStartRaid();
                 return;
             }
-            if (!isCheckCurrentTier) {
-                checkRivals(titanArena.rivals);
+            const rivals = titanArena.rivals || {};
+            const stillOpen = Object.keys(rivals).some((id) => (
+                rivals[id]
+                && rivals[id].attackScore < 250
+                && (toeRivalFails[String(id)] || 0) < TOE_MAX_FAILS_PER_RIVAL
+            ));
+            if (!isCheckCurrentTier || stillOpen) {
+                isCheckCurrentTier = false;
+                checkRivals(rivals);
                 return;
             }
 
@@ -7994,10 +8118,7 @@
             setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${trained.winRate.toFixed(0)}% ${trained.label || ''}`.trim());
             console.log('[ToE] retrying with trained power team', titan_arena, trained);
             try {
-                const retry = await features.attackTitanArena({
-                    rivalId: String(rivalId),
-                    titans: titan_arena,
-                });
+                const retry = await fightToeLikeHelper(rivalId, titan_arena);
                 console.log('[ToE] trained attack', retry);
                 const retryScore = retry.attackScore != null ? retry.attackScore : (retry.win === true ? 'win' : 'loss');
                 setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${retryScore}`);
@@ -8010,30 +8131,75 @@
             }
         }
 
-        async function runLiveToeRival(rivalId) {
+        function readToeAttackScore(resp, rivalId) {
+            if (!resp || typeof resp !== 'object') return null;
+            const nested = resp.rivals?.[String(rivalId)] || resp.enemy || resp.rival || null;
+            const raw = resp.attackScore
+                ?? resp.attackScoreEarned
+                ?? resp.scoreEarned
+                ?? nested?.attackScore
+                ?? nested?.attackScoreEarned
+                ?? null;
+            if (raw == null || raw === '') return null;
+            const score = Number(raw);
+            return Number.isFinite(score) ? score : null;
+        }
+
+        async function fightToeLikeHelper(rivalId, titans) {
+            const ids = toeAttackIds(titans);
+            if (ids.length !== 5) throw new Error('ToE team needs 5 titans');
+            const features = getArenaTrainingFeatures();
+            if (typeof features.attackTitanArena !== 'function') {
+                throw new Error('ToE live attack is not available');
+            }
+            console.log('[ToE] live attack', { rivalId: String(rivalId), titans: ids });
+            const outcome = await features.attackTitanArena({
+                rivalId: String(rivalId),
+                titans: ids,
+            });
+            const attackScore = readToeAttackScore(outcome, rivalId);
+            const win = Number.isFinite(attackScore) && attackScore >= 250;
+            console.log('[ToE] live attack result', {
+                rivalId: String(rivalId),
+                titans: ids,
+                win,
+                attackScore,
+                outcomeWin: outcome?.win === true,
+            });
+            if (!win) {
+                console.log('[ToE] score under 250 — switching team', {
+                    rivalId: String(rivalId),
+                    attackScore,
+                });
+            }
+            return { win, attackScore, submitted: outcome?.ok !== false, result: outcome || null };
+        }
+
+        async function runCalcToeRival(rivalId) {
             const features = getArenaTrainingFeatures();
             const savedTeam = toeAttackIds(titan_arena);
-            const titans = savedTeam.slice();
-            if (titans.length !== 5) throw new Error('ToE team needs 5 titans');
+            if (savedTeam.length !== 5) throw new Error('ToE team needs 5 titans');
             setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>attacking`);
             let needsTraining = false;
             try {
-                const first = await features.attackTitanArena({
-                    rivalId: String(rivalId),
-                    titans,
-                });
-                console.log('[ToE] live attack', first);
+                const first = await fightToeLikeHelper(rivalId, savedTeam);
                 if (first.win === true) {
                     const scoreLabel = first.attackScore != null ? first.attackScore : 'OK';
                     setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${scoreLabel}`);
                     roundRivals();
                     return;
                 }
-                needsTraining = true;
+                needsTraining = typeof features.trainBestTitanPowerCounter === 'function';
+                if (!needsTraining) {
+                    toeRecordBattleFailure(rivalId, 'score under 250');
+                    roundRivals();
+                    return;
+                }
             } catch (error) {
-                console.error('[ToE] live attack failed, starting training', error);
+                console.error('[ToE] calc attack failed, starting training', error);
                 setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${error?.message || error}`);
-                needsTraining = true;
+                needsTraining = typeof features.trainBestTitanPowerCounter === 'function';
+                if (!needsTraining) throw error;
             }
             if (!needsTraining || toeEnded) return;
 
@@ -8051,26 +8217,12 @@
 
         function titanArenaStartBattle(rivalId) {
             if (toeEnded) return;
-            const features = getArenaTrainingFeatures();
-            if (typeof features.attackTitanArena === 'function') {
-                runLiveToeRival(rivalId).catch((error) => {
-                    console.error('[ToE] live attack failed', error);
-                    setProgress(`${I18N('TITAN_ARENA')}: ${error?.message || error}`);
-                    if (toeRecordBattleFailure(rivalId, error?.message || 'attack failed')) return;
-                    roundRivals();
-                });
-                return;
-            }
-            send({
-                calls: [{
-                    name: 'titanArenaStartBattle',
-                    args: {
-                        rivalId: rivalId,
-                        titans: titan_arena
-                    },
-                    ident: 'body'
-                }]
-            }, calcResult);
+            runCalcToeRival(rivalId).catch((error) => {
+                console.error('[ToE] calc attack failed', error);
+                setProgress(`${I18N('TITAN_ARENA')}: ${error?.message || error}`);
+                if (toeRecordBattleFailure(rivalId, error?.message || 'attack failed')) return;
+                roundRivals();
+            });
         }
 
         function calcResult(data) {

@@ -3,7 +3,7 @@
 // @name:en			HeroWarsHelper
 // @name:ru			HeroWarsHelper
 // @namespace		HeroWarsHelper
-// @version			2.470
+// @version			2.477
 // @description		Automation of actions for the game Hero Wars
 // @description:en	Automation of actions for the game Hero Wars
 // @description:ru	Автоматизация действий для игры Хроники Хаоса
@@ -210,15 +210,15 @@ this.Calc = function (data) {
  * Пример использования (возвращает информацию о персонаже):
  * const userInfo = await Send('{"calls":[{"name":"userGetInfo","args":{},"ident":"body"}]}')
 */
-this.Send = function (json, pr) {
+this.Send = function (json, pr, isJson = true) {
 	return new Promise((resolve, reject) => {
 		try {
-			send(json, resolve, pr);
+			send(json, resolve, pr, isJson);
 		} catch (e) {
 			reject(e);
 		}
-	})
-}
+	});
+};
 
 this.xyz = (({ name, version, author }) => ({ name, version, author }))(GM_info.script);
 const i18nLangData = {
@@ -330,7 +330,7 @@ const i18nLangData = {
 		EXPEDITIONS_SENT: 'Expeditions:<br>Collected: {countGet}<br>Sent: {countSend}',
 		EXPEDITIONS_NOTHING: 'Nothing to collect/send',
 		EXPEDITIONS_NOTTIME: 'It is not time for expeditions',
-		TITANIT: 'Titanit',
+		TITANIT: 'Titanite',
 		COMPLETED: 'completed',
 		FLOOR: 'Floor',
 		LEVEL: 'Level',
@@ -497,6 +497,7 @@ const i18nLangData = {
 		CLAN_STAT_TITLE: 'Copies clan statistics to the clipboard',
 		BTN_AUTO_F5: 'Auto (F5)',
 		BOSS_DAMAGE: 'Boss Damage: ',
+		BOSS_DAMAGE_RESEED: 'Combat seed tampering detected!<br>Possible boss damage: ',
 		NOTHING_BUY: 'Nothing to buy',
 		LOTS_BOUGHT: '{countBuy} lots bought for gold',
 		BUY_FOR_GOLD: 'Buy for gold',
@@ -900,6 +901,7 @@ const i18nLangData = {
 		CLAN_STAT_TITLE: 'Копирует клановую статистику в буфер обмена',
 		BTN_AUTO_F5: 'Авто (F5)',
 		BOSS_DAMAGE: 'Урон по боссу: ',
+		BOSS_DAMAGE_RESEED: 'Обнаружена подмена зерна боя!<br>Возможный урон по боссу: ',
 		NOTHING_BUY: 'Нечего покупать',
 		LOTS_BOUGHT: 'За золото куплено {countBuy} лотов',
 		BUY_FOR_GOLD: 'Скупить за золото',
@@ -1019,7 +1021,7 @@ const i18nLangData = {
 		SEERGAME_MSG:
 			'Этот скрипт не позволяет выйграть игру, он всего лиш проходит квест победить 30 раз в автоматическом режиме, для этого он проходит первые 6 раундов снова и снова пока не наберет 30 побед подряд. Вероятность выполнить квест таким образом очень высокая, но она не 100%. Если вам сильно не повезет вы можете потерять монеты и не выполнить квест. Удачи!',
 		SEERGAME_NOT_ENOUGH_COINS_CONTINUE:
-			'Стоимость продолжения игры: {cost}, у вас ${value}. Недостаточно монет для продолжения игры в случае ошибки. Вы можете продолжить игру вручную.',
+			'Стоимость продолжения игры: {cost}, у вас {value}. Недостаточно монет для продолжения игры в случае ошибки. Вы можете продолжить игру вручную.',
 		SEERGAME_NOT_ENOUGH_COINS_START: 'Недостаточно монет для старта игры',
 		SEERGAME_SUCCESS: 'Успех! Продолжаем игру...',
 		SEERGAME_FAILURE: 'Неудача!',
@@ -3312,7 +3314,12 @@ async function checkChangeResponse(response) {
 				if (isChecked('preCalcBattle')) {
 					const result = await Calc(lastBossBattle).then((e) => e.progress[0].defenders.heroes[1].extra);
 					const bossDamage = result.damageTaken + result.damageTakenNextLevel;
-					setProgress(I18N('BOSS_DAMAGE') + bossDamage.toLocaleString(), false, hideProgress);
+					const effect = lastBossBattle.effects;
+					if (effect && 'ultReseed' in effect) {
+						setProgress(I18N('BOSS_DAMAGE_RESEED') + bossDamage.toLocaleString(), false, hideProgress);
+					} else {
+						setProgress(I18N('BOSS_DAMAGE') + bossDamage.toLocaleString(), false, hideProgress);
+					}
 				}
 			}
 			/**
@@ -5033,7 +5040,7 @@ function hackGame() {
 		} else {
 			battleInstantPlay = new Game.BattleInstantPlay(battleData, battlePresets);
 		}
-		battleInstantPlay[getProtoFn(Game.BattleInstantPlay, 9)].add((battleInstant) => {
+		battleInstantPlay[getProtoFn(Game.BattleInstantPlay, 10)].add((battleInstant) => {
 			const MBR_2 = getProtoFn(Game.MultiBattleResult, 2);
 			const battleResults = battleInstant[getF(Game.BattleInstantPlay, 'get_result')]();
 			const battleData = battleInstant[getF(Game.BattleInstantPlay, 'get_rawBattleInfo')]();
@@ -5155,7 +5162,7 @@ function hackGame() {
 						!1,
 					);
 					a = new Game.BattleInstantPlay(c, a);
-					a[getProtoFn(Game.BattleInstantPlay, 9)].add(Game.bindFunc(this, this.P$h));
+					a[getProtoFn(Game.BattleInstantPlay, 10)].add(Game.bindFunc(this, this.P$h));
 					a.start();
 				} catch (error) {
 					console.error('company', error);
@@ -5192,7 +5199,7 @@ function hackGame() {
 						!1
 					);
 					a = new Game.BattleInstantPlay(a, p);
-					a[getProtoFn(Game.BattleInstantPlay, 9)].add(Game.bindFunc(this, this.P$h));
+					a[getProtoFn(Game.BattleInstantPlay, 10)].add(Game.bindFunc(this, this.P$h));
 					a.start();
 				} catch (error) {
 					console.error('tower', error);
@@ -5808,71 +5815,61 @@ function hackGame() {
  *
  * Автосбор подарков
  */
-function getAutoGifts() {
+async function getAutoGifts() {
 	// bmF0cmlidS5vcmc=
-	let valName = 'giftSendIds_' + userInfo.id;
+	try {
+		const valName = 'giftSendIds_' + userInfo.id;
 
-	if (!localStorage['clearGift' + userInfo.id]) {
-		localStorage[valName] = '';
-		localStorage['clearGift' + userInfo.id] = '+';
-	}
+		if (!localStorage['clearGift' + userInfo.id]) {
+			localStorage[valName] = '';
+			localStorage['clearGift' + userInfo.id] = '+';
+		}
 
-	if (!localStorage[valName]) {
-		localStorage[valName] = '';
-	}
+		if (!localStorage[valName]) {
+			localStorage[valName] = '';
+		}
 
-	const giftsAPI = new ZingerYWebsiteAPI('getGifts.php', arguments);
-	/**
-	 * Submit a request to receive gift codes
-	 *
-	 * Отправка запроса для получения кодов подарков
-	 */
-	giftsAPI
-		.request()
-		.then((data) => {
-			let freebieCheckCalls = {
-				calls: [],
-			};
-			data.forEach((giftId, n) => {
-				if (localStorage[valName].includes(giftId)) return;
-				freebieCheckCalls.calls.push({
-					name: 'registration',
-					args: {
-						user: { referrer: {} },
-						giftId,
-					},
-					context: {
-						actionTs: Math.floor(performance.now()),
-						cookie: window?.NXAppInfo?.session_id || null,
-					},
-					ident: giftId,
-				});
+		const giftsAPI = new ZingerYWebsiteAPI('getGifts.php', arguments);
+		/**
+		 * Submit a request to receive gift codes
+		 *
+		 * Отправка запроса для получения кодов подарков
+		 */
+		const data = await giftsAPI.request();
+		const caller = new Caller();
+
+		for (const giftId of data) {
+			if (localStorage[valName].includes(giftId)) continue;
+			caller.add({
+				name: 'registration',
+				args: {
+					user: { referrer: {} },
+					giftId,
+				},
 			});
+		}
 
-			if (!freebieCheckCalls.calls.length) {
-				return;
-			}
+		if (caller.isEmpty()) {
+			return;
+		}
 
-			send(freebieCheckCalls, (e) => {
-				let countGetGifts = 0;
-				const gifts = [];
-				for (check of e.results) {
-					gifts.push(check.ident);
-					if (check.result.response != null) {
-						countGetGifts++;
-					}
-				}
-				const saveGifts = localStorage[valName].split(';');
-				localStorage[valName] = [...saveGifts, ...gifts].slice(-50).join(';');
-				console.log(`${I18N('GIFTS')}: ${countGetGifts}`);
-				setProgress(`${I18N('GIFTS')}: ${countGetGifts}`, true);
-			});
-		})
-		.catch((error) => {
-			console.error(error);
-			const reason = error.message == 'Access denied' ? error.message : 'Error';
-			setProgress(`${I18N('GIFTS')}: ${reason}`, true);
-		});
+		const result = await caller.send();
+		let countGetGifts = 0;
+		const gifts = [];
+		for (const key in result.results.registration) {
+			const { giftId } = result.calls[key].args;
+			gifts.push(giftId);
+			countGetGifts++;
+		}
+		const saveGifts = localStorage[valName].split(';');
+		localStorage[valName] = [...saveGifts, ...gifts].slice(-50).join(';');
+		console.log(`${I18N('GIFTS')}: ${countGetGifts}`);
+		setProgress(`${I18N('GIFTS')}: ${countGetGifts}`, true);
+	} catch (e) {
+		console.error(error);
+		const reason = error.message == 'Access denied' ? error.message : 'Error';
+		setProgress(`${I18N('GIFTS')}: ${reason}`, true);
+	}
 }
 
 /**
@@ -6954,9 +6951,12 @@ async function rewardsAndMailFarm(isFarmMail = true) {
 		const stagesOffers = specialOffer.filter(e => e.offerType === "stagesOffer" && e.farmedStage == -1);
 
 		const listBattlePass = {
-			[battlePassInfo.id]: battlePassInfo.battlePass,
 			...battlePassSpecial,
 		};
+
+		if (battlePassInfo) {
+			listBattlePass[battlePassInfo.id] = battlePassInfo.battlePass;
+		}
 
 		for (const passId in listBattlePass) {
 			const battlePass = listBattlePass[passId];
@@ -6978,7 +6978,7 @@ async function rewardsAndMailFarm(isFarmMail = true) {
 				if (stage.billingId) {
 					break;
 				}
-				farmCaller.add({
+				await Caller.send({
 					name: 'specialOffer_farmReward',
 					args: { offerId },
 				});
@@ -7641,6 +7641,7 @@ class Caller {
 		this.calls = [];
 		this.results = {};
 		this.sideResults = {};
+		this.isJson = true;
 		if (calls) {
 			this.add(calls);
 		}
@@ -7703,7 +7704,7 @@ class Caller {
 		});
 
 		try {
-			const response = await Send({ calls: callsWithIdent });
+			const response = await Send({ calls: callsWithIdent }, null, this.isJson);
 
 			if (response.error) {
 				this.handleError(response.error);
@@ -7762,8 +7763,23 @@ class Caller {
 		return this.calls.length === 0 && Object.keys(this.results).length === 0;
 	}
 
-	static async send(calls) {
-		return new Caller(calls).execute();
+	setText() {
+		this.isJson = false;
+		return this;
+	}
+
+	/**
+	 * Быстрая отправка запроса
+	 * @param {*} calls 
+	 * @param {*} isText определяет будет ли ответ на запрос перехватываться скриптом
+	 * @returns 
+	 */
+	static async send(calls, isText = false) {
+		const caller = new Caller(calls);
+		if (isText) {
+			caller.setText();
+		}
+		return caller.execute();
 	}
 }
 
@@ -11215,6 +11231,10 @@ class FixBattle {
 		this.endTime = endTime;
 		this.maxCount = maxCount;
 		this.init();
+		const effect = this.battle.effects;
+		if (effect && 'ultReseed' in effect) {
+			return this.bestResult;
+		}
 		return await new Promise((resolve) => {
 			this.resolve = resolve;
 			this.count = 0;
@@ -14940,21 +14960,28 @@ class epicBrawl {
 		let streak = { progress: 0, nextStage: 0 };
 
 		for (let i = attempts; i > 0; i--) {
-			const [enemy, battleStart] = await Caller.send(['epicBrawl_getEnemy', { name: 'epicBrawl_startBattle', args }]);
+			const [enemy, battleStart] = await Caller.send(['epicBrawl_getEnemy', { name: 'epicBrawl_startBattle', args }], true);
 
 			const { progress, result } = await Calc(battleStart.battle);
-			const [endBattle, winStreak] = await Caller.send([{ name: 'epicBrawl_endBattle', args: { progress, result } }, 'epicBrawl_getWinStreak']);
+			const [endBattle, winStreak] = await Caller.send(
+				[{ name: 'epicBrawl_endBattle', args: { progress, result } }, 'epicBrawl_getWinStreak'],
+				true,
+			);
 
 			const resultInfo = endBattle.result;
 			streak = winStreak;
 
 			wins += resultInfo.win;
-			coins += resultInfo.reward ? resultInfo.reward.coin[39] : 0;
+			if (resultInfo.reward?.coin) {
+				coins += Object.values(resultInfo.reward.coin)[0];
+			}
 
 			console.log(endBattle.result);
 			if (winStreak.progress == winStreak.nextStage) {
 				const farm = await Caller.send('epicBrawl_farmWinStreak');
-				coins += farm.coin[39];
+				if (farm?.coin) {
+					coins += Object.values(farm.coin)[0];
+				}
 			}
 
 			setProgress(
@@ -15170,7 +15197,7 @@ class ZingerYWebsiteAPI {
 		return {
 			'X-Request-Signature': this.sign(),
 			'X-Script-Name': GM_info.script.name,
-			'X-Script-Version': '2.470',
+			'X-Script-Version': '2.477',
 			'X-Script-Author': GM_info.script.author,
 			'X-Script-ZingerY': 43,
 			'X-Script-Key': '1',
@@ -15178,7 +15205,7 @@ class ZingerYWebsiteAPI {
 	}
 
 	async request() {
-		if (this.fd.info[0] != 'HeroWarsHelper' || this.fd.info[1] != '2.470') {
+		if (this.fd.info[0] != 'HeroWarsHelper' || this.fd.info[1] != '2.477') {
 			throw Error('Access denied');
 		}
 

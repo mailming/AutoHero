@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.34.33
+// @version      1.34.36
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.34.33';
+    const EXTENSION_VERSION = '1.34.36';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -4702,22 +4702,17 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         totalSims: powerRow.total,
                         maxWinRate: maxRow.winRate,
                     });
-                    if (powerRow.winRate >= userTargetWinRate) {
+                    const powerRate = Number(powerRow.winRate);
+                    if (Number.isFinite(powerRate) && powerRate >= userTargetWinRate) {
                         userTargetMet = true;
-                        if (options.findBestPower === true) {
-                            console.log(
-                                `[Arena Training] Titan power→max ${cand.label} ${powerRow.winRate?.toFixed?.(1) ?? powerRow.winRate}% — keep looking for a higher one`
-                            );
-                            continue;
-                        }
                         stoppedReason = 'user-target';
                         console.log(
-                            `[Arena Training] Titan power→max ${cand.label} reached ${userTargetWinRate}%+`
+                            `[Arena Training] Titan power→max ${cand.label} ${powerRate.toFixed(1)}% — using this team`
                         );
                         break;
                     }
                     console.log(
-                        `[Arena Training] Titan power→max ${cand.label} ${powerRow.winRate?.toFixed?.(1) ?? powerRow.winRate}% < ${userTargetWinRate}% — another max→max`
+                        `[Arena Training] Titan power→max ${cand.label} ${Number.isFinite(powerRate) ? powerRate.toFixed(1) : powerRow.winRate}% < ${userTargetWinRate}% — another max→max`
                     );
                 }
                 if (!stoppedReason) {
@@ -5170,7 +5165,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         return { open, refreshAttackTeam };
     }
     // --- Counter Suggest panel (merged from Arena Counter Suggest HwH Ext) ---
-        const COUNTER_SUGGEST_VERSION = '1.34.33';
+        const COUNTER_SUGGEST_VERSION = '1.34.36';
     function initializeCounterSuggestPanel({ HWHClasses, HWHFuncs, Send, cheats, lib, training }) {
         let titanTrainingPageRef = null;
         const EXTENSION_NAME = 'Arena Counter Suggest';
@@ -10237,8 +10232,28 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             proto.__ahToeFkn = true;
         }
 
+        // EAe nudges the battle clock with Ub() while time is still 0. That nudge
+        // reads a null view on the first fight and throws, so the loss never submits.
+        function installToeSafeSkip() {
+            const Wave = findClass('game.battle.controller.thread.Battle');
+            const proto = Wave?.prototype;
+            if (!proto || proto.__ahToeSafeSkip || typeof proto.EAe !== 'function') return;
+            const original = proto.EAe;
+            proto.EAe = function ahToeSafeEAe() {
+                const nd = this.mc?.nd;
+                if (!this.mc || !nd || !this.Psa || !this.wd) return;
+                if (!(Number(nd.time) > 0)) {
+                    try { nd.time = 1e-6; } catch (error) { /* view clock is not writable yet */ }
+                }
+                if (!(Number(nd.time) > 0)) return;
+                return original.apply(this, arguments);
+            };
+            proto.__ahToeSafeSkip = true;
+        }
+
         function installToeAutoSubmit() {
             installToeLiveSendBypass();
+            installToeSafeSkip();
             installToeFknBridge();
             installToeSequenceLink();
             installToeEndResponseWatch();
@@ -10247,6 +10262,8 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             if (proto && !proto.__ahToeAutoSubmit && typeof proto.Dm === 'function') {
                 const originalDm = proto.Dm;
                 proto.Dm = function ahToeAutoDm() {
+                    // Ask the game to skip as soon as the wave starts, win or loss.
+                    this.MGd = true;
                     const result = originalDm.apply(this, arguments);
                     const thread = this;
                     let forwarded = false;
@@ -10261,21 +10278,15 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         try {
                             const ui = typeof thread.Cu === 'function' ? thread.Cu() : thread.D2;
                             if (ui?.Sr?.hza && typeof ui.Sr.hza.C$ === 'function') ui.Sr.hza.C$(true);
-                            // EAe nudges the clock with Ub() while time is still 0.
-                            // That nudge crashes until the battle view has ticked once.
                             const wave = thread.FG;
-                            const time = Number(wave?.mc?.nd?.time);
-                            const skipReady = !!(
-                                wave
-                                && wave.Psa
-                                && wave.wd
-                                && typeof wave.EAe === 'function'
-                                && time > 0
-                            );
+                            const skipReady = !!(wave && wave.mc && wave.Psa && wave.wd && typeof wave.EAe === 'function');
                             if (!forwarded && skipReady) {
                                 wave.EAe();
-                                forwarded = true;
-                                console.log(`[${EXTENSION_NAME}] ToE battle fast-forwarded to submit`);
+                                const time = Number(wave.mc?.nd?.time);
+                                if (time > 0) {
+                                    forwarded = true;
+                                    console.log(`[${EXTENSION_NAME}] ToE battle fast-forwarded to submit`);
+                                }
                             } else if (!wave && attempt >= 8 && thread.wd && typeof thread.UPk === 'function' && !thread.Bpb) {
                                 thread.UPk();
                             }
@@ -10286,9 +10297,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                                 console.warn(`[${EXTENSION_NAME}] ToE auto submit failed:`, error);
                             }
                         }
-                        if (!thread.__ahToeFinished && attempt < 120) setTimeout(() => drive(attempt + 1), 500);
+                        if (!thread.__ahToeFinished && attempt < 100) setTimeout(() => drive(attempt + 1), 250);
                     };
-                    setTimeout(() => drive(0), 300);
+                    setTimeout(() => drive(0), 100);
                     return result;
                 };
                 proto.__ahToeAutoSubmit = true;
@@ -10536,10 +10547,10 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     clearTimeout(timer);
                     timer = setTimeout(() => finish(reject, new Error('ToE battle did not submit')), ms);
                 };
-                arm(90000);
-                // Once the end command is on its way, time that submit on its own.
-                // The battle itself can use most of the first window on a cold start.
-                toeEndSentHook = () => arm(60000);
+                arm(25000);
+                // The end command is already built, win or loss. Don't keep the
+                // salvage window open; the response should come back on its own.
+                toeEndSentHook = () => arm(12000);
                 toeEndResponseHook = (outcome, error) => {
                     if (error) {
                         const message = error.description || error.name || 'ToE battle was rejected';
@@ -10647,20 +10658,42 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             const powerRows = (payload?.tried || [])
                 .filter((row) => row?.phase === 'power' && Array.isArray(row.attackTitans) && row.attackTitans.length === 5)
                 .sort((a, b) => Number(b.winRate) - Number(a.winRate));
+            const chosen = payload?.bestPower;
+            if (
+                chosen
+                && Array.isArray(chosen.attackTitans)
+                && chosen.attackTitans.length === 5
+                && !powerRows.some((row) => titanSetKey(row.attackTitans) === titanSetKey(chosen.attackTitans))
+            ) {
+                powerRows.push(chosen);
+                powerRows.sort((a, b) => Number(b.winRate) - Number(a.winRate));
+            }
             const excludeKey = titanSetKey(options.excludeTitans);
             const otherRows = excludeKey
                 ? powerRows.filter((row) => titanSetKey(row.attackTitans) !== excludeKey)
                 : powerRows;
-            // The team that just lost stays out of the live retry when another tested lineup exists.
-            const pool = otherRows.length ? otherRows : powerRows;
-            const passing = pool.filter((row) => Number(row.winRate) >= minWinRate);
-            const best = passing[0] || (options.attackBelowTarget === true ? pool[0] : null);
+            const passingOther = otherRows.filter((row) => Number(row.winRate) >= minWinRate);
+            const passingAny = powerRows.filter((row) => Number(row.winRate) >= minWinRate);
+            // Prefer a lineup other than the one that just fought. If that lineup is the only one at the target, attack with it.
+            const best = passingOther[0]
+                || passingAny[0]
+                || (options.attackBelowTarget === true ? (otherRows[0] || powerRows[0]) : null);
             if (!best) {
-                console.log(`[${EXTENSION_NAME}] No ${minWinRate}% power counter for ${options.rivalId}`, payload?.stoppedReason);
+                console.log(`[${EXTENSION_NAME}] No ${minWinRate}% power counter for ${options.rivalId}`, payload?.stoppedReason, powerRows.map((row) => ({
+                    label: row.label,
+                    winRate: row.winRate,
+                })));
                 return null;
             }
             const belowTarget = Number(best.winRate) < minWinRate;
-            if (otherRows.length && otherRows.length !== powerRows.length) {
+            const sameAsLastFight = excludeKey && titanSetKey(best.attackTitans) === excludeKey;
+            if (sameAsLastFight) {
+                console.log(
+                    `[${EXTENSION_NAME}] Only ${Number(best.winRate).toFixed(0)}% lineup is the team that just fought — attacking with it again`,
+                    best.attackTitans,
+                    best.label
+                );
+            } else if (otherRows.length && otherRows.length !== powerRows.length) {
                 console.log(
                     `[${EXTENSION_NAME}] Live fight switches off the team that just lost`,
                     best.attackTitans,
