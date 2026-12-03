@@ -761,6 +761,88 @@ export async function getTitanTrainingCounters({
     };
 }
 
+/**
+ * Latest titan sim for exact attack vs defense lineups within maxAgeDays (power or max→max).
+ */
+export async function getTitanTrainingRecentRun({
+    defenderTitanIds,
+    attackTitanIds,
+    attackMaxUpgrade = false,
+    testerUserId,
+    maxAgeDays = 7,
+} = {}) {
+    const defIds = normalizeTitanFilterIds(defenderTitanIds);
+    const atkIds = normalizeTitanFilterIds(attackTitanIds);
+    if (defIds.length !== 5 || atkIds.length !== 5) {
+        return { ok: false, reason: 'invalid_lineup', hit: false };
+    }
+    if (!pool) {
+        pool = createPool();
+    }
+    const ageDays = Number.isFinite(Number(maxAgeDays)) && Number(maxAgeDays) > 0
+        ? Math.min(365, Number(maxAgeDays))
+        : 7;
+    const isMax = attackMaxUpgrade === true;
+    const params = [defIds, atkIds, String(ageDays), TITAN_LOG_SKIP_KINDS];
+    const clauses = [
+        'cardinality(defender_titan_ids) = 5',
+        'defender_titan_ids @> $1::int[]',
+        'defender_titan_ids <@ $1::int[]',
+        'cardinality(attack_titan_ids) = 5',
+        'attack_titan_ids @> $2::int[]',
+        'attack_titan_ids <@ $2::int[]',
+        `tested_at >= NOW() - ($3::text || ' days')::interval`,
+        'kind <> ALL($4::text[])',
+        'win_rate IS NOT NULL',
+    ];
+    if (isMax) {
+        clauses.push(titanIsMaxSql());
+    } else {
+        clauses.push(`NOT ${titanIsMaxSql()}`);
+        if (testerUserId != null && testerUserId !== '') {
+            params.push(String(testerUserId));
+            clauses.push(`tester_user_id = $${params.length}`);
+        }
+    }
+    const result = await pool.query(
+        `SELECT
+            win_rate, wins, losses, simulations,
+            tested_at, power_mode, kind, attack_label
+         FROM titan_training_runs
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY tested_at DESC NULLS LAST, id DESC
+         LIMIT 1`,
+        params
+    );
+    const row = result.rows[0];
+    if (!row) {
+        return {
+            ok: true,
+            hit: false,
+            defenderTitanIds: defIds,
+            attackTitanIds: atkIds,
+            attackMaxUpgrade: isMax,
+            maxAgeDays: ageDays,
+        };
+    }
+    return {
+        ok: true,
+        hit: true,
+        defenderTitanIds: defIds,
+        attackTitanIds: atkIds,
+        attackMaxUpgrade: isMax,
+        maxAgeDays: ageDays,
+        winRate: row.win_rate != null ? Number(row.win_rate) : null,
+        wins: row.wins != null ? Number(row.wins) : null,
+        losses: row.losses != null ? Number(row.losses) : null,
+        simulations: row.simulations != null ? Number(row.simulations) : null,
+        testedAt: row.tested_at,
+        powerMode: row.power_mode || null,
+        kind: row.kind || null,
+        label: row.attack_label || null,
+    };
+}
+
 function extractOpponentTeam(body) {
     const team = body?.opponent?.team || {};
     const heroIds = Array.isArray(team.heroes)

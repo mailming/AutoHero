@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.88
+// @version      3.5.94
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -17,7 +17,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.88";
+    const EXTENSION_VERSION = "3.5.94";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -37,14 +37,23 @@
         const trainBestTitanPowerCounter = typeof simLab?.trainBestTitanPowerCounter === 'function'
             ? (opts) => simLab.trainBestTitanPowerCounter(opts)
             : null;
+        const resolveToeAttackLineup = typeof simLab?.resolveToeAttackLineup === 'function'
+            ? (opts) => simLab.resolveToeAttackLineup(opts)
+            : null;
         return {
             installed: !!(training || runAfterArenaLoss || attackTitanArena),
             runAfterArenaLoss,
             attackTitanArena,
             trainBestTitanPowerCounter,
+            resolveToeAttackLineup,
         };
     }
 
+    // ToE knobs (set on window before run):
+    //   HWH_TOE_POWER_MAX_GAP — max→max minus your-power win% (pp) before max-suggest lineup.
+    //   HWH_TOE_TRAIN_CACHE_DAYS — power→max sim cache (default 7).
+    //   HWH_TOE_MAX_TRAIN_CACHE_DAYS — max→max sim cache (default 30).
+    //   HWH_TOE_AUTO_STARTUP — true/false overrides Mon–Fri 1pm–5pm auto-run window (page load / scheduled Do All only).
     // Dungeon knobs (set on window before run): HWH_DEBUG_DUNGEON, HWH_LOG_PREDICTION_CARDS,
     // HWH_DUNGEON_USE_ORACLE_CARDS, HWH_DUNGEON_NUM_TRIES, HWH_DUNGEON_STEP_DELAY_MS,
     // HWH_DUNGEON_BRUTEFORCE_MS, HWH_DUNGEON_EVAL_BRUTEFORCE_MS, HWH_DUNGEON_EXECUTE_BRUTEFORCE_MS,
@@ -66,8 +75,9 @@
     let hideButtonsState = {};
     let othersSettingsState = {};
     let eventSettingsState = {};
-    let battleSimSettingsState = {};
+    let toeSettingsState = {};
     let isProviderActive = false;
+    const DEFAULT_TOE_POWER_MAX_GAP = 25;
     let customOthersButton = null;
     let combinedButton = null;
     let cachedQuestData = null;
@@ -3101,8 +3111,12 @@
         DAYS: {
             SUNDAY: 0,
             MONDAY: 1,
+            FRIDAY: 5,
             SATURDAY: 6
-        }
+        },
+        /** Local-time auto ToE window: Mon–Fri from 1:00pm until (not including) 5:00pm. */
+        TOE_AUTO_STARTUP_HOUR_BEGIN: 13,
+        TOE_AUTO_STARTUP_HOUR_END: 17
     };
 
     const Utils = {
@@ -3113,6 +3127,28 @@
         isTitanArenaDay: function() {
             const day = this.getDayOfWeek();
             return day >= CONSTANTS.DAYS.MONDAY && day <= CONSTANTS.DAYS.SATURDAY;
+        },
+
+        /** Page-load / scheduled Do All only; manual ToE (fire button) ignores this. */
+        isToeAutoStartupWindow: function(now = new Date()) {
+            if (window.HWH_TOE_AUTO_STARTUP === true) {
+                return true;
+            }
+            if (window.HWH_TOE_AUTO_STARTUP === false) {
+                return false;
+            }
+            const day = now.getDay();
+            if (day < CONSTANTS.DAYS.MONDAY || day > CONSTANTS.DAYS.FRIDAY) {
+                return false;
+            }
+            const minutes = now.getHours() * 60 + now.getMinutes();
+            const start = CONSTANTS.TOE_AUTO_STARTUP_HOUR_BEGIN * 60;
+            const end = CONSTANTS.TOE_AUTO_STARTUP_HOUR_END * 60;
+            return minutes >= start && minutes < end;
+        },
+
+        toeAutoStartupWindowLabel: function() {
+            return 'Mon–Fri 1pm–5pm (local)';
         },
 
         isRaidBossDay: function() {
@@ -4490,7 +4526,6 @@
         this.simulateWithDemoBattles = async function(myTeam, opponentTeam) {
             const simulationCount = getTestFightCount();
             Utils.log('log', `[DEMO] One server battle, then ${simulationCount} local test fights`);
-            Utils.log('log', `[DEMO] Attack team power mode: ${getSimAttackMaxUpgrade() ? 'max' : 'current'}`);
             Utils.log('log', '[DEMO] Pre-fight attack banner disabled (real arenaAttack still uses banner)');
 
             // demoBattles builds the battle. Later samples only change the seed locally.
@@ -4576,11 +4611,10 @@
         }
 
         this.fetchDemoBattle = async function(myTeam, opponentTeam, mechanic, seedOffset = 0, parentId = 0, matchup = null) {
-            const attackMaxUpgrade = getSimAttackMaxUpgrade();
             const args = {
                 mechanic: mechanic,
                 defenceMaxUpgrade: true,
-                maxUpgrade: attackMaxUpgrade,
+                maxUpgrade: false,
                 defenceBuffs: {},
                 buffs: {},
                 parentId: parentId,
@@ -6070,7 +6104,6 @@
 
         this.simulateGuildWarHeroBattle = async function(myTeam, opponentTeam, simulationCount = 10) {
             Utils.log('log', `[GUILD_WAR_HERO] Starting ${simulationCount} demo battle simulations...`);
-            Utils.log('log', `[GUILD_WAR_HERO] Attack team power mode: ${getSimAttackMaxUpgrade() ? 'max' : 'current'}`);
             const mechanic = 'arena';
             const simulations = [];
             let parentId = 0;
@@ -6111,7 +6144,7 @@
             const self = this;
             return new Promise((resolve, reject) => {
                 try {
-                    const attackMaxUpgrade = getSimAttackMaxUpgrade();
+                    const attackMaxUpgrade = false;
                     const args = {
                         mechanic,
                         defenceMaxUpgrade: true,
@@ -6193,7 +6226,6 @@
 
         this.simulateGuildWarTitanBattle = async function(myTeam, opponentTeam, simulationCount = 10) {
             Utils.log('log', `[GUILD_WAR_TITAN] Starting ${simulationCount} demo battle simulations...`);
-            Utils.log('log', `[GUILD_WAR_TITAN] Attack team power mode: ${getSimAttackMaxUpgrade() ? 'max' : 'current'}`);
             
             const mechanic = 'clan_pvp_titan';
             
@@ -6255,9 +6287,9 @@
                         return;
                     }
 
-                    // Match live titan demoBattles_startBattle: maxUpgrade from BATTLE SIM;
-                    // defenceMaxUpgrade=true → defence *SpiritSkills {}; attack skills filled only when maxUpgrade false.
-                    const attackMaxUpgrade = getSimAttackMaxUpgrade();
+                    // Match live titan demoBattles_startBattle: attack at current power (maxUpgrade false).
+                    // defenceMaxUpgrade=true → defence *SpiritSkills {}; attack skills filled when maxUpgrade false.
+                    const attackMaxUpgrade = false;
                     const defenceMaxUpgrade = true;
                     const spiritArgs = this.getGuildWarTitanSpiritArgs(
                         attackUnits,
@@ -8092,17 +8124,11 @@
                 return false;
             }
             setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>loss — training`);
-            const attackBelowTarget = getSimAttackMaxUpgrade();
-            console.log(
-                attackBelowTarget
-                    ? '[ToE] attack failed — training, then attack the best team even if power is under 90%'
-                    : '[ToE] attack failed — training for a 90% power counter',
-                rivalId
-            );
+            console.log('[ToE] attack failed — training for a 90% power counter', rivalId);
             const trained = await features.trainBestTitanPowerCounter({
                 rivalId: String(rivalId),
                 minWinRate: 90,
-                attackBelowTarget,
+                attackBelowTarget: false,
                 excludeTitans: savedTeam,
             });
             if (!trained?.titans || toeAttackIds(trained.titans).length !== 5) {
@@ -8110,10 +8136,6 @@
                 setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>no 90% counter`);
                 return false;
             }
-            if (trained.belowTarget) {
-                console.log('[ToE] power test under 90% — attacking in game because Attack team max power is on', trained);
-            }
-
             titan_arena = toeAttackIds(trained.titans);
             setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${trained.winRate.toFixed(0)}% ${trained.label || ''}`.trim());
             console.log('[ToE] retrying with trained power team', titan_arena, trained);
@@ -8175,14 +8197,53 @@
             return { win, attackScore, submitted: outcome?.ok !== false, result: outcome || null };
         }
 
+        async function pickToeAttackTitans(rivalId, savedTeam) {
+            const features = getArenaTrainingFeatures();
+            if (typeof features.resolveToeAttackLineup !== 'function') {
+                return { titans: savedTeam, plan: null };
+            }
+            try {
+                const gapPoints = getToePowerMaxGapPoints();
+                const plan = await features.resolveToeAttackLineup({
+                    rivalId: String(rivalId),
+                    titans: savedTeam,
+                    powerMaxGapPoints: gapPoints,
+                    trainCacheMaxAgeDays: getToeTrainCacheMaxAgeDays(),
+                    trainMaxCacheMaxAgeDays: getToeMaxTrainCacheMaxAgeDays(),
+                });
+                const picked = toeAttackIds(plan?.titans);
+                if (picked.length !== 5) return { titans: savedTeam, plan: null };
+                const switched = toeTeamKey(picked) !== toeTeamKey(savedTeam);
+                if (switched && (plan.reason === 'max-suggest-cached' || plan.reason === 'max-suggest-train' || plan.reason === 'max-suggest')) {
+                    const gapText = Number.isFinite(plan.gap) ? `Δ${plan.gap.toFixed(0)}pp` : '';
+                    const label = plan.label ? ` · ${plan.label}` : '';
+                    setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>max lineup ${gapText}${label}`.trim());
+                    console.log('[ToE] feasibility switched to max-suggest lineup', plan);
+                }
+                return {
+                    titans: picked,
+                    plan,
+                    switched,
+                };
+            } catch (error) {
+                console.warn('[ToE] feasibility precheck failed', error);
+                return { titans: savedTeam, plan: null };
+            }
+        }
+
         async function runCalcToeRival(rivalId) {
             const features = getArenaTrainingFeatures();
             const savedTeam = toeAttackIds(titan_arena);
             if (savedTeam.length !== 5) throw new Error('ToE team needs 5 titans');
+            setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>feasibility…`);
+            const { titans: attackTeam, switched } = await pickToeAttackTitans(rivalId, savedTeam);
+            if (switched) {
+                titan_arena = attackTeam.slice();
+            }
             setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>attacking`);
             let needsTraining = false;
             try {
-                const first = await fightToeLikeHelper(rivalId, savedTeam);
+                const first = await fightToeLikeHelper(rivalId, attackTeam);
                 if (first.win === true) {
                     const scoreLabel = first.attackScore != null ? first.attackScore : 'OK';
                     setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${scoreLabel}`);
@@ -8741,7 +8802,12 @@
     const doAllTasks = [
         { id: 'abArena', label: 'Arena', func: executeAbArena },
         { id: 'abGrandArena', label: 'Grand Arena', func: executeAbGrandArena },
-        { id: 'abToE', label: 'ToE', func: executeAbToE },
+        {
+            id: 'abToE',
+            label: 'ToE',
+            title: 'When checked: auto-runs on page load only Mon–Fri 1pm–5pm (local). Fire button runs anytime.',
+            func: executeAbToE
+        },
         { id: 'abGuildWar', label: 'Guild War', func: executeAbGuildWar },
         { id: 'abGuildRaid', label: 'Guild Raid', func: executeAbGuildRaid },
         { id: 'abClashOfWorld', label: 'Clash of the World', func: executeAbClashOfWorld },
@@ -8791,13 +8857,61 @@
         };
     }
 
-    function normalizeBattleSimSettingsState(state = {}) {
-        // Default on: demoBattles maxUpgrade for our attack team. Explicit false = current power.
-        return { attackMaxPower: state.attackMaxPower !== false };
+    function getDefaultToeSettingsState() {
+        return {
+            powerMaxGapPoints: DEFAULT_TOE_POWER_MAX_GAP,
+            trainCacheMaxAgeDays: 7,
+            trainMaxCacheMaxAgeDays: 30,
+        };
     }
 
-    function getSimAttackMaxUpgrade() {
-        return battleSimSettingsState.attackMaxPower !== false;
+    function normalizeToeSettingsState(state = {}) {
+        const raw = Number(state.powerMaxGapPoints);
+        const powerMaxGapPoints = Number.isFinite(raw) && raw > 0
+            ? Math.min(100, Math.round(raw))
+            : DEFAULT_TOE_POWER_MAX_GAP;
+        const cacheRaw = Number(state.trainCacheMaxAgeDays);
+        const trainCacheMaxAgeDays = Number.isFinite(cacheRaw) && cacheRaw > 0
+            ? Math.min(365, Math.round(cacheRaw))
+            : 7;
+        const maxCacheRaw = Number(state.trainMaxCacheMaxAgeDays);
+        const trainMaxCacheMaxAgeDays = Number.isFinite(maxCacheRaw) && maxCacheRaw > 0
+            ? Math.min(365, Math.round(maxCacheRaw))
+            : 30;
+        return { powerMaxGapPoints, trainCacheMaxAgeDays, trainMaxCacheMaxAgeDays };
+    }
+
+    /** window.HWH_TOE_POWER_MAX_GAP overrides saved Auto Daily setting when set before ToE runs. */
+    function getToePowerMaxGapPoints() {
+        const win = Number(window.HWH_TOE_POWER_MAX_GAP);
+        if (Number.isFinite(win) && win > 0) {
+            return Math.min(100, Math.round(win));
+        }
+        return normalizeToeSettingsState(toeSettingsState).powerMaxGapPoints;
+    }
+
+    function getToeTrainCacheMaxAgeDays() {
+        const win = Number(window.HWH_TOE_TRAIN_CACHE_DAYS);
+        if (Number.isFinite(win) && win > 0) {
+            return Math.min(365, Math.round(win));
+        }
+        const saved = Number(toeSettingsState?.trainCacheMaxAgeDays);
+        if (Number.isFinite(saved) && saved > 0) {
+            return Math.min(365, Math.round(saved));
+        }
+        return 7;
+    }
+
+    function getToeMaxTrainCacheMaxAgeDays() {
+        const win = Number(window.HWH_TOE_MAX_TRAIN_CACHE_DAYS);
+        if (Number.isFinite(win) && win > 0) {
+            return Math.min(365, Math.round(win));
+        }
+        const saved = Number(toeSettingsState?.trainMaxCacheMaxAgeDays);
+        if (Number.isFinite(saved) && saved > 0) {
+            return Math.min(365, Math.round(saved));
+        }
+        return 30;
     }
 
     function syncEpicBrawlOthersSetting() {
@@ -9090,7 +9204,7 @@
             hideButtonsState = providerSettings.hideButtonsState || {};
             othersSettingsState = normalizeOthersSettingsState(providerSettings.othersSettingsState || {});
             eventSettingsState = normalizeEventSettingsState(providerSettings.eventSettingsState || {});
-            battleSimSettingsState = normalizeBattleSimSettingsState(providerSettings.battleSimSettingsState || {});
+            toeSettingsState = normalizeToeSettingsState(providerSettings.toeSettingsState || {});
             if (!providerSettings.eventSettingsState || providerSettings.eventSettingsState.epicBrawlEnabled === undefined) {
                 eventSettingsState.epicBrawlEnabled = othersSettingsState.EPIC_BRAWL !== false;
             }
@@ -9105,8 +9219,8 @@
             eventSettingsState = normalizeEventSettingsState(
                 HWHFuncs.getSaveVal('autoDaily_eventSettingsState', null) || {}
             );
-            battleSimSettingsState = normalizeBattleSimSettingsState(
-                HWHFuncs.getSaveVal('autoDaily_battleSimSettingsState', null) || {}
+            toeSettingsState = normalizeToeSettingsState(
+                HWHFuncs.getSaveVal('autoDaily_toeSettingsState', null) || {}
             );
             const rawEvents = HWHFuncs.getSaveVal('autoDaily_eventSettingsState', null);
             if (!rawEvents || rawEvents.epicBrawlEnabled === undefined) {
@@ -9125,7 +9239,7 @@
             HWHFuncs.setSaveVal('autoDaily_hideButtonsState', hideButtonsState);
             HWHFuncs.setSaveVal('autoDaily_othersSettingsState', othersSettingsState);
             HWHFuncs.setSaveVal('autoDaily_eventSettingsState', eventSettingsState);
-            HWHFuncs.setSaveVal('autoDaily_battleSimSettingsState', battleSimSettingsState);
+            HWHFuncs.setSaveVal('autoDaily_toeSettingsState', toeSettingsState);
         }
     }
 
@@ -9183,6 +9297,10 @@
             .auto-daily-live-badge.off { background: #3a1a1a; color: #ff9a9a; border: 1px solid #8a3a3a; }
             .auto-daily-live-badge.checking { background: #3a3422; color: #fce1ac; border: 1px solid #ce9767; }
             .auto-daily-event-meta { font-size: 12px; color: #c9a67a; }
+            .auto-daily-event-row input[type="number"] {
+                width: 52px; margin-left: 8px; padding: 4px 6px;
+                background: #2a1a10; color: #fce1ac; border: 1px solid #ce9767; border-radius: 4px;
+            }
             .sync-settings-popup-main, .others-settings-popup-main { min-width: 400px !important; }
             .sync-settings-footer, .others-settings-footer { display: flex; justify-content: space-around; margin-top: 15px; }
         `;
@@ -9203,7 +9321,11 @@
         popup.innerHTML = `
             <button class="auto-daily-close-btn">&times;</button>
             <div class="auto-daily-columns-container">
-                <div class="auto-daily-popup-column"><h2>DO ALL</h2><ul class="auto-daily-task-list" id="auto-daily-doall-list"></ul></div>
+                <div class="auto-daily-popup-column">
+                    <h2>DO ALL</h2>
+                    <p class="auto-daily-event-meta">Startup auto-run: ToE only Mon–Fri 1pm–5pm (local). Use the ToE fire button to run anytime.</p>
+                    <ul class="auto-daily-task-list" id="auto-daily-doall-list"></ul>
+                </div>
                 <div class="auto-daily-popup-column"><h2>QUESTS</h2><ul class="auto-daily-task-list" id="auto-daily-quests-list"></ul></div>
                 <div class="auto-daily-popup-column"><h2>UPGRADE</h2><ul class="auto-daily-task-list" id="auto-daily-upgrade-list"></ul></div>
             </div>
@@ -9225,13 +9347,35 @@
                 </div>
             </div>
             <div class="auto-daily-events-section">
-                <h2>BATTLE SIM</h2>
-                <div class="auto-daily-event-row">
-                    <label class="event-enable" title="Pre-fight demo battles for Arena, Grand Arena, and Guild War">
-                        <input type="checkbox" id="sim-attack-max-power" ${battleSimSettingsState.attackMaxPower !== false ? 'checked' : ''}>
-                        <span>Attack team max power</span>
+                <h2>TOE</h2>
+                <p class="auto-daily-event-meta">
+                    Scheduled auto ToE (page load / checked Do All): Mon–Fri 1pm–5pm local only.
+                    Manual: use the ToE fire button in DO ALL anytime (Mon–Sat in-game).
+                    Testing: set <code>window.HWH_TOE_AUTO_STARTUP = true</code> to ignore the schedule.
+                </p>
+                <div class="auto-daily-event-row" title="Before each live attack: if max→max win% minus your power win% is at least this, switch to a max-suggest lineup">
+                    <label class="event-enable">
+                        <span>Power vs max gap (pp)</span>
+                        <input type="number" id="toe-power-max-gap" min="1" max="100" step="1"
+                            value="${normalizeToeSettingsState(toeSettingsState).powerMaxGapPoints}">
                     </label>
-                    <span class="auto-daily-event-meta">On = max upgrades in sims. Off = your current power. (Arena / Grand Arena / Guild War)</span>
+                    <span class="auto-daily-event-meta">Saved here, or set window.HWH_TOE_POWER_MAX_GAP before run (overrides saved)</span>
+                </div>
+                <div class="auto-daily-event-row" title="Skip re-simulating your power→max when the same lineups were tested recently (bridge DB)">
+                    <label class="event-enable">
+                        <span>Power→max cache (days)</span>
+                        <input type="number" id="toe-train-cache-days" min="1" max="365" step="1"
+                            value="${normalizeToeSettingsState(toeSettingsState).trainCacheMaxAgeDays}">
+                    </label>
+                    <span class="auto-daily-event-meta">window.HWH_TOE_TRAIN_CACHE_DAYS overrides saved</span>
+                </div>
+                <div class="auto-daily-event-row" title="Skip re-simulating max→max when the same lineups were tested recently (bridge DB)">
+                    <label class="event-enable">
+                        <span>Max→max cache (days)</span>
+                        <input type="number" id="toe-max-train-cache-days" min="1" max="365" step="1"
+                            value="${normalizeToeSettingsState(toeSettingsState).trainMaxCacheMaxAgeDays}">
+                    </label>
+                    <span class="auto-daily-event-meta">window.HWH_TOE_MAX_TRAIN_CACHE_DAYS overrides saved (default 30)</span>
                 </div>
             </div>
             <div class="auto-daily-footer">
@@ -9255,7 +9399,8 @@
                 const li = document.createElement('li');
                 li.className = 'auto-daily-task-item';
                 li.dataset.taskId = task.id;
-                const checkboxHTML = `<label><input type="checkbox" data-task-id="${task.id}" ${executionState[task.id] ? 'checked' : ''}><span>${task.label}</span></label>`;
+                const titleAttr = task.title ? ` title="${String(task.title).replace(/"/g, '&quot;')}"` : '';
+                const checkboxHTML = `<label${titleAttr}><input type="checkbox" data-task-id="${task.id}" ${executionState[task.id] ? 'checked' : ''}><span>${task.label}</span></label>`;
                 const actionHTML = isQuest
                     ? `<div class="auto-daily-status-icon" data-task-id="${task.id}">${UI_ICON.pending}</div>`
                     : `<button class="auto-daily-fire-btn" data-task-id="${task.id}">${UI_ICON.fire}</button>`;
@@ -9320,12 +9465,47 @@
                 }
             });
         }
-        const simAttackMaxPower = document.getElementById('sim-attack-max-power');
-        if (simAttackMaxPower) {
-            simAttackMaxPower.addEventListener('change', (e) => {
-                battleSimSettingsState.attackMaxPower = !!e.target.checked;
+        const toeGapInput = document.getElementById('toe-power-max-gap');
+        if (toeGapInput) {
+            const applyToeGap = () => {
+                const next = Number(toeGapInput.value);
+                toeSettingsState = normalizeToeSettingsState({
+                    ...toeSettingsState,
+                    powerMaxGapPoints: Number.isFinite(next) ? next : DEFAULT_TOE_POWER_MAX_GAP,
+                });
+                toeGapInput.value = String(toeSettingsState.powerMaxGapPoints);
                 saveAllSettings();
-            });
+            };
+            toeGapInput.addEventListener('change', applyToeGap);
+            toeGapInput.addEventListener('blur', applyToeGap);
+        }
+        const toeCacheDaysInput = document.getElementById('toe-train-cache-days');
+        if (toeCacheDaysInput) {
+            const applyToeCacheDays = () => {
+                const next = Number(toeCacheDaysInput.value);
+                toeSettingsState = normalizeToeSettingsState({
+                    ...toeSettingsState,
+                    trainCacheMaxAgeDays: Number.isFinite(next) ? next : 7,
+                });
+                toeCacheDaysInput.value = String(toeSettingsState.trainCacheMaxAgeDays);
+                saveAllSettings();
+            };
+            toeCacheDaysInput.addEventListener('change', applyToeCacheDays);
+            toeCacheDaysInput.addEventListener('blur', applyToeCacheDays);
+        }
+        const toeMaxCacheDaysInput = document.getElementById('toe-max-train-cache-days');
+        if (toeMaxCacheDaysInput) {
+            const applyToeMaxCacheDays = () => {
+                const next = Number(toeMaxCacheDaysInput.value);
+                toeSettingsState = normalizeToeSettingsState({
+                    ...toeSettingsState,
+                    trainMaxCacheMaxAgeDays: Number.isFinite(next) ? next : 30,
+                });
+                toeMaxCacheDaysInput.value = String(toeSettingsState.trainMaxCacheMaxAgeDays);
+                saveAllSettings();
+            };
+            toeMaxCacheDaysInput.addEventListener('change', applyToeMaxCacheDays);
+            toeMaxCacheDaysInput.addEventListener('blur', applyToeMaxCacheDays);
         }
         refreshEpicBrawlStatusUI();
         updateQuestStatus();
@@ -9435,7 +9615,13 @@
     }
     function handleExport() {
         const { HWHFuncs } = window;
-        const settingsToExport = { executionState, hideButtonsState, othersSettingsState, eventSettingsState, battleSimSettingsState };
+        const settingsToExport = {
+            executionState,
+            hideButtonsState,
+            othersSettingsState,
+            eventSettingsState,
+            toeSettingsState,
+        };
         const settingsJSON = JSON.stringify(settingsToExport, null, 2);
         const blob = new Blob([settingsJSON], {type: 'application/json'});
         const url = URL.createObjectURL(blob);
@@ -9464,7 +9650,7 @@
                         hideButtonsState = importedSettings.hideButtonsState;
                         othersSettingsState = normalizeOthersSettingsState(importedSettings.othersSettingsState);
                         eventSettingsState = normalizeEventSettingsState(importedSettings.eventSettingsState || {});
-                        battleSimSettingsState = normalizeBattleSimSettingsState(importedSettings.battleSimSettingsState || {});
+                        toeSettingsState = normalizeToeSettingsState(importedSettings.toeSettingsState || {});
                         if (!importedSettings.eventSettingsState || importedSettings.eventSettingsState.epicBrawlEnabled === undefined) {
                             eventSettingsState.epicBrawlEnabled = othersSettingsState.EPIC_BRAWL !== false;
                         }
@@ -9487,7 +9673,13 @@
     function handleSetAsDefault() {
         const { HWHFuncs } = window;
         if (typeof window.setAutoDailySettings === 'function') {
-            const allSettings = { executionState, hideButtonsState, othersSettingsState, eventSettingsState, battleSimSettingsState };
+            const allSettings = {
+                executionState,
+                hideButtonsState,
+                othersSettingsState,
+                eventSettingsState,
+                toeSettingsState,
+            };
             window.setAutoDailySettings(allSettings);
             HWHFuncs.setProgress('Current settings saved as default for the Provider!', true);
         } else {
@@ -9714,6 +9906,15 @@
                 HWHFuncs.setProgress(`${task.label}: skipped (AutoBattle still running)`, true);
                 return;
             }
+        }
+        if (task.id === 'abToE' && fromAutoRun && !Utils.isToeAutoStartupWindow()) {
+            const now = new Date();
+            const dayName = Utils.getDayName(now.getDay());
+            const time = now.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+            const label = Utils.toeAutoStartupWindowLabel();
+            HWHFuncs.setProgress(`ToE: auto-run only ${label} (now ${dayName} ${time})`, true);
+            Utils.log('log', `[Auto Daily] ToE auto-run skipped — outside ${label}`);
+            return;
         }
         try {
             if (task.func) {

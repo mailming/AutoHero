@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.34.36
+// @version      1.34.40
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.34.36';
+    const EXTENSION_VERSION = '1.34.40';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -781,6 +781,26 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
     const TITAN_TEAM_LAB_SIMS = 8;
     /** Multi-sim titan counter train (Counter Suggest Train button). */
     const TITAN_COUNTER_TRAIN_SIMS = 12;
+    /** My-power win% must be within this many points of max→max win% to keep the planned ToE lineup. */
+    const TOE_POWER_MAX_TRAIN_GAP = 25;
+    /** Reuse bridge DB titan sims for the same attack/defense within this window (days). */
+    const TOE_TITAN_TRAIN_CACHE_DAYS = 7;
+    const TOE_TITAN_MAX_TRAIN_CACHE_DAYS = 30;
+
+    function resolveTitanTrainCacheMaxAgeDays(attackMaxUpgrade, options = {}) {
+        if (attackMaxUpgrade) {
+            const fromOpts = Number(options.trainMaxCacheMaxAgeDays);
+            if (Number.isFinite(fromOpts) && fromOpts > 0) {
+                return Math.min(365, Math.round(fromOpts));
+            }
+            return TOE_TITAN_MAX_TRAIN_CACHE_DAYS;
+        }
+        const fromOpts = Number(options.trainCacheMaxAgeDays);
+        if (Number.isFinite(fromOpts) && fromOpts > 0) {
+            return Math.min(365, Math.round(fromOpts));
+        }
+        return TOE_TITAN_TRAIN_CACHE_DAYS;
+    }
     /** Rotate to next attack / meta lineup when win rate is below this (90% losses). */
     const TITAN_COUNTER_ROTATE_WIN_RATE = 10;
     /** Stop scanning when a candidate reaches this win rate. */
@@ -2145,6 +2165,86 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 testerName,
             });
             return saveTitanResultToBridge(body);
+        }
+
+        function mapTitanRecentRunToSummary(data) {
+            if (!data?.ok || !data?.hit) return null;
+            const wins = Number(data.wins) || 0;
+            const losses = Number(data.losses) || 0;
+            const total = Number(data.simulations) || wins + losses;
+            if (!Number.isFinite(Number(data.winRate))) return null;
+            return {
+                winRate: Number(data.winRate),
+                wins,
+                losses,
+                total,
+                cached: true,
+                skipReason: 'recent-run',
+                testedAt: data.testedAt,
+            };
+        }
+
+        async function fetchTitanRecentSimResult({
+            defenseTitans,
+            attackTitans,
+            attackMaxUpgrade,
+            maxAgeDays = TOE_TITAN_TRAIN_CACHE_DAYS,
+            testerUserId,
+        }) {
+            const def = filterFiveTitans(defenseTitans);
+            const atk = filterFiveTitans(attackTitans);
+            if (def.length !== 5 || atk.length !== 5) return null;
+            const params = new URLSearchParams({
+                defenseKey: buildTitanComboKey(def),
+                attackKey: buildTitanComboKey(atk),
+                attackMaxUpgrade: attackMaxUpgrade ? '1' : '0',
+                maxAgeDays: String(Number(maxAgeDays) > 0 ? maxAgeDays : TOE_TITAN_TRAIN_CACHE_DAYS),
+            });
+            if (!attackMaxUpgrade && testerUserId != null && testerUserId !== '') {
+                params.set('testerUserId', String(testerUserId));
+            }
+            try {
+                const res = await fetch(`${BRIDGE_URL}/training/titan/recent-run?${params}`);
+                if (!res.ok) {
+                    console.warn('[Arena Training] Titan recent-run lookup failed:', res.status);
+                    return null;
+                }
+                const data = await res.json();
+                return data?.ok ? data : null;
+            } catch (error) {
+                console.warn('[Arena Training] Titan recent-run lookup error:', error.message);
+                return null;
+            }
+        }
+
+        async function runTitanDemoFromCacheOrSim(trainingApi, defenseEntry, options = {}) {
+            const attackMaxUpgrade = options.attackMaxUpgrade === true;
+            const maxAgeDays = resolveTitanTrainCacheMaxAgeDays(attackMaxUpgrade, options);
+            if (options.useRecentTrainCache !== false) {
+                let testerUserId = options.testerUserId;
+                if (!attackMaxUpgrade && (testerUserId == null || testerUserId === '')) {
+                    try {
+                        testerUserId = (await resolveCurrentTesterUserId())?.userId ?? null;
+                    } catch (error) {
+                        console.warn('[Arena Training] Titan demo cache: no tester userId', error.message);
+                    }
+                }
+                const cached = mapTitanRecentRunToSummary(await fetchTitanRecentSimResult({
+                    defenseTitans: defenseEntry.titans,
+                    attackTitans: options.attackTitans,
+                    attackMaxUpgrade,
+                    maxAgeDays,
+                    testerUserId,
+                }));
+                if (cached) {
+                    console.log(
+                        `[Arena Training] Titan demo cache — ${attackMaxUpgrade ? 'max→max' : 'power→max'}`,
+                        cached
+                    );
+                    return cached;
+                }
+            }
+            return trainingApi.runTitanDemoVsDefense(defenseEntry, options);
         }
 
         async function fetchTitanCachedMaxCounters(titanIds, minWinRate) {
@@ -4240,6 +4340,10 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 return out;
             },
 
+            async runTitanDemoFromCacheOrSim(defenseEntry, options = {}) {
+                return runTitanDemoFromCacheOrSim(this, defenseEntry, options);
+            },
+
             /**
              * Max→max: fixed attack titans, sweep fusion (spirit) pairs on your totem elements.
              */
@@ -4535,6 +4639,15 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     window.cheats
                 );
                 const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
+                const useRecentTrainCache = options.useRecentTrainCache !== false;
+                let trainCacheTesterUserId = null;
+                if (useRecentTrainCache) {
+                    try {
+                        trainCacheTesterUserId = (await resolveCurrentTesterUserId())?.userId ?? null;
+                    } catch (error) {
+                        console.warn('[Arena Training] Titan train cache: no tester userId', error.message);
+                    }
+                }
                 const tried = [];
                 let best = null;
                 let bestMax = null;
@@ -4542,6 +4655,32 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 let userTargetMet = false;
 
                 const simCandidate = async (cand, attackMaxUpgrade) => {
+                    if (useRecentTrainCache) {
+                        const cached = mapTitanRecentRunToSummary(await fetchTitanRecentSimResult({
+                            defenseTitans: defenseEntry.titans,
+                            attackTitans: cand.titans,
+                            attackMaxUpgrade,
+                            maxAgeDays: resolveTitanTrainCacheMaxAgeDays(attackMaxUpgrade, options),
+                            testerUserId: attackMaxUpgrade ? undefined : trainCacheTesterUserId,
+                        }));
+                        if (cached) {
+                            console.log(
+                                `[Arena Training] Titan train cache — ${attackMaxUpgrade ? 'max→max' : 'power→max'} ${cand.label}`,
+                                { winRate: cached.winRate, testedAt: cached.testedAt }
+                            );
+                            return {
+                                ...cached,
+                                kind: cand.kind,
+                                candidateId: cand.id,
+                                label: cand.label,
+                                attackTitans: cand.titans,
+                                mechanic: cand.mechanic || TITAN_DEMO_MECHANIC,
+                                attackMaxUpgrade,
+                                phase: attackMaxUpgrade ? 'max' : 'power',
+                                skipped: true,
+                            };
+                        }
+                    }
                     const atkRanked = rankTitanElements(cand.titans, lib).slice(0, 2);
                     const atkSlots = atkRanked.map((el) => {
                         if (attackMaxUpgrade) {
@@ -4662,7 +4801,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         maxRow = await simCandidate(cand, true);
                         tried.push(maxRow);
                         if (!bestMax || maxRow.winRate > bestMax.winRate) bestMax = maxRow;
-                        await saveRow(maxRow, index, 'max');
+                        if (!maxRow.skipped) await saveRow(maxRow, index, 'max');
                         onProgress?.({
                             ...progressBase,
                             phase: 'max-done',
@@ -4692,7 +4831,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     powerRow.maxWinRate = maxRow.winRate;
                     tried.push(powerRow);
                     if (!best || powerRow.winRate > best.winRate) best = powerRow;
-                    await saveRow(powerRow, index, 'power');
+                    if (!powerRow.skipped) await saveRow(powerRow, index, 'power');
                     onProgress?.({
                         ...progressBase,
                         phase: 'power-done',
@@ -10626,22 +10765,167 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             };
         }
 
+        function pickMaxSuggestTitanLine(payload, minMaxWinRate) {
+            const maxRows = (payload?.tried || [])
+                .filter((row) => row?.phase === 'max' && filterFiveTitans(row.attackTitans).length === 5)
+                .sort((a, b) => Number(b.winRate) - Number(a.winRate));
+            const candidates = [
+                ...maxRows,
+                payload?.bestMax,
+            ].filter(Boolean);
+            return candidates.find((row) => Number(row.winRate) >= minMaxWinRate && filterFiveTitans(row.attackTitans).length === 5)
+                || maxRows[0]
+                || payload?.bestMax
+                || null;
+        }
+
+        async function buildToeDefenseEntry(rivalId) {
+            const found = await resolveToeRival(rivalId);
+            const titans = defenseTitansFromEnemy(found.enemy, found.raw);
+            if (titans.length !== 5) throw new Error('Rival titan defense is incomplete');
+            const name = found.raw?.userData?.name || `AoC ${rivalId}`;
+            return {
+                entry: {
+                    id: `aoc-live-${rivalId}`,
+                    userId: String(rivalId),
+                    label: String(name),
+                    titans,
+                },
+                found,
+            };
+        }
+
+        /**
+         * Before a live ToE attack: sim planned lineup at max→max and your power→max.
+         * If power win% trails max training by ≥25 points, switch to the best max-suggest lineup.
+         */
+        async function resolveToeAttackLineup(options = {}) {
+            const gapThreshold = Number(options.powerMaxGapPoints) > 0
+                ? Number(options.powerMaxGapPoints)
+                : TOE_POWER_MAX_TRAIN_GAP;
+            const minMaxWinRate = Number(options.minMaxWinRate) > 0
+                ? Number(options.minMaxWinRate)
+                : CONSTANTS.DEFAULT_TARGET_WIN_RATE;
+            const sims = Number(options.simulationsPerCombo) > 0
+                ? Number(options.simulationsPerCombo)
+                : TITAN_COUNTER_TRAIN_SIMS;
+            const titans = filterFiveTitans(options.titans);
+            if (titans.length !== 5) throw new Error('ToE team needs 5 titans');
+            if (options.rivalId == null || options.rivalId === '') throw new Error('ToE rival is missing');
+            if (typeof training?.runTitanDemoVsDefense !== 'function') {
+                return { titans, reason: 'no-demo-api' };
+            }
+
+            const { entry: defense } = await buildToeDefenseEntry(options.rivalId);
+            const demoBase = {
+                attackTitans: titans,
+                preferClanPvpTitan: true,
+                simulationsPerCombo: sims,
+                saveToBridge: options.saveToBridge !== false,
+                useRecentTrainCache: options.useRecentTrainCache !== false,
+                trainCacheMaxAgeDays: options.trainCacheMaxAgeDays,
+                trainMaxCacheMaxAgeDays: options.trainMaxCacheMaxAgeDays,
+            };
+
+            HWHFuncs.setProgress?.(
+                `${EXTENSION_NAME}: ToE feasibility max→max vs your power…`,
+                true
+            );
+            const maxSim = await training.runTitanDemoFromCacheOrSim(defense, {
+                ...demoBase,
+                attackMaxUpgrade: true,
+            });
+            const powerSim = await training.runTitanDemoFromCacheOrSim(defense, {
+                ...demoBase,
+                attackMaxUpgrade: false,
+            });
+            const maxWinRate = Number(maxSim.winRate);
+            const powerWinRate = Number(powerSim.winRate);
+            const gap = Number.isFinite(maxWinRate) && Number.isFinite(powerWinRate)
+                ? maxWinRate - powerWinRate
+                : null;
+
+            const baseResult = {
+                titans,
+                maxWinRate,
+                powerWinRate,
+                gap,
+            };
+
+            if (!Number.isFinite(gap) || gap < gapThreshold) {
+                console.log(`[${EXTENSION_NAME}] ToE feasibility ok (Δ${Number.isFinite(gap) ? gap.toFixed(1) : '?'}pp < ${gapThreshold}pp)`, baseResult);
+                return { ...baseResult, reason: 'feasible' };
+            }
+
+            let suggest = null;
+            let suggestSource = null;
+            const cached = await fetchTitanCachedMaxCounters(defense.titans, minMaxWinRate);
+            const cachedRow = cached.find((row) => {
+                const ids = filterFiveTitans(row.titans);
+                return ids.length === 5 && titanSetKey(ids) !== titanSetKey(titans);
+            });
+            if (cachedRow) {
+                const cachedPick = filterFiveTitans(cachedRow.titans);
+                suggest = {
+                    attackTitans: cachedPick,
+                    winRate: Number(cachedRow.winRate),
+                    label: cachedRow.label || 'Cached max counter',
+                };
+                suggestSource = 'max-suggest-cached';
+            }
+
+            if (!suggest && typeof training.runTitanCounterSuggestTrain === 'function') {
+                HWHFuncs.setProgress?.(
+                    `${EXTENSION_NAME}: ToE powerΔ ${gap.toFixed(0)}pp — finding max-suggest lineup…`,
+                    true
+                );
+                const payload = await training.runTitanCounterSuggestTrain(defense, {
+                    preferClanPvpTitan: true,
+                    simulationsPerCombo: sims,
+                    maxTargetWinRate: minMaxWinRate,
+                    userTeamTargetWinRate: minMaxWinRate,
+                    saveToBridge: false,
+                    maxCounterAttempts: Number(options.maxCounterAttempts) > 0
+                        ? Number(options.maxCounterAttempts)
+                        : 12,
+                    onProgress: options.onProgress,
+                });
+                suggest = pickMaxSuggestTitanLine(payload, minMaxWinRate);
+                suggestSource = 'max-suggest-train';
+            }
+
+            const suggestTitans = filterFiveTitans(suggest?.attackTitans);
+            if (suggestTitans.length !== 5 || titanSetKey(suggestTitans) === titanSetKey(titans)) {
+                console.log(`[${EXTENSION_NAME}] ToE feasibility gap ${gap.toFixed(1)}pp but no alternate max lineup — keeping planned team`);
+                return { ...baseResult, reason: 'no-max-alternate' };
+            }
+
+            console.log(`[${EXTENSION_NAME}] ToE feasibility gap ${gap.toFixed(1)}pp — max-suggest ${suggest.label || ''}`, {
+                planned: titans,
+                suggest: suggestTitans,
+                maxWinRate,
+                powerWinRate,
+                suggestMaxWinRate: suggest.winRate,
+                source: suggestSource,
+            });
+            return {
+                titans: suggestTitans,
+                reason: suggestSource || 'max-suggest',
+                maxWinRate,
+                powerWinRate,
+                gap,
+                suggestMaxWinRate: Number(suggest.winRate),
+                label: suggest.label || null,
+            };
+        }
+
         async function trainBestTitanPowerCounter(options = {}) {
             const minWinRate = Number(options.minWinRate) > 0 ? Number(options.minWinRate) : 90;
             if (options.rivalId == null || options.rivalId === '') throw new Error('ToE rival is missing');
             if (typeof training?.runTitanCounterSuggestTrain !== 'function') {
                 throw new Error('Titan counter train API missing');
             }
-            const found = await resolveToeRival(options.rivalId);
-            const titans = defenseTitansFromEnemy(found.enemy, found.raw);
-            if (titans.length !== 5) throw new Error('Rival titan defense is incomplete');
-            const name = found.raw?.userData?.name || `AoC ${options.rivalId}`;
-            const defense = {
-                id: `aoc-live-${options.rivalId}`,
-                userId: String(options.rivalId),
-                label: String(name),
-                titans,
-            };
+            const { entry: defense } = await buildToeDefenseEntry(options.rivalId);
             const payload = await training.runTitanCounterSuggestTrain(defense, {
                 findBestPower: true,
                 userTeamTargetWinRate: minWinRate,
@@ -11551,6 +11835,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             runAfterArenaLoss,
             attackTitanArena: attackTitanArenaLive,
             trainBestTitanPowerCounter,
+            resolveToeAttackLineup,
         };
 
         function tick() {

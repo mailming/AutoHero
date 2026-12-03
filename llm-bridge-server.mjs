@@ -50,6 +50,7 @@ import {
     getTitanTrainingTesters,
     getTitanTrainingCounters,
     getTitanTrainingInsights,
+    getTitanTrainingRecentRun,
     closeDatabase,
 } from './training-db.mjs';
 import {
@@ -502,6 +503,38 @@ const server = http.createServer(async (req, res) => {
                 maxAgeDays: Number.isFinite(maxAgeDays) && maxAgeDays > 0 ? maxAgeDays : 30,
             });
             return sendJson(res, 200, counters);
+        }
+
+        if (req.method === 'GET' && url.pathname === '/training/titan/recent-run') {
+            if (!databaseReady) {
+                return sendJson(res, 503, {
+                    ok: false,
+                    error: 'Database not ready',
+                    database: getDatabaseStatus(),
+                });
+            }
+            const comboToIds = (key) => {
+                const raw = String(key || '').replace(/^titan:/, '');
+                const ids = raw.split(',').map(Number).filter((id) => id >= 4000 && id < 5000);
+                return [...new Set(ids)].sort((a, b) => a - b);
+            };
+            const defenderTitanIds = comboToIds(url.searchParams.get('defenseKey') || url.searchParams.get('defense'));
+            const attackTitanIds = comboToIds(url.searchParams.get('attackKey') || url.searchParams.get('attack'));
+            const attackMaxUpgrade = ['1', 'true', 'yes'].includes(
+                String(url.searchParams.get('attackMaxUpgrade') || '').toLowerCase()
+            );
+            const maxAgeDays = Number(url.searchParams.get('maxAgeDays'));
+            const testerUserId = url.searchParams.get('testerUserId')
+                || url.searchParams.get('tester')
+                || undefined;
+            const payload = await getTitanTrainingRecentRun({
+                defenderTitanIds,
+                attackTitanIds,
+                attackMaxUpgrade,
+                testerUserId,
+                maxAgeDays: Number.isFinite(maxAgeDays) && maxAgeDays > 0 ? maxAgeDays : 7,
+            });
+            return sendJson(res, payload.ok === false ? 400 : 200, payload);
         }
 
         if (req.method === 'GET' && url.pathname === '/training/titan/counters') {
