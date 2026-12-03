@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.68
+// @version      3.5.69
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -15,7 +15,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.68";
+    const EXTENSION_VERSION = "3.5.69";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -3551,61 +3551,81 @@
             return null;
         }
 
-        this.executeBattles = async function() {
-            let battlesSkipped = 0;
-            const arenaName = this.arenaType === 'grand' ? 'Grand Arena' : 'Arena';
+        this.refreshArenaOpponents = async function() {
+            this.opponentsList = await this.getArenaOpponents();
+            this.findEasiestOpponents();
+            return this.opponents[0] || null;
+        }
 
-            // One real arenaAttack per trigger: try highest rank first, skip unsuitable, stop if none.
-            while (this.opponents.length > 0) {
-                const opponent = this.opponents.shift();
-                const opponentId = opponent.opponent.id;
+        this.executeTopOpponent = async function() {
+            const MAX_REFRESH = 6;
+            let refreshes = 0;
+            let lastOpponentId = null;
+            const arenaName = this.arenaType === 'grand' ? 'Grand Arena' : 'Arena';
+            const findApi = this.arenaType === 'grand' ? 'grandFindEnemies' : 'arenaFindEnemies';
+
+            const rollAgain = async (reason, opponentId) => {
+                if (refreshes >= MAX_REFRESH) {
+                    console.log(`[EXECUTE] Stopping ${arenaName} refresh after ${refreshes} (${reason}, ${opponentId || 'none'})`);
+                    this.end(`No suitable opponent (refreshed ${refreshes})`);
+                    return false;
+                }
+                refreshes++;
+                console.log(`[EXECUTE] ${reason} — ${findApi} ${refreshes}/${MAX_REFRESH}`);
+                setProgress(`${arenaName}: ${reason}, finding new opponents ${refreshes}/${MAX_REFRESH}`);
+                const next = await this.refreshArenaOpponents();
+                console.log('[EXECUTE] New lowest', next ? { id: next.opponent.id, place: next.rank, same: String(next.opponent.id) === String(opponentId) } : null);
+                return true;
+            };
+
+            while (true) {
+                const opponent = this.opponents[0];
+                if (!opponent?.opponent?.id) {
+                    if (!(await rollAgain('no opponents', null))) return;
+                    continue;
+                }
+
+                const opponentId = String(opponent.opponent.id);
                 const place = opponent.rank;
 
-                console.log(`[EXECUTE] Evaluating place ${place} opponent ${opponentId} (${this.opponents.length} remaining)`);
-                setProgress(`${arenaName}: Checking rank ${place} (${opponentId})`);
-
-                try {
-                    const allySkipReason = this.getAllySkipReason(opponent);
-                    if (allySkipReason) {
-                        console.log(`[EXECUTE] Skipping opponent ${opponentId} (${allySkipReason})`);
-                        battlesSkipped++;
-                        continue;
-                    }
-
-                    if (this.arenaType === 'grand') {
-                        const canAttack = await this.checkTargetRange(opponentId);
-                        if (!canAttack) {
-                            console.log(`[EXECUTE] Target ${opponentId} is not in range, skipping`);
-                            battlesSkipped++;
-                            continue;
-                        }
-                    }
-
-                    const result = await this.executeBattle(opponent);
-
-                    if (result.skipped) {
-                        console.log(`[EXECUTE] Opponent ${opponentId} not suitable (${result.reason || `win rate ${result.winRate?.toFixed(2)}%`})`);
-                        battlesSkipped++;
-                        continue;
-                    }
-
-                    if (result.win) {
-                        this.victories++;
-                        console.log(`[EXECUTE] ✓ Victory against rank ${place} opponent ${opponentId}`);
-                    } else {
-                        console.log(`[EXECUTE] ✗ Defeat against rank ${place} opponent ${opponentId}`);
-                    }
-
-                    this.end(`Attacked rank ${place}${result.win ? ' (win)' : ' (loss)'}${battlesSkipped > 0 ? `, skipped ${battlesSkipped}` : ''}`);
-                    return;
-                } catch (error) {
-                    console.error(`[EXECUTE] Battle error for opponent ${opponentId}:`, error);
-                    this.end(`Stopped after error at rank ${place}: ${error.message || error}`);
-                    return;
+                if (lastOpponentId && opponentId === lastOpponentId) {
+                    console.log(`[EXECUTE] ${findApi} returned the same player ${opponentId} again`);
+                    if (!(await rollAgain(`same player ${opponentId} again`, opponentId))) return;
+                    continue;
                 }
-            }
 
-            this.end(`No suitable opponent${battlesSkipped > 0 ? ` (${battlesSkipped} skipped)` : ''}`);
+                console.log(`[EXECUTE] ${arenaName} top place ${place} opponent ${opponentId} (refresh ${refreshes}/${MAX_REFRESH})`);
+                setProgress(`${arenaName}: Checking rank ${place} (${opponentId})`);
+                lastOpponentId = opponentId;
+
+                let refreshReason = null;
+                try {
+                    refreshReason = this.getAllySkipReason(opponent) ? 'in my team' : null;
+                    if (!refreshReason) {
+                        const canAttack = await this.checkTargetRange(opponentId);
+                        if (!canAttack) refreshReason = 'not in range';
+                    }
+                    if (!refreshReason) {
+                        const result = await this.executeBattle(opponent);
+                        if (!result.skipped) {
+                            if (result.win) this.victories++;
+                            console.log(`[EXECUTE] ${result.win ? '✓ Victory' : '✗ Defeat'} against rank ${place} opponent ${opponentId}`);
+                            this.end(`Attacked rank ${place}${result.win ? ' (win)' : ' (loss)'}${refreshes > 0 ? `, refreshed ${refreshes}` : ''}`);
+                            return;
+                        }
+                        refreshReason = result.reason || 'no winning match';
+                    }
+                } catch (error) {
+                    refreshReason = error?.message || 'check failed';
+                    console.error(`[EXECUTE] ${arenaName} check failed for ${opponentId}:`, error);
+                }
+
+                if (!(await rollAgain(`rank ${place} ${opponentId} ${refreshReason}`, opponentId))) return;
+            }
+        }
+
+        this.executeBattles = async function() {
+            await this.executeTopOpponent();
         }
 
         this.executeBattle = async function(opponent) {
@@ -3772,15 +3792,12 @@
         };
 
         this.checkTargetRange = async function(targetId) {
-            if (this.arenaType !== 'grand') {
-                return true;
-            }
-
             const targetIdStr = String(targetId);
+            const apiName = this.arenaType === 'grand' ? 'grandCheckTargetRange' : 'arenaCheckTargetRange';
 
             try {
                 const calls = [{
-                    name: "grandCheckTargetRange",
+                    name: apiName,
                     args: {
                         ids: [targetIdStr]
                     },
