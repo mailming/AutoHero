@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.34.45
+// @version      1.34.46
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.34.44';
+    const EXTENSION_VERSION = '1.34.46';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -42,6 +42,38 @@
     const TRANSPORT_SYNC_MS = 1000;
     let autoStartTimer = null;
     let autoStartWaitToken = 0;
+
+    /** Game GUI fields may throw if a widget was destroyed (e.g. null.wid). */
+    function forEachObjectValue(obj, fn) {
+        if (!obj || typeof obj !== 'object') return;
+        let keys;
+        try {
+            keys = Object.keys(obj);
+        } catch {
+            return;
+        }
+        for (const key of keys) {
+            let value;
+            try {
+                value = obj[key];
+            } catch {
+                continue;
+            }
+            try {
+                fn(value, key);
+            } catch {
+                // skip
+            }
+        }
+    }
+
+    function safeObjectValues(obj) {
+        const out = [];
+        forEachObjectValue(obj, (value) => {
+            if (value != null) out.push(value);
+        });
+        return out;
+    }
 
     function registerI18n() {
         if (!window.HWHData?.i18nLangData) {
@@ -983,12 +1015,16 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 found = value;
                 return;
             }
-            const children = Array.isArray(value) ? value : Object.values(value);
+            const children = Array.isArray(value) ? value : safeObjectValues(value);
             for (const child of children) {
                 if (child && typeof child === 'object') walk(child, depth + 1);
             }
         };
-        walk(manager, 0);
+        try {
+            walk(manager, 0);
+        } catch (error) {
+            console.warn(`[${EXTENSION_NAME}] findPlayerTitanData walk failed:`, error);
+        }
         return found;
     }
 
@@ -5856,10 +5892,10 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             const manager = getPopupManager();
             if (!manager) return [];
             return uniqueRefs(
-                Object.values(manager)
+                safeObjectValues(manager)
                     .filter(Array.isArray)
                     .flat()
-                    .filter((value) => value?.__class__?.j === fullName)
+                    .filter((value) => value && typeof value === 'object' && value.__class__?.j === fullName)
             );
         }
 
@@ -6345,17 +6381,10 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 }
             }
             if (!enemy) {
-                try {
-                    for (const value of Object.values(mediator)) {
-                        if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
-                        if (pickDefenceTeamFromEnemy(value)) {
-                            enemy = value;
-                            break;
-                        }
-                    }
-                } catch {
-                    // continue
-                }
+                forEachObjectValue(mediator, (value) => {
+                    if (enemy || !value || typeof value !== 'object' || Array.isArray(value)) return;
+                    if (pickDefenceTeamFromEnemy(value)) enemy = value;
+                });
             }
             return enemy;
         }
@@ -6847,6 +6876,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
 
         function extractEnemyFromMediator(mediator) {
             if (!mediator) return null;
+            try {
             const enemy = resolveGatherEnemyObject(mediator);
             let fromEnemy = extractFromPlayerArenaEnemy(enemy);
 
@@ -6888,6 +6918,10 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             }
 
             return fromEnemy;
+            } catch (error) {
+                console.warn(`[${EXTENSION_NAME}] extractEnemyFromMediator failed:`, error);
+                return null;
+            }
         }
 
         function findOpenTeamGatherPopup() {
@@ -6899,29 +6933,34 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         }
 
         function readEnemyFromGather() {
-            const popup = findOpenTeamGatherPopup();
-            if (!popup) return null;
-            const mediator = getMediatorFromPopup(
-                popup,
-                null,
-                TEAM_GATHER_MEDIATOR_PATTERN
-            );
-            const extracted = extractEnemyFromMediator(mediator);
+            try {
+                const popup = findOpenTeamGatherPopup();
+                if (!popup) return null;
+                const mediator = getMediatorFromPopup(
+                    popup,
+                    null,
+                    TEAM_GATHER_MEDIATOR_PATTERN
+                );
+                const extracted = extractEnemyFromMediator(mediator);
 
-            if (!extracted) return { popup, mediator, enemy: null };
+                if (!extracted) return { popup, mediator, enemy: null };
 
-            if (isTitanConquestEnemy(extracted)) {
-                return { popup, mediator, enemy: { ...extracted } };
+                if (isTitanConquestEnemy(extracted)) {
+                    return { popup, mediator, enemy: { ...extracted } };
+                }
+
+                return {
+                    popup,
+                    mediator,
+                    enemy: {
+                        ...extracted,
+                        comboKey: buildComboKey(extracted.heroes, extracted.pet, extracted.banner),
+                    },
+                };
+            } catch (error) {
+                console.warn(`[${EXTENSION_NAME}] readEnemyFromGather failed:`, error);
+                return null;
             }
-
-            return {
-                popup,
-                mediator,
-                enemy: {
-                    ...extracted,
-                    comboKey: buildComboKey(extracted.heroes, extracted.pet, extracted.banner),
-                },
-            };
         }
 
         function closeGather(mediator) {
@@ -7058,13 +7097,12 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 levelId = Number(callSemantic(mediator, 'get_levelId'));
             }
             if (!Number.isFinite(levelId) || levelId <= 0) {
-                for (const value of Object.values(mediator)) {
+                forEachObjectValue(mediator, (value) => {
+                    if (Number.isFinite(levelId) && levelId > 0) return;
                     if (typeof value === 'number' && value > 0 && value < 100000 && Number.isInteger(value)) {
-                        // Prefer map-cell-looking ids; first integer fallback only if mlj missing
                         levelId = value;
-                        break;
                     }
-                }
+                });
             }
             if (!Number.isFinite(levelId) || levelId <= 0) {
                 const observed = getObservedClanDominationEnemy();
@@ -10322,15 +10360,108 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             throw new Error('Could not apply the titan combo');
         }
 
+        const TOE_ENEMY_CLASS = 'game.mechanics.titan_arena.model.PlayerTitanArenaEnemy';
+        const TOE_ARENA_DATA_CLASS = 'game.mechanics.titan_arena.model.PlayerTitanArenaData';
+
         function findOpenTitanGatherMediator() {
-            const popups = getOpenPopupsByClass('game.view.popup.team.ArenaAttackTeamGatherPopupWithEnemyTeam');
-            for (const popup of popups) {
-                const mediator = getMediatorFromPopup(
-                    popup,
-                    'game.mechanics.titan_arena.mediator.TitanArenaAttackTeamGatherPopupMediator',
-                    /TitanArenaAttackTeamGatherPopupMediator/
-                );
-                if (mediator) return mediator;
+            const popupClasses = [
+                'game.view.popup.team.ArenaAttackTeamGatherPopupWithEnemyTeam',
+                ...TEAM_GATHER_POPUP_CLASSES,
+            ];
+            const seen = new Set();
+            for (const popupClass of popupClasses) {
+                for (const popup of getOpenPopupsByClass(popupClass)) {
+                    if (!popup || seen.has(popup)) continue;
+                    seen.add(popup);
+                    const mediator = getMediatorFromPopup(
+                        popup,
+                        'game.mechanics.titan_arena.mediator.TitanArenaAttackTeamGatherPopupMediator',
+                        /TitanArenaAttackTeamGatherPopupMediator/
+                    );
+                    if (mediator) return mediator;
+                }
+            }
+            return null;
+        }
+
+        function battleTeamSlotCount(team) {
+            if (!team || classNameOf(team) !== BATTLE_TEAM_CLASS) return 0;
+            try {
+                const len = Number(callSemantic(team, 'get_length'));
+                if (Number.isFinite(len)) return len;
+            } catch (_) { /* ignore */ }
+            return teamUnitIds(team).length;
+        }
+
+        function resolveToeGatherPlayer(mediator) {
+            if (!mediator) return null;
+            if (mediator.player) return mediator.player;
+            for (const semantic of ['get_player', 'get_owner', 'get_user']) {
+                try {
+                    const player = callSemantic(mediator, semantic);
+                    if (player) return player;
+                } catch (_) { /* ignore */ }
+            }
+            return null;
+        }
+
+        function resolveToeGatherArena(mediator, player) {
+            const owner = player || resolveToeGatherPlayer(mediator);
+            if (owner) {
+                if (owner.dl && classNameOf(owner.dl) === TOE_ARENA_DATA_CLASS) return owner.dl;
+                for (const value of safeObjectValues(owner)) {
+                    if (value?.__class__?.j === TOE_ARENA_DATA_CLASS) return value;
+                }
+            }
+            const loaded = findPlayerTitanArena(gameModelInstance());
+            return loaded?.arena || null;
+        }
+
+        function isToeArenaEnemyObject(value) {
+            if (!value || typeof value !== 'object') return false;
+            if (classNameOf(value) === TOE_ENEMY_CLASS) return true;
+            return extractTitansFromTitanArenaEnemy(value).length === 5;
+        }
+
+        function resolveToeGatherEnemy(mediator) {
+            const fromGather = resolveGatherEnemyObject(mediator);
+            if (isToeArenaEnemyObject(fromGather)) return fromGather;
+            let found = null;
+            forEachObjectValue(mediator, (value) => {
+                if (!found && isToeArenaEnemyObject(value)) found = value;
+            });
+            return found || fromGather;
+        }
+
+        function resolveToeGatherAttackTeam(mediator) {
+            if (!mediator) return null;
+            if (typeof mediator.mq === 'function') {
+                try {
+                    const team = mediator.mq();
+                    if (team && classNameOf(team) === BATTLE_TEAM_CLASS) return team;
+                } catch (_) { /* ignore */ }
+            }
+            for (const semantic of [
+                'get_attackTeam',
+                'get_team',
+                'get_battleTeam',
+                'get_attackerTeam',
+                'get_ownTeam',
+            ]) {
+                try {
+                    const team = callSemantic(mediator, semantic);
+                    if (team && classNameOf(team) === BATTLE_TEAM_CLASS) return team;
+                } catch (_) { /* ignore */ }
+            }
+            const teams = [];
+            forEachObjectValue(mediator, (value) => {
+                if (classNameOf(value) === BATTLE_TEAM_CLASS) teams.push(value);
+            });
+            if (teams.length === 1) return teams[0];
+            if (teams.length > 1) {
+                return teams.find((team) => battleTeamSlotCount(team) === 0)
+                    || teams.find((team) => extractTitansFromBattleTeam(team).length <= 5)
+                    || teams[0];
             }
             return null;
         }
@@ -10586,12 +10717,10 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         if (thread.__ahToeFinished || attempt > 100) return;
                         try {
                             let battle = null;
-                            for (const value of Object.values(thread)) {
-                                if (value?.__class__ === BattleCls) {
-                                    battle = value;
-                                    break;
-                                }
-                            }
+                            forEachObjectValue(thread, (value) => {
+                                if (battle || value?.__class__ !== BattleCls) return;
+                                battle = value;
+                            });
                             if (battle && typeof battle.oBe === 'function') {
                                 battle.oBe();
                             }
@@ -10658,7 +10787,13 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             if (roundProto && !roundProto.__ahToeAutoSkip && typeof roundProto.createPopup === 'function') {
                 const originalCreate = roundProto.createPopup;
                 roundProto.createPopup = function ahToeAutoRound() {
-                    const popup = originalCreate.apply(this, arguments);
+                    let popup;
+                    try {
+                        popup = originalCreate.apply(this, arguments);
+                    } catch (error) {
+                        console.warn(`[${EXTENSION_NAME}] ToE round createPopup failed:`, error);
+                        return null;
+                    }
                     const mediator = this;
                     setTimeout(() => {
                         try {
@@ -10676,12 +10811,20 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         function startGameTitanArenaBattle(titans) {
             const mediator = findOpenTitanGatherMediator();
             if (!mediator) throw new Error('Open the ToE attack popup first');
-            const enemy = callSemantic(mediator, 'get_enemy');
-            const readTeam = findPrototypeMethod(mediator, (key) => key === 'mq');
-            const team = typeof readTeam === 'function' ? readTeam.call(mediator) : null;
-            const arena = mediator.player?.dl;
-            if (!enemy || !team || !arena) throw new Error('ToE battle starter is not available on the open popup');
-            applyTitansToBattleTeam(team, mediator.player, titans);
+            const player = resolveToeGatherPlayer(mediator);
+            const enemy = resolveToeGatherEnemy(mediator);
+            const team = resolveToeGatherAttackTeam(mediator);
+            const arena = resolveToeGatherArena(mediator, player);
+            if (!enemy || !team || !arena || !player) {
+                const missing = [
+                    !player && 'player',
+                    !enemy && 'enemy',
+                    !team && 'attackTeam',
+                    !arena && 'arena',
+                ].filter(Boolean).join(', ');
+                throw new Error(`ToE battle starter is not available on the open popup (missing ${missing})`);
+            }
+            applyTitansToBattleTeam(team, player, titans);
             const applied = teamUnitIds(team);
             if (applied.length !== 5 || applied.some((id, index) => id !== titans[index])) {
                 throw new Error(`Selected combo was not applied (${applied.join(', ')})`);
@@ -11863,6 +12006,8 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             pollTimer = setTimeout(() => {
                 try {
                     tick();
+                } catch (error) {
+                    console.warn(`[${EXTENSION_NAME}] poll tick failed:`, error);
                 } finally {
                     schedulePoll(pollDelayMs);
                 }
