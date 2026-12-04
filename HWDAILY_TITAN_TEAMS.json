@@ -1,0 +1,1024 @@
+[
+  {
+    "title": "Best Titan Teams",
+    "url": "https://hwdaily.win/titan-teams",
+    "intro": [
+      "Disclaimer: there may be better variants for CoW , tailored to offer no obvious weak points to opponents with all maxed titans and totems, and the know-how.",
+      "The teams below serve a more general purpose, but they stay far from optimal CoW teams.",
+      "They usually outperform single-totem teams but not always. Rock-paper-scissor...",
+      "\u25f2 4023,4043,4024,4022,4040 '>\u29c9 E+L is the best defense combo \u25f2 4012,4042,4013,4043,4010 '>\u29c9 F+L is commonly seen as the best offense combo \u25f2 4044,4003,4043,4004,4001 '>\u29c9 \u25f2 4033,4042,4043,4034,4030 '>\u29c9 the opponent will kill himself, full auto Single-totem teams \u25f2 4033,4003,4004,4001,4000 '>\u29c9 or novatank with mairi \u25f2 4023,4043,4024,4022,4020 '>\u29c9 \u25f2 4012,4013,4014,4011,4010 '>\u29c9 Details This article only lists the most essential teams, you may be interested in more specific articles instead:"
+    ],
+    "tables": [
+      {
+        "section": "Two-totem teams",
+        "teams": [
+          {
+            "rating": "",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Echo Aegis",
+              "Ice Age",
+              "Triple Cycle"
+            ],
+            "totem_elements": [
+              "Earth",
+              "Light"
+            ],
+            "titans": [
+              "Eden",
+              "Solaris",
+              "Verdoc and Phyto",
+              "Avalon",
+              "Rigel"
+            ],
+            "game_ids": "4023,4043,4024,4022,4040",
+            "notes": "E+L is the best defense combo"
+          },
+          {
+            "rating": "",
+            "fusion_skills": [
+              "Flame Dance",
+              "Primal Zeal",
+              "Last Flash",
+              "Pulse of the Ancients"
+            ],
+            "totem_elements": [
+              "Fire",
+              "Light"
+            ],
+            "titans": [
+              "Ignis",
+              "Iyari",
+              "Araji",
+              "Solaris",
+              "Moloch"
+            ],
+            "game_ids": "4012,4042,4013,4043,4010",
+            "notes": "F+L is commonly seen as the best offense combo"
+          },
+          {
+            "rating": "",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Triple Cycle",
+              "Last Flash",
+              "Pulse of the Ancients"
+            ],
+            "totem_elements": [
+              "Water",
+              "Light"
+            ],
+            "titans": [
+              "Lumira and Apollo",
+              "Hyperion",
+              "Solaris",
+              "Tidus and Gelo",
+              "Nova"
+            ],
+            "game_ids": "4044,4003,4043,4004,4001",
+            "notes": ""
+          },
+          {
+            "rating": "",
+            "fusion_skills": [
+              "Dark Matter",
+              "Primal Zeal",
+              "Ice Age",
+              "Pulse of the Ancients"
+            ],
+            "totem_elements": [
+              "Dark",
+              "Light"
+            ],
+            "titans": [
+              "Tenebris",
+              "Iyari",
+              "Solaris",
+              "Umbra and Caligo",
+              "Brustar"
+            ],
+            "game_ids": "4033,4042,4043,4034,4030",
+            "notes": "the opponent will kill himself, full auto"
+          }
+        ]
+      },
+      {
+        "section": "Single-totem teams",
+        "teams": [
+          {
+            "rating": "",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Triple Cycle"
+            ],
+            "totem_elements": [],
+            "titans": [
+              "Tenebris",
+              "Hyperion",
+              "Tidus and Gelo",
+              "Nova",
+              "Sigurd"
+            ],
+            "game_ids": "4033,4003,4004,4001,4000",
+            "notes": "or novatank with mairi"
+          },
+          {
+            "rating": "",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Echo Aegis"
+            ],
+            "totem_elements": [],
+            "titans": [
+              "Eden",
+              "Solaris",
+              "Verdoc and Phyto",
+              "Avalon",
+              "Angus"
+            ],
+            "game_ids": "4023,4043,4024,4022,4020",
+            "notes": ""
+          },
+          {
+            "rating": "",
+            "fusion_skills": [
+              "Last Flash",
+              "Primal Zeal"
+            ],
+            "totem_elements": [],
+            "titans": [
+              "Ignis",
+              "Araji",
+              "Asherona and Pyro",
+              "Vulcan",
+              "Moloch"
+            ],
+            "game_ids": "4012,4013,4014,4011,4010",
+            "notes": ""
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "title": "Typical Water Teams",
+    "url": "https://hwdaily.win/water/teams",
+    "intro": [
+      "Here are the best element combos with water I know of, roughly ordered by preference, with their best fusion skills . In most cases variants exist.",
+      "5w is the most popular nowadays, and a good team for beginners who have chosen water.",
+      "\u25f2 4044,4003,4043,4004,4001 '>\u29c9 4/5 \u25f2 4003,4002,4004,4001,4000 '>\u29c9 most popular defense for the cow gate of ice 4/5 \u25f2 4003,4013,4004,4014,4001 '>\u29c9 can beat many earth+light on auto (not with Lumira) 4/5 \u25f2 4003,4023,4024,4004,4001 '>\u29c9 another good defense, thanks to randomness 4/5 \u25f2 4033,4003,4004,4032,4030 '>\u29c9 3/5 \u25f2 4003,4013,4004,4001,4000 '>\u29c9 3/5 \u25f2 4033,4003,4002,4004,4001 '>\u29c9 3/5 \u25f2 4003,4042,4043,4004,4040 '>\u29c9 Aside of 5W (five water), all of those teams are only viable if you have two good totems. If you only have a good water totem, stick to 5W."
+    ],
+    "tables": [
+      {
+        "section": "Teams",
+        "teams": [
+          {
+            "rating": "5/5",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Triple Cycle",
+              "Last Flash",
+              "Pulse of the Ancients"
+            ],
+            "totem_elements": [
+              "Water",
+              "Light"
+            ],
+            "titans": [
+              "Lumira and Apollo",
+              "Hyperion",
+              "Solaris",
+              "Tidus and Gelo",
+              "Nova"
+            ],
+            "game_ids": "4044,4003,4043,4004,4001",
+            "notes": ""
+          },
+          {
+            "rating": "4/5",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Triple Cycle"
+            ],
+            "totem_elements": [
+              "Water"
+            ],
+            "titans": [
+              "Hyperion",
+              "Mairi",
+              "Tidus and Gelo",
+              "Nova",
+              "Sigurd"
+            ],
+            "game_ids": "4003,4002,4004,4001,4000",
+            "notes": "most popular defense for the cow gate of ice"
+          },
+          {
+            "rating": "4/5",
+            "fusion_skills": [
+              "The Depths Whisper",
+              "Triple Cycle",
+              "Last Flash",
+              "Primal Zeal"
+            ],
+            "totem_elements": [
+              "Water",
+              "Fire"
+            ],
+            "titans": [
+              "Hyperion",
+              "Araji",
+              "Tidus and Gelo",
+              "Asherona and Pyro",
+              "Nova"
+            ],
+            "game_ids": "4003,4013,4004,4014,4001",
+            "notes": "can beat many earth+light on auto (not with Lumira)"
+          },
+          {
+            "rating": "4/5",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Triple Cycle",
+              "Last Flash",
+              "Primal Zeal"
+            ],
+            "totem_elements": [
+              "Water",
+              "Earth"
+            ],
+            "titans": [
+              "Hyperion",
+              "Eden",
+              "Verdoc and Phyto",
+              "Tidus and Gelo",
+              "Nova"
+            ],
+            "game_ids": "4003,4023,4024,4004,4001",
+            "notes": "another good defense, thanks to randomness"
+          },
+          {
+            "rating": "4/5",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Primal Zeal",
+              "Ice Age",
+              "Triple Cycle"
+            ],
+            "totem_elements": [
+              "Dark",
+              "Water"
+            ],
+            "titans": [
+              "Tenebris",
+              "Hyperion",
+              "Tidus and Gelo",
+              "Mort",
+              "Brustar"
+            ],
+            "game_ids": "4033,4003,4004,4032,4030",
+            "notes": ""
+          },
+          {
+            "rating": "3/5",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Triple Cycle"
+            ],
+            "totem_elements": [],
+            "titans": [
+              "Hyperion",
+              "Araji",
+              "Tidus and Gelo",
+              "Nova",
+              "Sigurd"
+            ],
+            "game_ids": "4003,4013,4004,4001,4000",
+            "notes": ""
+          },
+          {
+            "rating": "3/5",
+            "fusion_skills": [
+              "Last Flash",
+              "Triple Cycle"
+            ],
+            "totem_elements": [],
+            "titans": [
+              "Tenebris",
+              "Hyperion",
+              "Mairi",
+              "Tidus and Gelo",
+              "Nova"
+            ],
+            "game_ids": "4033,4003,4002,4004,4001",
+            "notes": ""
+          },
+          {
+            "rating": "3/5",
+            "fusion_skills": [
+              "Flame Dance",
+              "Pulse of the Ancients",
+              "Murmur of the Crags",
+              "Triple Cycle"
+            ],
+            "totem_elements": [
+              "Light",
+              "Water"
+            ],
+            "titans": [
+              "Hyperion",
+              "Iyari",
+              "Solaris",
+              "Tidus and Gelo",
+              "Rigel"
+            ],
+            "game_ids": "4003,4042,4043,4004,4040",
+            "notes": ""
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "title": "Typical Fire Teams",
+    "url": "https://hwdaily.win/fire/teams",
+    "intro": [
+      "Here are the best element combos with fire I know of, roughly ordered by preference, with their best fusion skills . In most cases variants exist.",
+      "3F+2L is undoubtedly the chief team here, but other combos are sometimes more efficient, especially 3F+2D.",
+      "\u25f2 4012,4042,4013,4043,4010 '>\u29c9 great offense team, especially when played manually 5/5 \u25f2 4012,4042,4013,4043,4010 '>\u29c9 another popular variant 4/5 \u25f2 4033,4013,4014,4032,4030 '>\u29c9 3/5 \u25f2 4033,4013,4043,4014,4010 '>\u29c9 4/5 \u25f2 4003,4013,4004,4014,4001 '>\u29c9 can beat many earth+light on auto (not with Lumira) 4/5 \u25f2 4012,4013,4014,4011,4010 '>\u29c9 Aside of 5F (five fire), all of those teams are only viable if you have two good totems. If you only have a good fire totem, stick to 5F."
+    ],
+    "tables": [
+      {
+        "section": "Teams",
+        "teams": [
+          {
+            "rating": "5/5",
+            "fusion_skills": [
+              "Flame Dance",
+              "Primal Zeal",
+              "Last Flash",
+              "Call of Elements"
+            ],
+            "totem_elements": [
+              "Fire",
+              "Light"
+            ],
+            "titans": [
+              "Ignis",
+              "Iyari",
+              "Araji",
+              "Solaris",
+              "Moloch"
+            ],
+            "game_ids": "4012,4042,4013,4043,4010",
+            "notes": "great offense team, especially when played manually"
+          },
+          {
+            "rating": "5/5",
+            "fusion_skills": [
+              "Ice Age",
+              "Primal Zeal",
+              "Last Flash",
+              "Call of Elements"
+            ],
+            "totem_elements": [
+              "Fire",
+              "Light"
+            ],
+            "titans": [
+              "Ignis",
+              "Iyari",
+              "Araji",
+              "Solaris",
+              "Moloch"
+            ],
+            "game_ids": "4012,4042,4013,4043,4010",
+            "notes": "another popular variant"
+          },
+          {
+            "rating": "4/5",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Pulse of the Ancients",
+              "Flame Dance",
+              "Triple Cycle"
+            ],
+            "totem_elements": [
+              "Dark",
+              "Fire"
+            ],
+            "titans": [
+              "Tenebris",
+              "Araji",
+              "Asherona and Pyro",
+              "Mort",
+              "Brustar"
+            ],
+            "game_ids": "4033,4013,4014,4032,4030",
+            "notes": ""
+          },
+          {
+            "rating": "3/5",
+            "fusion_skills": [
+              "Last Flash",
+              "Primal Zeal"
+            ],
+            "totem_elements": [],
+            "titans": [
+              "Tenebris",
+              "Araji",
+              "Solaris",
+              "Asherona and Pyro",
+              "Moloch"
+            ],
+            "game_ids": "4033,4013,4043,4014,4010",
+            "notes": ""
+          },
+          {
+            "rating": "4/5",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Triple Cycle",
+              "Last Flash",
+              "Primal Zeal"
+            ],
+            "totem_elements": [
+              "Water",
+              "Fire"
+            ],
+            "titans": [
+              "Hyperion",
+              "Araji",
+              "Tidus and Gelo",
+              "Asherona and Pyro",
+              "Nova"
+            ],
+            "game_ids": "4003,4013,4004,4014,4001",
+            "notes": "can beat many earth+light on auto (not with Lumira)"
+          },
+          {
+            "rating": "4/5",
+            "fusion_skills": [
+              "Last Flash",
+              "Primal Zeal"
+            ],
+            "totem_elements": [],
+            "titans": [
+              "Ignis",
+              "Araji",
+              "Asherona and Pyro",
+              "Vulcan",
+              "Moloch"
+            ],
+            "game_ids": "4012,4013,4014,4011,4010",
+            "notes": ""
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "title": "Typical Earth Teams",
+    "url": "https://hwdaily.win/earth/teams",
+    "intro": [
+      "Here are the best element combos with earth I know of, roughly ordered by preference, with their best fusion skills . In most cases variants exist.",
+      "3E+2L is by far the best defense team you can build, and a good team all around. More generally earth can be used to help defend buildings thanks to its random nature.",
+      "\u25f2 4023,4043,4024,4022,4040 '>\u29c9 5/5 \u25f2 4023,4043,4024,4022,4040 '>\u29c9 variant seen in CoW, maybe ToE 5/5 \u25f2 4044,4023,4043,4024,4020 '>\u29c9 5/5 \u25f2 4044,4023,4043,4024,4022 '>\u29c9 variant seen in CoW 4/5 \u25f2 4021,4023,4024,4022,4020 '>\u29c9 4/5 \u25f2 4023,4043,4024,4022,4020 '>\u29c9 3/5 \u25f2 4033,4023,4024,4032,4030 '>\u29c9 3/5 \u25f2 4003,4023,4024,4004,4020 '>\u29c9 3/5 \u25f2 4023,4013,4024,4014,4020 '>\u29c9 Aside of 5E (five earth), all of those teams are only viable if you have two good totems. If you only have a good earth totem, stick to 5E."
+    ],
+    "tables": [
+      {
+        "section": "Teams",
+        "teams": [
+          {
+            "rating": "5/5",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Echo Aegis",
+              "Ice Age",
+              "Triple Cycle"
+            ],
+            "totem_elements": [
+              "Earth",
+              "Light"
+            ],
+            "titans": [
+              "Eden",
+              "Solaris",
+              "Verdoc and Phyto",
+              "Avalon",
+              "Rigel"
+            ],
+            "game_ids": "4023,4043,4024,4022,4040",
+            "notes": ""
+          },
+          {
+            "rating": "5/5",
+            "fusion_skills": [
+              "The Depths Whisper",
+              "Echo Aegis",
+              "Ice Age",
+              "Triple Cycle"
+            ],
+            "totem_elements": [
+              "Earth",
+              "Light"
+            ],
+            "titans": [
+              "Eden",
+              "Solaris",
+              "Verdoc and Phyto",
+              "Avalon",
+              "Rigel"
+            ],
+            "game_ids": "4023,4043,4024,4022,4040",
+            "notes": "variant seen in CoW, maybe ToE"
+          },
+          {
+            "rating": "5/5",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Echo Aegis",
+              "Ice Age",
+              "Triple Cycle"
+            ],
+            "totem_elements": [
+              "Earth",
+              "Light"
+            ],
+            "titans": [
+              "Lumira and Apollo",
+              "Eden",
+              "Solaris",
+              "Verdoc and Phyto",
+              "Angus"
+            ],
+            "game_ids": "4044,4023,4043,4024,4020",
+            "notes": ""
+          },
+          {
+            "rating": "5/5",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Echo Aegis",
+              "Ice Age",
+              "Triple Cycle"
+            ],
+            "totem_elements": [
+              "Earth",
+              "Light"
+            ],
+            "titans": [
+              "Lumira and Apollo",
+              "Eden",
+              "Solaris",
+              "Verdoc and Phyto",
+              "Avalon"
+            ],
+            "game_ids": "4044,4023,4043,4024,4022",
+            "notes": "variant seen in CoW"
+          },
+          {
+            "rating": "4/5",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Echo Aegis"
+            ],
+            "totem_elements": [],
+            "titans": [
+              "Sylva",
+              "Eden",
+              "Verdoc and Phyto",
+              "Avalon",
+              "Angus"
+            ],
+            "game_ids": "4021,4023,4024,4022,4020",
+            "notes": ""
+          },
+          {
+            "rating": "4/5",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Echo Aegis"
+            ],
+            "totem_elements": [],
+            "titans": [
+              "Eden",
+              "Solaris",
+              "Verdoc and Phyto",
+              "Avalon",
+              "Angus"
+            ],
+            "game_ids": "4023,4043,4024,4022,4020",
+            "notes": ""
+          },
+          {
+            "rating": "3/5",
+            "fusion_skills": [
+              "Flame Dance",
+              "Triple Cycle",
+              "The Depths Whisper",
+              "Echo Aegis"
+            ],
+            "totem_elements": [
+              "Dark",
+              "Earth"
+            ],
+            "titans": [
+              "Tenebris",
+              "Eden",
+              "Verdoc and Phyto",
+              "Mort",
+              "Brustar"
+            ],
+            "game_ids": "4033,4023,4024,4032,4030",
+            "notes": ""
+          },
+          {
+            "rating": "3/5",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Echo Aegis",
+              "The Depths Whisper",
+              "Pulse of the Ancients"
+            ],
+            "totem_elements": [
+              "Earth",
+              "Water"
+            ],
+            "titans": [
+              "Hyperion",
+              "Eden",
+              "Verdoc and Phyto",
+              "Tidus and Gelo",
+              "Angus"
+            ],
+            "game_ids": "4003,4023,4024,4004,4020",
+            "notes": ""
+          },
+          {
+            "rating": "3/5",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Echo Aegis",
+              "The Depths Whisper",
+              "Triple Cycle"
+            ],
+            "totem_elements": [
+              "Earth",
+              "Fire"
+            ],
+            "titans": [
+              "Eden",
+              "Araji",
+              "Verdoc and Phyto",
+              "Asherona and Pyro",
+              "Angus"
+            ],
+            "game_ids": "4023,4013,4024,4014,4020",
+            "notes": ""
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "title": "Typical Light Teams",
+    "url": "https://hwdaily.win/light/teams",
+    "intro": [
+      "Here are the best element combos with light I know of, roughly ordered by preference, with their best fusion skills . In most cases variants exist.",
+      "Since their main advantage is obtained with just two titans to summon their totem, they are often used to support other elements - anyone pairs well with them.",
+      "Note that against other light teams you want your totem to trigger after theirs, so it may be a bad idea to use Rigel. But in other cases you need the totem early on to survive. It depends on what opponent you expect.",
+      "\u25f2 4023,4043,4024,4022,4040 '>\u29c9 5/5 \u25f2 4044,4023,4043,4024,4020 '>\u29c9 5/5 \u25f2 4044,4023,4043,4024,4022 '>\u29c9 variant for CoW defense 5/5 \u25f2 4033,4042,4043,4034,4030 '>\u29c9 great fusion combo, full auto 5/5 \u25f2 4012,4042,4013,4043,4010 '>\u29c9 great offense team, especially when played manually 5/5 \u25f2 4044,4003,4043,4004,4001 '>\u29c9 3/5 \u25f2 4033,4042,4043,4032,4030 '>\u29c9 good against fire+light 3/5 \u25f2 4033,4042,4043,4032,4040 '>\u29c9 also good against fire+light All of those teams are only viable if you have two good totems. If you only have a good light totem, light is not the best choice alas. I am not sure what to recommend then, maybe a team with Tidus and Nova , since Rigel will die early on."
+    ],
+    "tables": [
+      {
+        "section": "Teams",
+        "teams": [
+          {
+            "rating": "5/5",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Echo Aegis",
+              "Ice Age",
+              "Triple Cycle"
+            ],
+            "totem_elements": [
+              "Earth",
+              "Light"
+            ],
+            "titans": [
+              "Eden",
+              "Solaris",
+              "Verdoc and Phyto",
+              "Avalon",
+              "Rigel"
+            ],
+            "game_ids": "4023,4043,4024,4022,4040",
+            "notes": ""
+          },
+          {
+            "rating": "5/5",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Echo Aegis",
+              "Ice Age",
+              "Triple Cycle"
+            ],
+            "totem_elements": [
+              "Earth",
+              "Light"
+            ],
+            "titans": [
+              "Lumira and Apollo",
+              "Eden",
+              "Solaris",
+              "Verdoc and Phyto",
+              "Angus"
+            ],
+            "game_ids": "4044,4023,4043,4024,4020",
+            "notes": ""
+          },
+          {
+            "rating": "5/5",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Echo Aegis",
+              "Ice Age",
+              "Triple Cycle"
+            ],
+            "totem_elements": [
+              "Earth",
+              "Light"
+            ],
+            "titans": [
+              "Lumira and Apollo",
+              "Eden",
+              "Solaris",
+              "Verdoc and Phyto",
+              "Avalon"
+            ],
+            "game_ids": "4044,4023,4043,4024,4022",
+            "notes": "variant for CoW defense"
+          },
+          {
+            "rating": "5/5",
+            "fusion_skills": [
+              "Dark Matter",
+              "Primal Zeal",
+              "Ice Age",
+              "Pulse of the Ancients"
+            ],
+            "totem_elements": [
+              "Dark",
+              "Light"
+            ],
+            "titans": [
+              "Tenebris",
+              "Iyari",
+              "Solaris",
+              "Umbra and Caligo",
+              "Brustar"
+            ],
+            "game_ids": "4033,4042,4043,4034,4030",
+            "notes": "great fusion combo, full auto"
+          },
+          {
+            "rating": "5/5",
+            "fusion_skills": [
+              "Flame Dance",
+              "Primal Zeal",
+              "Last Flash",
+              "Call of Elements"
+            ],
+            "totem_elements": [
+              "Fire",
+              "Light"
+            ],
+            "titans": [
+              "Ignis",
+              "Iyari",
+              "Araji",
+              "Solaris",
+              "Moloch"
+            ],
+            "game_ids": "4012,4042,4013,4043,4010",
+            "notes": "great offense team, especially when played manually"
+          },
+          {
+            "rating": "5/5",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Triple Cycle",
+              "Last Flash",
+              "Pulse of the Ancients"
+            ],
+            "totem_elements": [
+              "Water",
+              "Light"
+            ],
+            "titans": [
+              "Lumira and Apollo",
+              "Hyperion",
+              "Solaris",
+              "Tidus and Gelo",
+              "Nova"
+            ],
+            "game_ids": "4044,4003,4043,4004,4001",
+            "notes": ""
+          },
+          {
+            "rating": "3/5",
+            "fusion_skills": [
+              "Flame Dance",
+              "Triple Cycle",
+              "Ice Age",
+              "Call of Elements"
+            ],
+            "totem_elements": [
+              "Dark",
+              "Light"
+            ],
+            "titans": [
+              "Tenebris",
+              "Iyari",
+              "Solaris",
+              "Mort",
+              "Brustar"
+            ],
+            "game_ids": "4033,4042,4043,4032,4030",
+            "notes": "good against fire+light"
+          },
+          {
+            "rating": "3/5",
+            "fusion_skills": [
+              "Ice Age",
+              "Call of Elements",
+              "Last Flash",
+              "Triple Cycle"
+            ],
+            "totem_elements": [
+              "Light",
+              "Dark"
+            ],
+            "titans": [
+              "Tenebris",
+              "Iyari",
+              "Solaris",
+              "Mort",
+              "Rigel"
+            ],
+            "game_ids": "4033,4042,4043,4032,4040",
+            "notes": "also good against fire+light"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "title": "Typical Dark Teams",
+    "url": "https://hwdaily.win/dark/teams",
+    "intro": [
+      "Here are the best element combos with dark I know of, roughly ordered by preference, with their best fusion skills . In most cases variants exist.",
+      "\u25f2 4033,4042,4043,4034,4030 '>\u29c9 great fusion combo, full auto 4/5 \u25f2 4033,4013,4014,4032,4030 '>\u29c9 good offense, sometimes used on moon gate 4/5 \u25f2 4033,4003,4004,4032,4030 '>\u29c9 sometimes used on moon gate 3/5 \u25f2 4033,4023,4024,4032,4030 '>\u29c9 sometimes used on moon gate 3/5 \u25f2 4033,4042,4043,4032,4030 '>\u29c9 good against fire+light 3/5 \u25f2 4033,4042,4043,4032,4040 '>\u29c9 also good against fire+light All of those teams are only viable if you have two good totems. If you only have a good dark totem, better heal your team with Tidus . Maybe also replace Keros with Araji or Eden ."
+    ],
+    "tables": [
+      {
+        "section": "Teams",
+        "teams": [
+          {
+            "rating": "5/5",
+            "fusion_skills": [
+              "Dark Matter",
+              "Primal Zeal",
+              "Ice Age",
+              "Pulse of the Ancients"
+            ],
+            "totem_elements": [
+              "Dark",
+              "Light"
+            ],
+            "titans": [
+              "Tenebris",
+              "Iyari",
+              "Solaris",
+              "Umbra and Caligo",
+              "Brustar"
+            ],
+            "game_ids": "4033,4042,4043,4034,4030",
+            "notes": "great fusion combo, full auto"
+          },
+          {
+            "rating": "4/5",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Pulse of the Ancients",
+              "Flame Dance",
+              "Triple Cycle"
+            ],
+            "totem_elements": [
+              "Dark",
+              "Fire"
+            ],
+            "titans": [
+              "Tenebris",
+              "Araji",
+              "Asherona and Pyro",
+              "Mort",
+              "Brustar"
+            ],
+            "game_ids": "4033,4013,4014,4032,4030",
+            "notes": "good offense, sometimes used on moon gate"
+          },
+          {
+            "rating": "4/5",
+            "fusion_skills": [
+              "Murmur of the Crags",
+              "Primal Zeal",
+              "Ice Age",
+              "Triple Cycle"
+            ],
+            "totem_elements": [
+              "Dark",
+              "Water"
+            ],
+            "titans": [
+              "Tenebris",
+              "Hyperion",
+              "Tidus and Gelo",
+              "Mort",
+              "Brustar"
+            ],
+            "game_ids": "4033,4003,4004,4032,4030",
+            "notes": "sometimes used on moon gate"
+          },
+          {
+            "rating": "3/5",
+            "fusion_skills": [
+              "Flame Dance",
+              "Triple Cycle",
+              "The Depths Whisper",
+              "Echo Aegis"
+            ],
+            "totem_elements": [
+              "Dark",
+              "Earth"
+            ],
+            "titans": [
+              "Tenebris",
+              "Eden",
+              "Verdoc and Phyto",
+              "Mort",
+              "Brustar"
+            ],
+            "game_ids": "4033,4023,4024,4032,4030",
+            "notes": "sometimes used on moon gate"
+          },
+          {
+            "rating": "3/5",
+            "fusion_skills": [
+              "Flame Dance",
+              "Triple Cycle",
+              "Ice Age",
+              "Call of Elements"
+            ],
+            "totem_elements": [
+              "Dark",
+              "Light"
+            ],
+            "titans": [
+              "Tenebris",
+              "Iyari",
+              "Solaris",
+              "Mort",
+              "Brustar"
+            ],
+            "game_ids": "4033,4042,4043,4032,4030",
+            "notes": "good against fire+light"
+          },
+          {
+            "rating": "3/5",
+            "fusion_skills": [
+              "Ice Age",
+              "Call of Elements",
+              "Last Flash",
+              "Triple Cycle"
+            ],
+            "totem_elements": [
+              "Light",
+              "Dark"
+            ],
+            "titans": [
+              "Tenebris",
+              "Iyari",
+              "Solaris",
+              "Mort",
+              "Rigel"
+            ],
+            "game_ids": "4033,4042,4043,4032,4040",
+            "notes": "also good against fire+light"
+          }
+        ]
+      }
+    ]
+  }
+]
