@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.34.40
+// @version      1.34.45
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.34.40';
+    const EXTENSION_VERSION = '1.34.44';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -4342,6 +4342,10 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
 
             async runTitanDemoFromCacheOrSim(defenseEntry, options = {}) {
                 return runTitanDemoFromCacheOrSim(this, defenseEntry, options);
+            },
+
+            fetchTitanCachedMaxCounters(titanIds, minWinRate) {
+                return fetchTitanCachedMaxCounters(titanIds, minWinRate);
             },
 
             /**
@@ -10209,7 +10213,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         }
 
         function findPrototypeMethod(obj, predicate) {
-            let proto = obj?.__class__?.prototype;
+            let proto = obj?.__class__?.prototype ?? obj;
             const seen = new Set();
             while (proto && !seen.has(proto)) {
                 seen.add(proto);
@@ -10221,6 +10225,101 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 proto = Object.getPrototypeOf(proto);
             }
             return null;
+        }
+
+        function findPrototypeMethodWithKey(obj, predicate) {
+            let proto = obj?.__class__?.prototype ?? obj;
+            const seen = new Set();
+            while (proto && !seen.has(proto)) {
+                seen.add(proto);
+                for (const key of Object.getOwnPropertyNames(proto)) {
+                    const fn = proto[key];
+                    if (typeof fn !== 'function') continue;
+                    if (predicate(key, fn)) return { key, fn, proto };
+                }
+                proto = Object.getPrototypeOf(proto);
+            }
+            return null;
+        }
+
+        /** TitanArenaBattleSequence end-command handler (was Cib; newer builds use ejb). */
+        function resolveToeFinishHandler(Sequence) {
+            const proto = Sequence?.prototype;
+            if (!proto) return null;
+            if (typeof proto.Cib === 'function') {
+                return { key: 'Cib', fn: proto.Cib, proto };
+            }
+            const match = findPrototypeMethodWithKey(proto, (_key, fn) => {
+                if (fn.length !== 1) return false;
+                const src = Function.prototype.toString.call(fn);
+                return src.includes('this.mth=') && src.includes('.YI()') && src.includes('.jai(');
+            });
+            return match ? { key: match.key, fn: match.fn, proto: match.proto } : null;
+        }
+
+        function invokeToeFinishHandler(sequence, command) {
+            const Sequence = findClass('game.mechanics.titan_arena.model.TitanArenaBattleSequence');
+            const handler = resolveToeFinishHandler(Sequence);
+            if (!handler?.fn || !sequence) return false;
+            handler.fn.call(sequence, command);
+            return true;
+        }
+
+        /** Apply five titan ids to a BattleTeam for live ToE (handles old/new HW minified builds). */
+        function applyTitansToBattleTeam(team, player, titans) {
+            const ids = (Array.isArray(titans) ? titans : [])
+                .map(Number)
+                .filter((id) => id >= TITAN_ID_MIN)
+                .slice(0, 5);
+            if (ids.length !== 5) {
+                throw new Error('ToE attack needs 5 titans');
+            }
+            const legacyApply = findPrototypeMethod(team, (_key, fn) => {
+                const src = Function.prototype.toString.call(fn);
+                return src.includes('this.tC') && src.includes('.Td.ib');
+            });
+            if (typeof legacyApply === 'function') {
+                legacyApply.call(team, player, ids);
+                return ids;
+            }
+            const applyCandidates = [];
+            let proto = team?.__class__?.prototype;
+            const seenProtos = new Set();
+            while (proto && !seenProtos.has(proto)) {
+                seenProtos.add(proto);
+                for (const key of Object.getOwnPropertyNames(proto)) {
+                    const fn = proto[key];
+                    if (typeof fn !== 'function' || fn.length !== 2) continue;
+                    const src = Function.prototype.toString.call(fn);
+                    if (!src.includes('this.yC.length=0') || !src.includes('"titan"==n')) continue;
+                    const usesIdObjects = src.includes('r.u(e,"id")') || src.includes('r.u(e,\n"id")');
+                    const usesUnitIdList = src.includes('b instanceof Array')
+                        && src.includes('I.oa.Jm(e).Eg()')
+                        && !usesIdObjects;
+                    if (usesUnitIdList) {
+                        applyCandidates.unshift({ fn, mode: 'ids' });
+                    } else if (usesIdObjects) {
+                        applyCandidates.push({ fn, mode: 'id-objects' });
+                    }
+                }
+                proto = Object.getPrototypeOf(proto);
+            }
+            const TeamCtor = team?.__class__;
+            for (const candidate of applyCandidates) {
+                const attemptTeam = typeof TeamCtor === 'function' ? new TeamCtor() : team;
+                const payload = candidate.mode === 'id-objects' ? ids.map((id) => ({ id })) : ids;
+                try {
+                    candidate.fn.call(attemptTeam, player, payload);
+                    const applied = teamUnitIds(attemptTeam);
+                    const ok = applied.length === 5 && applied.every((id, index) => id === ids[index]);
+                    if (!ok) continue;
+                    candidate.fn.call(team, player, payload);
+                    return ids;
+                } catch (error) {
+                    console.warn(`[${EXTENSION_NAME}] BattleTeam apply candidate failed:`, error?.message || error);
+                }
+            }
+            throw new Error('Could not apply the titan combo');
         }
 
         function findOpenTitanGatherMediator() {
@@ -10238,7 +10337,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
 
         function teamUnitIds(team) {
             const units = callSemantic(team, 'get_units');
-            const list = Array.isArray(units) ? units : (Array.isArray(team?.tC) ? team.tC : []);
+            const list = Array.isArray(units)
+                ? units
+                : (Array.isArray(team?.yC) ? team.yC : (Array.isArray(team?.tC) ? team.tC : []));
             return list.map((unit) => Number(typeof unit?.G === 'function' ? unit.G() : unit)).filter((id) => id >= TITAN_ID_MIN);
         }
 
@@ -10305,13 +10406,24 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         function installToeSequenceLink() {
             const Sequence = findClass('game.mechanics.titan_arena.model.TitanArenaBattleSequence');
             const proto = Sequence?.prototype;
-            if (!proto || proto.__ahToeSdn || typeof proto.sDn !== 'function') return;
-            const original = proto.sDn;
-            proto.sDn = function ahToeSdn(command) {
-                window.__ahToeLiveSequence = this;
-                return original.apply(this, arguments);
-            };
-            proto.__ahToeSdn = true;
+            if (!proto || proto.__ahToeSdn) return;
+            if (typeof proto.sDn === 'function') {
+                const original = proto.sDn;
+                proto.sDn = function ahToeSdn(command) {
+                    window.__ahToeLiveSequence = this;
+                    return original.apply(this, arguments);
+                };
+                proto.__ahToeSdn = true;
+                return;
+            }
+            if (typeof proto.start === 'function') {
+                const originalStart = proto.start;
+                proto.start = function ahToeStart() {
+                    window.__ahToeLiveSequence = this;
+                    return originalStart.apply(this, arguments);
+                };
+                proto.__ahToeSdn = true;
+            }
         }
 
         // Fkn attaches the finish callback after the end command returns. If that
@@ -10357,7 +10469,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                             if (sequence.__ahToeCibRan) return;
                             console.log(`[${EXTENSION_NAME}] ToE end finished before its callback, delivering it`);
                             try {
-                                sequence.Cib(finished);
+                                if (!invokeToeFinishHandler(sequence, finished)) {
+                                    console.warn(`[${EXTENSION_NAME}] ToE end delivery skipped — no finish handler`);
+                                }
                             } catch (error) {
                                 console.warn(`[${EXTENSION_NAME}] ToE end delivery failed:`, error);
                             }
@@ -10376,18 +10490,34 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         function installToeSafeSkip() {
             const Wave = findClass('game.battle.controller.thread.Battle');
             const proto = Wave?.prototype;
-            if (!proto || proto.__ahToeSafeSkip || typeof proto.EAe !== 'function') return;
-            const original = proto.EAe;
-            proto.EAe = function ahToeSafeEAe() {
-                const nd = this.mc?.nd;
-                if (!this.mc || !nd || !this.Psa || !this.wd) return;
-                if (!(Number(nd.time) > 0)) {
-                    try { nd.time = 1e-6; } catch (error) { /* view clock is not writable yet */ }
-                }
-                if (!(Number(nd.time) > 0)) return;
-                return original.apply(this, arguments);
-            };
-            proto.__ahToeSafeSkip = true;
+            if (!proto || proto.__ahToeSafeSkip) return;
+            if (typeof proto.EAe === 'function') {
+                const original = proto.EAe;
+                proto.EAe = function ahToeSafeEAe() {
+                    const nd = this.mc?.nd;
+                    if (!this.mc || !nd || !this.Psa || !this.wd) return;
+                    if (!(Number(nd.time) > 0)) {
+                        try { nd.time = 1e-6; } catch (error) { /* view clock is not writable yet */ }
+                    }
+                    if (!(Number(nd.time) > 0)) return;
+                    return original.apply(this, arguments);
+                };
+                proto.__ahToeSafeSkip = true;
+                return;
+            }
+            if (typeof proto.oBe === 'function') {
+                const original = proto.oBe;
+                proto.oBe = function ahToeSafeOBe() {
+                    const clock = this.mc?.pd || this.mc?.nd;
+                    if (!this.mc || !clock || !this.wd) return;
+                    if (!(Number(clock.time) > 0)) {
+                        try { clock.time = 1e-6; } catch (error) { /* clock not writable yet */ }
+                    }
+                    if (!(Number(clock.time) > 0)) return;
+                    return original.apply(this, arguments);
+                };
+                proto.__ahToeSafeSkip = true;
+            }
         }
 
         function installToeAutoSubmit() {
@@ -10442,6 +10572,42 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     return result;
                 };
                 proto.__ahToeAutoSubmit = true;
+            } else if (proto && !proto.__ahToeAutoSubmit && typeof proto.vQ === 'function') {
+                const originalVq = proto.vQ;
+                const BattleCls = findClass('game.battle.controller.thread.Battle');
+                proto.vQ = function ahToeAutoVq(arg) {
+                    if (window.AH_TOE_LIVE_BATTLE && arg && typeof arg === 'object') {
+                        arg.fCb = true;
+                    }
+                    const result = originalVq.apply(this, arguments);
+                    if (!window.AH_TOE_LIVE_BATTLE) return result;
+                    const thread = this;
+                    const drive = (attempt) => {
+                        if (thread.__ahToeFinished || attempt > 100) return;
+                        try {
+                            let battle = null;
+                            for (const value of Object.values(thread)) {
+                                if (value?.__class__ === BattleCls) {
+                                    battle = value;
+                                    break;
+                                }
+                            }
+                            if (battle && typeof battle.oBe === 'function') {
+                                battle.oBe();
+                            }
+                        } catch (error) {
+                            if (attempt === 0) {
+                                console.warn(`[${EXTENSION_NAME}] ToE auto skip failed:`, error);
+                            }
+                        }
+                        if (!thread.__ahToeFinished) {
+                            setTimeout(() => drive(attempt + 1), 250);
+                        }
+                    };
+                    setTimeout(() => drive(0), 100);
+                    return result;
+                };
+                proto.__ahToeAutoSubmit = true;
             }
             if (proto && !proto.__ahToeFinishMark && typeof proto.xBj === 'function') {
                 const originalXBj = proto.xBj;
@@ -10464,6 +10630,27 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     return result;
                 };
                 proto.__ahToeFinishMark = true;
+            } else if (proto && !proto.__ahToeFinishMark) {
+                const Battle = findClass('game.battle.controller.thread.Battle');
+                const finishHook = findPrototypeMethodWithKey(Battle?.prototype, (_k, fn) => {
+                    if (fn.length !== 0) return false;
+                    const src = Function.prototype.toString.call(fn);
+                    return src.includes('this.RF=!0') && src.includes('controller.stop');
+                });
+                if (finishHook) {
+                    const { key, fn: originalFinish, proto: battleProto } = finishHook;
+                    battleProto[key] = function ahToeBattleFinishMark() {
+                        const result = originalFinish.apply(this, arguments);
+                        if (window.AH_TOE_LIVE_BATTLE) {
+                            const thread = this.ly || this.thread || null;
+                            if (thread && typeof thread === 'object') {
+                                thread.__ahToeFinished = true;
+                            }
+                        }
+                        return result;
+                    };
+                    proto.__ahToeFinishMark = true;
+                }
             }
 
             const RoundEnd = findClass('game.mechanics.titan_arena.mediator.TitanArenaRoundEndPopupMediator');
@@ -10494,15 +10681,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             const team = typeof readTeam === 'function' ? readTeam.call(mediator) : null;
             const arena = mediator.player?.dl;
             if (!enemy || !team || !arena) throw new Error('ToE battle starter is not available on the open popup');
-            const applyTeam = findPrototypeMethod(
-                team,
-                (_key, fn) => {
-                    const src = Function.prototype.toString.call(fn);
-                    return src.includes('this.tC') && src.includes('.Td.ib');
-                }
-            );
-            if (typeof applyTeam !== 'function') throw new Error('Could not apply the selected titan combo');
-            applyTeam.call(team, mediator.player, titans);
+            applyTitansToBattleTeam(team, mediator.player, titans);
             const applied = teamUnitIds(team);
             if (applied.length !== 5 || applied.some((id, index) => id !== titans[index])) {
                 throw new Error(`Selected combo was not applied (${applied.join(', ')})`);
@@ -10641,25 +10820,42 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         function readToeBattleOutcome(command) {
             let submitted = null;
             try {
-                const battleResult = typeof command?.Bk === 'function' ? command.Bk() : null;
-                submitted = battleResult && typeof battleResult.ag === 'function' ? battleResult.ag() : null;
+                const battleResult = callSemantic(command, 'get_battleResult')
+                    ?? (typeof command?.Bk === 'function' ? command.Bk() : null);
+                if (battleResult && typeof battleResult.ag === 'function') {
+                    submitted = battleResult.ag();
+                } else if (battleResult && typeof battleResult === 'object') {
+                    submitted = battleResult;
+                }
+                if (!submitted && typeof command?.yk === 'function') {
+                    submitted = { win: !!command.yk() };
+                }
             } catch (error) {
                 console.warn(`[${EXTENSION_NAME}] ToE result read failed:`, error);
             }
-            const ok = typeof command?.OI === 'function' ? !!command.OI() : false;
+            const ok = typeof command?.YI === 'function'
+                ? !!command.YI()
+                : (typeof command?.OI === 'function' ? !!command.OI() : false);
+            const attackScoreEarned = typeof command?.Qwb === 'function'
+                ? command.Qwb()
+                : (typeof command?.hwb === 'function' ? command.hwb() : null);
+            const attackScore = typeof command?.WKe === 'function'
+                ? command.WKe()
+                : (typeof command?.kKe === 'function' ? command.kKe() : null);
             return {
                 ok,
                 win: submitted && typeof submitted.win === 'boolean' ? submitted.win : null,
                 stars: submitted?.stars ?? null,
-                attackScoreEarned: typeof command?.hwb === 'function' ? command.hwb() : null,
-                attackScore: typeof command?.kKe === 'function' ? command.kKe() : null,
+                attackScoreEarned,
+                attackScore,
             };
         }
 
         function runToeSequence(arena, startBattle, enemy, team) {
             const Sequence = findClass('game.mechanics.titan_arena.model.TitanArenaBattleSequence');
-            const original = Sequence?.prototype?.Cib;
-            if (typeof original !== 'function') {
+            const finishHandler = resolveToeFinishHandler(Sequence);
+            const canWatchEndResponse = !!window.HWHFuncs?.Events?.on;
+            if (!finishHandler && !canWatchEndResponse) {
                 return Promise.reject(new Error('ToE battle finish handler was not found'));
             }
             installToeLiveSendBypass();
@@ -10678,7 +10874,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     clearTimeout(timer);
                     toeEndSentHook = null;
                     toeEndResponseHook = null;
-                    Sequence.prototype.Cib = original;
+                    if (finishHandler?.proto && finishHandler.key) {
+                        finishHandler.proto[finishHandler.key] = finishHandler.fn;
+                    }
                     releaseLive();
                     fn(value);
                 };
@@ -10699,15 +10897,18 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     console.log(`[${EXTENSION_NAME}] ToE end accepted`, outcome);
                     finish(resolve, outcome);
                 };
-                Sequence.prototype.Cib = function ahToeCib(command) {
-                    this.__ahToeCibRan = true;
-                    const outcome = readToeBattleOutcome(command);
-                    try {
-                        return original.apply(this, arguments);
-                    } finally {
-                        finish(resolve, outcome);
-                    }
-                };
+                if (finishHandler?.proto && finishHandler.key) {
+                    const { proto, key, fn: originalFinish } = finishHandler;
+                    proto[key] = function ahToeFinishHook(command) {
+                        this.__ahToeCibRan = true;
+                        const outcome = readToeBattleOutcome(command);
+                        try {
+                            return originalFinish.apply(this, arguments);
+                        } finally {
+                            finish(resolve, outcome);
+                        }
+                    };
+                }
                 try {
                     const started = startBattle.call(arena, enemy, team);
                     if (started && typeof started.cc === 'function') {
@@ -10731,12 +10932,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             const Team = findClass('game.data.storage.battle.BattleTeam');
             if (typeof Team !== 'function') throw new Error('Battle team class was not found');
             const team = new Team();
-            const applyTeam = findPrototypeMethod(team, (_key, fn) => {
-                const src = Function.prototype.toString.call(fn);
-                return src.includes('this.tC') && src.includes('.Td.ib');
-            });
-            if (typeof applyTeam !== 'function') throw new Error('Could not apply the titan combo');
-            applyTeam.call(team, found.player, titans);
+            applyTitansToBattleTeam(team, found.player, titans);
             const applied = teamUnitIds(team);
             if (applied.length !== 5 || applied.some((id, index) => id !== titans[index])) {
                 throw new Error(`Selected combo was not applied (${applied.join(', ')})`);
@@ -10859,7 +11055,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
 
             let suggest = null;
             let suggestSource = null;
-            const cached = await fetchTitanCachedMaxCounters(defense.titans, minMaxWinRate);
+            const cached = typeof training.fetchTitanCachedMaxCounters === 'function'
+                ? await training.fetchTitanCachedMaxCounters(defense.titans, minMaxWinRate)
+                : [];
             const cachedRow = cached.find((row) => {
                 const ids = filterFiveTitans(row.titans);
                 return ids.length === 5 && titanSetKey(ids) !== titanSetKey(titans);
@@ -11019,20 +11217,48 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             panelController?.render();
             HWHFuncs.setProgress?.(`${EXTENSION_NAME}: ToE attack…`, true);
 
-            installToeAutoSubmit();
-            const command = startGameTitanArenaBattle(titans);
-            panelState.attacking = false;
-            panelState.status = 'done';
-            panelState.message = 'ToE battle started';
-            panelState.visible = false;
-            panelController?.render();
-            HWHFuncs.setProgress?.(`${EXTENSION_NAME}: ToE battle started`, false);
-            console.log(`[${EXTENSION_NAME}] ToE battle handed to the game`, {
-                rivalId: String(enemy.userId),
-                titans,
-                lineup,
-                command: command?.__class__?.j || null,
-            });
+            try {
+                installToeAutoSubmit();
+                const outcome = await attackTitanArenaLive({
+                    rivalId: String(enemy.userId),
+                    titans,
+                });
+                const scoreRaw = outcome?.attackScore ?? outcome?.attackScoreEarned;
+                const scoreText = Number.isFinite(Number(scoreRaw))
+                    ? String(scoreRaw)
+                    : (outcome?.ok ? 'done' : '?');
+                panelState.status = 'done';
+                panelState.message = `ToE live attack — score ${scoreText}`;
+                panelState.visible = false;
+                HWHFuncs.setProgress?.(`${EXTENSION_NAME}: ToE live attack — score ${scoreText}`, false);
+                console.log(`[${EXTENSION_NAME}] Counter Suggest ToE live attack`, {
+                    rivalId: String(enemy.userId),
+                    titans: outcome?.titans || titans,
+                    lineup: outcome?.lineup || lineup,
+                    ok: outcome?.ok,
+                    attackScore: outcome?.attackScore,
+                    attackScoreEarned: outcome?.attackScoreEarned,
+                });
+            } catch (error) {
+                if (findOpenTitanGatherMediator()) {
+                    const command = startGameTitanArenaBattle(titans);
+                    panelState.status = 'done';
+                    panelState.message = 'ToE battle started (popup)';
+                    panelState.visible = false;
+                    HWHFuncs.setProgress?.(`${EXTENSION_NAME}: ToE battle started`, false);
+                    console.log(`[${EXTENSION_NAME}] ToE battle handed to the game (popup fallback)`, {
+                        rivalId: String(enemy.userId),
+                        titans,
+                        lineup,
+                        command: command?.__class__?.j || null,
+                    });
+                    return;
+                }
+                throw error;
+            } finally {
+                panelState.attacking = false;
+                panelController?.render();
+            }
         }
 
         async function onSuggestClick(match, source) {

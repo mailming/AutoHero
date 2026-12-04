@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.94
+// @version      3.5.96
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -17,7 +17,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.94";
+    const EXTENSION_VERSION = "3.5.96";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -78,6 +78,35 @@
     let toeSettingsState = {};
     let isProviderActive = false;
     const DEFAULT_TOE_POWER_MAX_GAP = 25;
+    const TOE_AUTO_STARTUP_HOUR_BEGIN = 13;
+    const TOE_AUTO_STARTUP_HOUR_END = 17;
+
+    /** Page-load / scheduled Do All only; manual ToE (fire button) ignores this. */
+    function isToeAutoStartupWindow(now = new Date()) {
+        if (window.HWH_TOE_AUTO_STARTUP === true) {
+            return true;
+        }
+        if (window.HWH_TOE_AUTO_STARTUP === false) {
+            return false;
+        }
+        const day = now.getDay();
+        if (day < 1 || day > 5) {
+            return false;
+        }
+        const minutes = now.getHours() * 60 + now.getMinutes();
+        const start = TOE_AUTO_STARTUP_HOUR_BEGIN * 60;
+        const end = TOE_AUTO_STARTUP_HOUR_END * 60;
+        return minutes >= start && minutes < end;
+    }
+
+    function toeAutoStartupWindowLabel() {
+        return 'Mon–Fri 1pm–5pm (local)';
+    }
+
+    function getWeekdayName(dayOfWeek) {
+        return ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][dayOfWeek];
+    }
+
     let customOthersButton = null;
     let combinedButton = null;
     let cachedQuestData = null;
@@ -2721,7 +2750,17 @@
     // =========================================================================
     let autoBattleInitialized = false;
 
-    /** True when HWHAutoFixBattleExt AutoFix checkbox is on.
+    function isHwhAutoFixExtensionLoaded() {
+        return typeof window.HWHAutoFixBestOrWin === 'function';
+    }
+
+    function canSubmitSalvageProgress(battleData, progress) {
+        if (!hasUltReseed(battleData)) return true;
+        const wave = progress?.[0];
+        return !!(wave?.rs?.length && wave?.proof);
+    }
+
+    /** True when HWHAutoFixBattleExt AutoFix checkbox is on (on-send salvage in checkChangeSend).
      *  Must live at IIFE scope — Cosmic (executeEpicBrawl) runs outside initializeAutoBattle. */
     function isHwhAutoFixEnabled() {
         const HWHFuncs = window.HWHFuncs;
@@ -2776,7 +2815,169 @@
         } catch (_) { /* ignore */ }
     }
 
-    /** Local HWH FixBattle salvage (AutoFix ext needs live Scheduler logs Auto Daily never fills). */
+    let CosmicWinSalvageClass = null;
+
+    /** Built-in Cosmic salvage via HeroWarsHelper WinFixBattle — no HWHAutoFixBattleExt required. */
+    function getCosmicWinSalvageClass() {
+        const WinFixBattle = window.HWHClasses?.WinFixBattle;
+        if (typeof WinFixBattle !== 'function') {
+            return null;
+        }
+        if (CosmicWinSalvageClass) {
+            return CosmicWinSalvageClass;
+        }
+
+        class CosmicWinSalvage extends WinFixBattle {
+            constructor(battle) {
+                super(battle, true);
+                if (this.battle) {
+                    this.battle.progress = [{ attackers: { input: ['auto', 0, 0, 'auto', 0, 0] } }];
+                }
+                this._ultReseed = false;
+                this._reseedSession = null;
+                this._uninstallReseedCapture = null;
+            }
+
+            async runCosmicBattleCalc() {
+                const CalcFn = window.Calc;
+                if (typeof CalcFn !== 'function') {
+                    throw new Error('Calc unavailable');
+                }
+                const timeoutMs = this._ultReseed ? 120000 : 90000;
+                const calcPromise = CalcFn(this.battle);
+                let raw = await Promise.race([
+                    calcPromise,
+                    new Promise((_, reject) => {
+                        setTimeout(() => reject(new Error('Calc timeout')), timeoutMs);
+                    }),
+                ]);
+                if (this._ultReseed) {
+                    raw = attachUltReseedToProgress(this.battle, raw, this._reseedSession, { requireReseedProof: false });
+                }
+                return raw;
+            }
+
+            async start(endTime = Date.now() + 6e4, maxCount = 100) {
+                this.endTime = endTime;
+                this.maxCount = maxCount;
+                this.init();
+                this._ultReseed = hasUltReseed(this.battle);
+                if (this._ultReseed) {
+                    this._reseedSession = createBattleSeedCaptureSession();
+                    this._uninstallReseedCapture = installBattleSeedCapture(this._reseedSession);
+                    this.isGetTimer = false;
+                    console.log('[Cosmic Battle] ultReseed — built-in salvage with battleSeed_next capture');
+                }
+                return await new Promise((resolve) => {
+                    this.resolve = resolve;
+                    this.count = 0;
+                    this.loop();
+                });
+            }
+
+            async loop() {
+                const start = Date.now();
+                if (this.isEndLoop()) {
+                    this.endFix();
+                    return;
+                }
+                this.count++;
+                try {
+                    this.lastResult = await this.runCosmicBattleCalc();
+                } catch (e) {
+                    this.updateProgressTimer(this.index++);
+                    this.timeout(this.loop.bind(this), 0);
+                    return;
+                }
+                const { progress, result } = this.lastResult;
+                this.lastBattleResult = result;
+                this.lastBattleProgress = progress;
+                this.setAvgTime(start);
+                this.checkResult();
+                this.showResult();
+                this.updateProgressTimer();
+                this.timeout(this.loop.bind(this), 0);
+            }
+
+            endFix() {
+                try {
+                    if (this._ultReseed && this.bestResult?.progress?.[0]) {
+                        const shaped = shapeToeLiveProgressWave(
+                            this.bestResult.progress[0],
+                            this.battle,
+                            this._reseedSession,
+                        );
+                        this.bestResult.progress = [
+                            shaped,
+                            ...this.bestResult.progress.slice(1).map((w) => structuredClone(w)),
+                        ];
+                    }
+                } catch (shapeErr) {
+                    console.warn('[Cosmic Battle] Failed to shape ult-reseed salvage progress', shapeErr);
+                }
+                try {
+                    this._uninstallReseedCapture?.();
+                } catch (_) { /* ignore */ }
+                this._uninstallReseedCapture = null;
+                super.endFix();
+            }
+
+            showResult() {
+                const secsLeft = Math.max(0, ((this.endTime || Date.now()) - Date.now()) / 1000).toFixed(0);
+                const msg = `Cosmic salvage ${this.count}/${this.maxCount} — ${secsLeft}s left`;
+                window.HWHFuncs?.setProgress?.(msg, true);
+            }
+        }
+
+        CosmicWinSalvageClass = CosmicWinSalvage;
+        return CosmicWinSalvageClass;
+    }
+
+    async function salvageCosmicBattleLoss(battleData, options = {}) {
+        const {
+            label = 'Cosmic Battle',
+            durationMs = 120000,
+            maxCount = 500,
+        } = options;
+        if (!battleData) return null;
+
+        const SalvageClass = getCosmicWinSalvageClass();
+        if (!SalvageClass) {
+            console.warn(`[${label}] HeroWarsHelper WinFixBattle unavailable — install/load HeroWarsHelper first`);
+            return null;
+        }
+
+        const clone = structuredClone(battleData);
+        const endTime = Math.max(Date.now() + Math.min(durationMs, 180000), Date.now() + 30000);
+        clone.endTime = endTime;
+        window.HWHFuncs?.setProgress?.(`${label}: searching for a win…`, true);
+        console.log(`[${label}] Built-in Cosmic salvage (WinFixBattle, no AutoFix extension)`);
+
+        try {
+            const bFix = new SalvageClass(clone);
+            const fixed = await bFix.start(endTime, maxCount);
+            if (!fixed?.result?.win || !fixed.progress) return null;
+            if (!canSubmitSalvageProgress(battleData, fixed.progress)) {
+                console.warn(`[${label}] Salvage found win but ult-reseed rs/proof missing — not submitting`);
+                return null;
+            }
+            console.log(`[${label}] Salvage found a win`);
+            return {
+                win: true,
+                result: fixed.result,
+                progress: fixed.progress,
+                value: fixed.value,
+                salvaged: true,
+            };
+        } catch (err) {
+            console.warn(`[${label}] Cosmic salvage failed:`, err);
+            return null;
+        } finally {
+            dismissBlockingUi(`${label} salvage`);
+        }
+    }
+
+    /** Local HWH FixBattle salvage (requires HWHAutoFixBattleExt for PvP modes other than Cosmic). */
     async function salvageWithHwhFixBattle(battleData, options = {}) {
         const {
             mode = 'pvp', // 'pvp' | 'boss'
@@ -2822,7 +3023,7 @@
             if (!fixed.result?.win || !fixed.progress) return null;
             const canPatch = typeof window.HWHAutoFixCanPatchEndBattle === 'function'
                 ? window.HWHAutoFixCanPatchEndBattle(battleData, fixed.progress)
-                : true;
+                : canSubmitSalvageProgress(battleData, fixed.progress);
             if (!canPatch) {
                 console.warn(`[${label}] AutoFix found win but ult-reseed rs/proof missing — not submitting salvage`);
                 return null;
@@ -3114,9 +3315,6 @@
             FRIDAY: 5,
             SATURDAY: 6
         },
-        /** Local-time auto ToE window: Mon–Fri from 1:00pm until (not including) 5:00pm. */
-        TOE_AUTO_STARTUP_HOUR_BEGIN: 13,
-        TOE_AUTO_STARTUP_HOUR_END: 17
     };
 
     const Utils = {
@@ -3129,27 +3327,9 @@
             return day >= CONSTANTS.DAYS.MONDAY && day <= CONSTANTS.DAYS.SATURDAY;
         },
 
-        /** Page-load / scheduled Do All only; manual ToE (fire button) ignores this. */
-        isToeAutoStartupWindow: function(now = new Date()) {
-            if (window.HWH_TOE_AUTO_STARTUP === true) {
-                return true;
-            }
-            if (window.HWH_TOE_AUTO_STARTUP === false) {
-                return false;
-            }
-            const day = now.getDay();
-            if (day < CONSTANTS.DAYS.MONDAY || day > CONSTANTS.DAYS.FRIDAY) {
-                return false;
-            }
-            const minutes = now.getHours() * 60 + now.getMinutes();
-            const start = CONSTANTS.TOE_AUTO_STARTUP_HOUR_BEGIN * 60;
-            const end = CONSTANTS.TOE_AUTO_STARTUP_HOUR_END * 60;
-            return minutes >= start && minutes < end;
-        },
+        isToeAutoStartupWindow,
 
-        toeAutoStartupWindowLabel: function() {
-            return 'Mon–Fri 1pm–5pm (local)';
-        },
+        toeAutoStartupWindowLabel,
 
         isRaidBossDay: function() {
             const day = this.getDayOfWeek();
@@ -9033,14 +9213,18 @@
             return { ok: false, reason: 'no_calc' };
         }
 
-        const useAutoFix = isHwhAutoFixEnabled();
-        if (useAutoFix) {
-            console.log('[Cosmic Battle] HWH AutoFix on — losses on epicBrawl_endBattle will be salvaged');
+        const useBuiltinCosmicSalvage = typeof window.HWHClasses?.WinFixBattle === 'function';
+        const useOnSendAutoFix = isHwhAutoFixExtensionLoaded() && isHwhAutoFixEnabled();
+        if (useBuiltinCosmicSalvage) {
+            console.log(
+                '[Cosmic Battle] built-in win salvage (HeroWarsHelper WinFixBattle)'
+                + (useOnSendAutoFix ? ' + AutoFix extension checkbox on-send hook' : '')
+            );
         }
 
         setProgress(
-            useAutoFix
-                ? `Cosmic Battle (${resolved.kind}): ${attempts} attempt(s), AutoFix...`
+            useBuiltinCosmicSalvage
+                ? `Cosmic Battle (${resolved.kind}): ${attempts} attempt(s), salvage...`
                 : `Cosmic Battle (${resolved.kind}): ${attempts} attempt(s)...`,
             true
         );
@@ -9109,9 +9293,8 @@
             progress = alignEpicBrawlProgressSeed(battle, progress);
             let calcWin = !!result.win;
 
-            if (useAutoFix && !calcWin) {
-                const salvaged = await salvageWithHwhFixBattle(battle, {
-                    mode: 'pvp',
+            if (useBuiltinCosmicSalvage && !calcWin) {
+                const salvaged = await salvageCosmicBattleLoss(battle, {
                     label: `Cosmic Battle (${resolved.kind})`,
                     durationMs: 120000,
                     maxCount: 500,
@@ -9123,10 +9306,10 @@
                 }
             }
 
-            // When AutoFix is on, send endBattle alone (clearer progress; avoid batching with streak).
+            // Checkbox on: send endBattle alone so HWHAutoFixBattleExt can still hook checkChangeSend on a loss.
             let endBattle;
             let winStreak;
-            if (useAutoFix) {
+            if (useOnSendAutoFix) {
                 endBattle = await Caller.send({
                     name: 'epicBrawl_endBattle',
                     args: { progress, result },
@@ -9170,7 +9353,15 @@
             `Cosmic Battle done (${resolved.kind}): ${wins}/${attempts} wins, ${coins} coins`,
             true
         );
-        return { ok: true, wins, attempts, coins, kind: resolved.kind, autoFix: useAutoFix };
+        return {
+            ok: true,
+            wins,
+            attempts,
+            coins,
+            kind: resolved.kind,
+            builtinSalvage: useBuiltinCosmicSalvage,
+            onSendAutoFix: useOnSendAutoFix,
+        };
     }
 
     function getDefaultOthersSettingsState() {
@@ -9907,13 +10098,13 @@
                 return;
             }
         }
-        if (task.id === 'abToE' && fromAutoRun && !Utils.isToeAutoStartupWindow()) {
+        if (task.id === 'abToE' && fromAutoRun && !isToeAutoStartupWindow()) {
             const now = new Date();
-            const dayName = Utils.getDayName(now.getDay());
+            const dayName = getWeekdayName(now.getDay());
             const time = now.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
-            const label = Utils.toeAutoStartupWindowLabel();
+            const label = toeAutoStartupWindowLabel();
             HWHFuncs.setProgress(`ToE: auto-run only ${label} (now ${dayName} ${time})`, true);
-            Utils.log('log', `[Auto Daily] ToE auto-run skipped — outside ${label}`);
+            console.log(`[Auto Daily] ToE auto-run skipped — outside ${label}`);
             return;
         }
         try {

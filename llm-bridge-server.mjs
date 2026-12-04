@@ -141,7 +141,56 @@ function serveCachedIcon(req, res, url) {
     return true;
 }
 
-/** Tampermonkey dev: GET /scripts/<name>.user.js from repo root (no cache). */
+function listRepoUserscripts() {
+    return fs.readdirSync(REPO_ROOT)
+        .filter((name) => name.endsWith('.user.js'))
+        .sort((a, b) => a.localeCompare(b));
+}
+
+/** Tampermonkey dev: GET /scripts index; GET /scripts/<name>.user.js from repo root (no cache). */
+function serveUserscriptIndex(req, res, url) {
+    if (req.method !== 'GET' || (url.pathname !== '/scripts' && url.pathname !== '/scripts/')) {
+        return false;
+    }
+
+    const files = listRepoUserscripts();
+    const rows = files.map((name) => {
+        const href = `/scripts/${encodeURIComponent(name)}`;
+        const safe = name.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+        return `<tr><td><a href="${href}">${safe}</a></td><td><code>${href}</code></td></tr>`;
+    }).join('\n');
+
+    const html = `<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8"><title>AutoHero userscripts</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:1.5rem;max-width:960px}
+code{font-size:0.85em;word-break:break-all}
+table{border-collapse:collapse;width:100%;margin-top:1rem}
+th,td{border:1px solid #ccc;padding:0.4rem 0.6rem;text-align:left;vertical-align:top}
+th{background:#f4f4f4}
+</style>
+</head><body>
+<h1>Local userscripts</h1>
+<p>Served from repo root with <code>Cache-Control: no-store</code>. Use these URLs in Tampermonkey <code>@updateURL</code> / <code>@downloadURL</code> while developing.</p>
+<p>${files.length} script(s) · bridge <a href="/health">/health</a> · <a href="/training">training</a></p>
+<table>
+<thead><tr><th>File</th><th>URL path</th></tr></thead>
+<tbody>
+${rows || '<tr><td colspan="2">No <code>.user.js</code> files in repo root.</td></tr>'}
+</tbody>
+</table>
+</body></html>`;
+
+    res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+    });
+    res.end(html);
+    return true;
+}
+
 function serveUserscript(req, res, url) {
     if (req.method !== 'GET' || !url.pathname.startsWith('/scripts/')) {
         return false;
@@ -191,6 +240,10 @@ const server = http.createServer(async (req, res) => {
         const url = new URL(req.url, `http://${HOST}`);
 
         if (serveCachedIcon(req, res, url)) {
+            return;
+        }
+
+        if (serveUserscriptIndex(req, res, url)) {
             return;
         }
 
@@ -879,7 +932,7 @@ async function startServer() {
 
     server.listen(PORT, HOST, () => {
         console.log(`LLM bridge listening on http://${HOST}:${PORT}`);
-        console.log('Userscripts (Tampermonkey): GET /scripts/<file>.user.js (repo root, no-cache)');
+        console.log(`Userscripts (Tampermonkey): GET /scripts (index), GET /scripts/<file>.user.js (repo root, no-cache)`);
         console.log('Arena training: GET /training, /training/view, /training/titan-view (HTML), /training/titan-results (JSON), POST /training/titan/save, /training/simlab-view, /training/meta-view, /training/results, /training/counters');
         console.log('Waiting for Hero Wars tab (LLM Controller) to poll /poll ...');
     });
