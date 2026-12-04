@@ -1,22 +1,22 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.34.46
+// @version      1.34.47
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
 // @match        https://apps-1701433570146040.apps.fbsbx.com/*
 // @grant        none
 // @run-at       document-end
-// @downloadURL https://github.com/mailming/AutoHero/raw/refs/heads/develop/Arena%20Training%20HwH%20Ext.user.js
-// @updateURL https://github.com/mailming/AutoHero/raw/refs/heads/develop/Arena%20Training%20HwH%20Ext.user.js
+// @downloadURL http://127.0.0.1:9876/scripts/Arena%20Training%20HwH%20Ext.user.js
+// @updateURL    http://127.0.0.1:9876/scripts/Arena%20Training%20HwH%20Ext.user.js
 // ==/UserScript==
 
 (function() {
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.34.46';
+    const EXTENSION_VERSION = '1.34.47';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -106,9 +106,10 @@
 
     /** True while Auto Daily / AutoBattle / dungeon should outrank arena training. */
     function isHigherPriorityBusy() {
+        // Do not block on HWH_AUTO_DAILY_RUNNING alone — Do All can sit idle between tasks while
+        // manual Arena / Counter Suggest ToE should still work when AutoBattle is not active.
         return !!(
-            window.HWH_AUTO_DAILY_RUNNING
-            || window.HWH_AUTOBATTLE_RUNNING
+            window.HWH_AUTOBATTLE_RUNNING
             || window.HWH_DUNGEON_RUNNING
             || window.HWH_DUNGEON_BATTLE_OPEN
         );
@@ -116,7 +117,6 @@
 
     function describeHigherPriorityBusy() {
         const parts = [];
-        if (window.HWH_AUTO_DAILY_RUNNING) parts.push('Auto Daily');
         if (window.HWH_AUTOBATTLE_RUNNING) parts.push('AutoBattle');
         if (window.HWH_DUNGEON_RUNNING || window.HWH_DUNGEON_BATTLE_OPEN) parts.push('Dungeon');
         return parts.join(' + ') || 'higher-priority work';

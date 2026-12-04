@@ -174,6 +174,8 @@ th{background:#f4f4f4}
 <h1>Local userscripts</h1>
 <p>Served from repo root with <code>Cache-Control: no-store</code>. Use these URLs in Tampermonkey <code>@updateURL</code> / <code>@downloadURL</code> while developing.</p>
 <p>${files.length} script(s) · bridge <a href="/health">/health</a> · <a href="/training">training</a></p>
+<p><strong>Dev update:</strong> click a script link below → Tampermonkey shows <em>Install</em>/<em>Update</em> on the extension icon → confirm → hard-refresh Hero Wars.</p>
+<p>Quick: <a href="/scripts/HeroWarsHelper%20-%20Auto%20Daily%20Extension.user.js">Auto Daily</a> · <a href="/scripts/Arena%20Training%20HwH%20Ext.user.js">Arena Training</a></p>
 <table>
 <thead><tr><th>File</th><th>URL path</th></tr></thead>
 <tbody>

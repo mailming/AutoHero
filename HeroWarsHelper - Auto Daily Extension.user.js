@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.97
+// @version      3.5.100
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -17,7 +17,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.97";
+    const EXTENSION_VERSION = "3.5.98";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -117,15 +117,91 @@
         window.HWH_DUNGEON_BATTLE_OPEN = !!isOpen;
     }
 
-    async function waitForAutoBattleIdle(maxWaitMs = 45 * 60 * 1000) {
+    let autoBattleRunCount = 0;
+
+    function setIsCancalBattle(value) {
+        if (window.setIsCancalBattle && typeof window.setIsCancalBattle === 'function') {
+            window.setIsCancalBattle(value);
+        }
+    }
+
+    function reconcileAutoBattleFlags() {
+        if (autoBattleRunCount <= 0 && window.HWH_AUTOBATTLE_RUNNING) {
+            console.warn('[Auto Daily] Cleared stale HWH_AUTOBATTLE_RUNNING (run counter was 0)');
+            window.HWH_AUTOBATTLE_RUNNING = false;
+        }
+        if (autoBattleRunCount <= 0 && !autoRunInProgress && window.HWH_AUTO_DAILY_RUNNING) {
+            window.HWH_AUTO_DAILY_RUNNING = false;
+        }
+    }
+
+    function forceReleaseAutoBattleLock(reason = 'manual') {
+        autoBattleRunCount = 0;
+        window.HWH_AUTOBATTLE_RUNNING = false;
+        if (!autoRunInProgress) {
+            window.HWH_AUTO_DAILY_RUNNING = false;
+        }
+        setIsCancalBattle(true);
+        dismissBlockingUi?.(`forceReleaseAutoBattleLock:${reason}`);
+        console.warn('[Auto Daily] Force-released AutoBattle lock:', reason);
+    }
+
+    window.HWH_forceReleaseAutoBattleLock = forceReleaseAutoBattleLock;
+    window.HWH_reconcileAutoBattleFlags = reconcileAutoBattleFlags;
+
+    async function waitForAutoBattleIdle(maxWaitMs = 60 * 1000, progressLabel = 'Auto Daily') {
+        reconcileAutoBattleFlags();
+        if (!window.HWH_AUTOBATTLE_RUNNING) {
+            return true;
+        }
         const start = Date.now();
         while (window.HWH_AUTOBATTLE_RUNNING && Date.now() - start < maxWaitMs) {
+            reconcileAutoBattleFlags();
+            if (!window.HWH_AUTOBATTLE_RUNNING) {
+                break;
+            }
             if (window.HWHFuncs?.setProgress) {
-                window.HWHFuncs.setProgress('Dungeon: waiting for AutoBattle to finish...', true);
+                window.HWHFuncs.setProgress(
+                    `${progressLabel}: waiting for AutoBattle to finish...`,
+                    true
+                );
             }
             await sleep(1000);
         }
+        if (window.HWH_AUTOBATTLE_RUNNING && Date.now() - start >= maxWaitMs) {
+            console.warn('[Auto Daily] AutoBattle wait timed out — releasing lock so other tasks can run');
+            forceReleaseAutoBattleLock('waitForAutoBattleIdle timeout');
+        }
+        reconcileAutoBattleFlags();
         return !window.HWH_AUTOBATTLE_RUNNING;
+    }
+
+    /** Execute* classes call resolve/reject from async start(); must forward rejections. */
+    function runAutoExecuteClass(Executor, ...startArgs) {
+        const taskTimeoutMs = Number(window.HWH_AUTOBATTLE_EXECUTE_TIMEOUT_MS) > 0
+            ? Number(window.HWH_AUTOBATTLE_EXECUTE_TIMEOUT_MS)
+            : 20 * 60 * 1000;
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            const finish = (fn, value) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                fn(value);
+            };
+            const timer = setTimeout(() => {
+                finish(reject, new Error(`AutoBattle executor timed out after ${taskTimeoutMs}ms`));
+            }, taskTimeoutMs);
+            try {
+                const instance = new Executor(
+                    (value) => finish(resolve, value),
+                    (error) => finish(reject, error)
+                );
+                Promise.resolve(instance.start(...startArgs)).catch((error) => finish(reject, error));
+            } catch (error) {
+                finish(reject, error);
+            }
+        });
     }
 
     // --- DUNGEON TITAN HEALTH SETTINGS ---
@@ -2145,7 +2221,7 @@
         }
 
         this.start = async function (titanit) {
-            await waitForAutoBattleIdle();
+            await waitForAutoBattleIdle(60 * 1000, 'Dungeon');
             if (window.HWH_AUTOBATTLE_RUNNING) {
                 lastError = 'AutoBattle still running — dungeon aborted to avoid API conflict';
                 endDungeon(lastError);
@@ -2296,7 +2372,7 @@
 
         installDefaultDungeonAlgorithm({ quiet: true });
 
-        await waitForAutoBattleIdle();
+        await waitForAutoBattleIdle(60 * 1000, 'Dungeon');
         if (window.HWH_AUTOBATTLE_RUNNING) {
             console.warn('[Dungeon] AutoBattle still running — aborting dungeon start');
             HWHFuncs.setProgress('Dungeon: AutoBattle still running', true);
@@ -3196,12 +3272,6 @@
             return window.getUserInfo();
         }
         return {};
-    }
-
-    function setIsCancalBattle(value) {
-        if (window.setIsCancalBattle && typeof window.setIsCancalBattle === 'function') {
-            window.setIsCancalBattle(value);
-        }
     }
 
     function setProgress(text, hide) {
@@ -8744,10 +8814,7 @@
     async function runArena() {
         try {
             HWHFuncs.setProgress('AutoBattle: Running Arena...');
-            await new Promise((resolve, reject) => {
-                const arena = new executeArena(resolve, reject);
-                arena.start('arena');
-            });
+            await runAutoExecuteClass(executeArena, 'arena');
             HWHFuncs.setProgress('AutoBattle: Arena complete!', true);
         } catch (error) {
             console.error('Arena error:', error);
@@ -8758,10 +8825,7 @@
     async function runGrandArena() {
         try {
             HWHFuncs.setProgress('AutoBattle: Running Grand Arena...');
-            await new Promise((resolve, reject) => {
-                const grandArena = new executeArena(resolve, reject);
-                grandArena.start('grand');
-            });
+            await runAutoExecuteClass(executeArena, 'grand');
             HWHFuncs.setProgress('AutoBattle: Grand Arena complete!', true);
         } catch (error) {
             console.error('Grand Arena error:', error);
@@ -8772,10 +8836,7 @@
     async function runGuildWar() {
         try {
             HWHFuncs.setProgress('AutoBattle: Running Guild War...');
-            await new Promise((resolve, reject) => {
-                const guildWar = new executeGuildWar(resolve, reject);
-                guildWar.start();
-            });
+            await runAutoExecuteClass(executeGuildWar);
             HWHFuncs.setProgress('AutoBattle: Guild War complete!', true);
         } catch (error) {
             console.error('Guild War error:', error);
@@ -8787,10 +8848,7 @@
     async function runRaidNodes() {
         try {
             HWHFuncs.setProgress('AutoBattle: Running Raid Nodes...');
-            await new Promise((resolve, reject) => {
-                const raidNodes = new executeRaidNodes(resolve, reject);
-                raidNodes.start();
-            });
+            await runAutoExecuteClass(executeRaidNodes);
             HWHFuncs.setProgress('AutoBattle: Raid Nodes complete!', true);
         } catch (error) {
             console.error('Raid Nodes error:', error);
@@ -8803,10 +8861,7 @@
             if (Utils.isTitanArenaDay()) {
                 HWHFuncs.setProgress('AutoBattle: Running Titan Arena (ToE)...');
                 // Local executeTitanArena (elemental switch when stuck) is registered on HWHClasses above.
-                await new Promise((resolve, reject) => {
-                    const titanArena = new executeTitanArena(resolve, reject);
-                    titanArena.start();
-                });
+                await runAutoExecuteClass(executeTitanArena);
                 HWHFuncs.setProgress('AutoBattle: Titan Arena (ToE) complete!', true);
             } else {
                 const dayName = Utils.getDayName(Utils.getDayOfWeek());
@@ -8823,10 +8878,7 @@
         try {
             if (Utils.isRaidBossDay()) {
                 HWHFuncs.setProgress('AutoBattle: Running Raid Boss...');
-                await new Promise((resolve, reject) => {
-                    const raidBoss = new executeRaidBoss(resolve, reject);
-                    raidBoss.start();
-                });
+                await runAutoExecuteClass(executeRaidBoss);
                 HWHFuncs.setProgress('AutoBattle: Raid Boss complete!', true);
             } else {
                 const dayName = Utils.getDayName(Utils.getDayOfWeek());
@@ -8842,10 +8894,7 @@
     async function runCrossClanWar() {
         try {
             HWHFuncs.setProgress('AutoBattle: Running Cross Clan War...');
-            await new Promise((resolve, reject) => {
-                const crossClanWar = new executeCrossClanWar(resolve, reject);
-                crossClanWar.start();
-            });
+            await runAutoExecuteClass(executeCrossClanWar);
             HWHFuncs.setProgress('AutoBattle: Cross Clan War complete!', true);
         } catch (error) {
             console.error('Cross Clan War error:', error);
@@ -8881,20 +8930,16 @@
         }
     }
 
-    let autoBattleRunCount = 0;
-
     async function withAutoBattleFlag(runner) {
         ensureAutoBattleReady();
         autoBattleRunCount++;
         window.HWH_AUTOBATTLE_RUNNING = true;
         window.HWH_AUTO_DAILY_RUNNING = true;
         setIsCancalBattle(false);
-        try {
-            await runner();
-        } catch (error) {
-            dismissBlockingUi('autobattle task error');
-            throw error;
-        } finally {
+        let released = false;
+        const release = () => {
+            if (released) return;
+            released = true;
             setIsCancalBattle(true);
             dismissBlockingUi('autobattle task end');
             autoBattleRunCount = Math.max(0, autoBattleRunCount - 1);
@@ -8904,6 +8949,23 @@
             if (!autoRunInProgress && autoBattleRunCount === 0) {
                 window.HWH_AUTO_DAILY_RUNNING = false;
             }
+            reconcileAutoBattleFlags();
+        };
+        const taskTimeoutMs = Number(window.HWH_AUTOBATTLE_TASK_TIMEOUT_MS) > 0
+            ? Number(window.HWH_AUTOBATTLE_TASK_TIMEOUT_MS)
+            : 25 * 60 * 1000;
+        const timeout = setTimeout(() => {
+            console.error('[Auto Daily] AutoBattle task timed out — releasing lock');
+            release();
+        }, taskTimeoutMs);
+        try {
+            await runner();
+        } catch (error) {
+            dismissBlockingUi('autobattle task error');
+            throw error;
+        } finally {
+            clearTimeout(timeout);
+            release();
         }
     }
 
@@ -10117,9 +10179,15 @@
         const { HWHFuncs, Send, HWHClasses } = window;
         const fromAutoRun = !!options.fromAutoRun;
         const isDungeonTask = task.id === 'testDungeon' || task.id === '10022';
+        reconcileAutoBattleFlags();
         if (!fromAutoRun && autoRunInProgress) {
-            HWHFuncs.setProgress(`${task.label}: skipped (auto-run in progress)`, true);
-            return;
+            reconcileAutoBattleFlags();
+            const allowManualToe = task.id === 'abToE' && !window.HWH_AUTOBATTLE_RUNNING;
+            if (!allowManualToe) {
+                HWHFuncs.setProgress(`${task.label}: skipped (Do All in progress)`, true);
+                return;
+            }
+            console.log('[Auto Daily] Manual ToE while Do All is idle (no AutoBattle lock)');
         }
         if (!isDungeonTask && (dungeonRunning || window.HWH_DUNGEON_RUNNING || window.HWH_DUNGEON_BATTLE_OPEN)) {
             HWHFuncs.setProgress(`${task.label}: skipped (dungeon running)`, true);
@@ -10314,7 +10382,7 @@
                     }
                     const isDungeonTask = task.id === 'testDungeon' || task.id === '10022';
                     if (isDungeonTask && window.HWH_AUTOBATTLE_RUNNING) {
-                        await waitForAutoBattleIdle();
+                        await waitForAutoBattleIdle(60 * 1000, 'Auto Daily');
                     }
                     try {
                         await executeSingleTask(task, { fromAutoRun: true });
@@ -10333,7 +10401,9 @@
             } finally {
                 dismissBlockingUi('auto-run end');
                 autoRunInProgress = false;
-                if (!window.HWH_AUTOBATTLE_RUNNING) {
+                reconcileAutoBattleFlags();
+                if (autoBattleRunCount === 0) {
+                    window.HWH_AUTOBATTLE_RUNNING = false;
                     window.HWH_AUTO_DAILY_RUNNING = false;
                 }
             }
