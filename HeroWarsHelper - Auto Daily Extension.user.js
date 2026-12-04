@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.96
+// @version      3.5.97
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -17,7 +17,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.96";
+    const EXTENSION_VERSION = "3.5.97";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -2783,6 +2783,29 @@
         }
     }
 
+    function shouldAutoDismissDefeatDialog(message) {
+        const text = String(message || '').toLowerCase();
+        return /defeat|defeated|have been defeated|поражен|msg_have_been|best_result/i.test(text);
+    }
+
+    /** HWH shows OK vs Auto (F5) on GW/COW losses when cancelBattle + isCancalBattle — skip during Auto Daily. */
+    function installNonBlockingDefeatDialogs() {
+        const popup = window.HWHFuncs?.popup;
+        if (!popup || typeof popup.confirm !== 'function' || popup.confirm.__ahAutoDailyDefeatBypass) {
+            return;
+        }
+        const original = popup.confirm.bind(popup);
+        popup.confirm = async function ahAutoDailyDefeatConfirm(message, buttons) {
+            const autoRun = !!(window.HWH_AUTO_DAILY_RUNNING || window.HWH_AUTOBATTLE_RUNNING);
+            if (autoRun && shouldAutoDismissDefeatDialog(message)) {
+                console.log('[Auto Daily] Auto-answered defeat dialog with OK (non-blocking)');
+                return false;
+            }
+            return original(message, buttons);
+        };
+        popup.confirm.__ahAutoDailyDefeatBypass = true;
+    }
+
     /** Drop HWH progress / leftover confirm UI so Auto Daily is not blocked after AutoFix or errors. */
     function dismissBlockingUi(reason = '') {
         try {
@@ -2804,6 +2827,8 @@
                 const text = String(btn.textContent || btn.value || '').trim().toLowerCase();
                 if (!text) continue;
                 if (/^(ok|okay|close|закрыть|подтвердить|continue|продолжить|got it|dismiss)$/i.test(text)
+                    || /^auto(\s*\(f5\))?$/i.test(text)
+                    || /^авто(\s*\(f5\))?$/i.test(text)
                     || text === '×' || text === 'x') {
                     btn.click();
                     if (reason) {
@@ -6689,6 +6714,7 @@
         this.end = function(reason) {
             setProgress(`${I18N('GUILD_WAR')}: ${reason}`, true);
             console.log('Guild War completed:', reason);
+            dismissBlockingUi('guild war end');
             this.resolve();
         }
     }
@@ -7804,11 +7830,12 @@
         this.end = function(reason) {
             setProgress(`Cross Clan War: ${reason}`, true);
             console.log('Cross Clan War completed:', reason);
+            dismissBlockingUi('clash end');
             this.resolve();
         }
     }
 
-    /** ToE with elemental counter switching when stuck (overrides HWHClasses.executeTitanArena). */
+  /** ToE with elemental counter switching when stuck (overrides HWHClasses.executeTitanArena). */
     function executeTitanArena(resolve, reject) {
         let titan_arena = [];
         let finishListBattle = [];
@@ -8753,6 +8780,7 @@
         } catch (error) {
             console.error('Guild War error:', error);
             HWHFuncs.setProgress(`Guild War error: ${error.message}`, true);
+            dismissBlockingUi('guild war error');
         }
     }
 
@@ -8822,6 +8850,7 @@
         } catch (error) {
             console.error('Cross Clan War error:', error);
             HWHFuncs.setProgress(`Cross Clan War error: ${error.message}`, true);
+            dismissBlockingUi('clash error');
         }
     }
 
@@ -8859,9 +8888,14 @@
         autoBattleRunCount++;
         window.HWH_AUTOBATTLE_RUNNING = true;
         window.HWH_AUTO_DAILY_RUNNING = true;
+        setIsCancalBattle(false);
         try {
             await runner();
+        } catch (error) {
+            dismissBlockingUi('autobattle task error');
+            throw error;
         } finally {
+            setIsCancalBattle(true);
             dismissBlockingUi('autobattle task end');
             autoBattleRunCount = Math.max(0, autoBattleRunCount - 1);
             if (autoBattleRunCount === 0) {
@@ -10340,6 +10374,7 @@
         loadTitanHealthSettings(); // Load dungeon titan health settings
         console.log(`${EXTENSION_NAME} v${EXTENSION_VERSION} is loading...`);
         HWHFuncs.addExtentionName(EXTENSION_NAME, EXTENSION_VERSION, EXTENSION_AUTHOR);
+        installNonBlockingDefeatDialogs();
 
         installDefaultDungeonAlgorithm();
         keepDefaultDungeonAlgorithmInstalled();
