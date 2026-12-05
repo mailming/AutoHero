@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.100
+// @version      3.5.101
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -2859,6 +2859,22 @@
         }
     }
 
+    function isAutoDailyCosmicSalvageEnabled() {
+        return eventSettingsState.cosmicSalvageEnabled !== false;
+    }
+
+    function isAutoDailyGuildWarSalvageEnabled() {
+        return eventSettingsState.guildWarSalvageEnabled !== false;
+    }
+
+    /** Guild War Calc + win salvage (Auto Daily setting or HWHAutoFixBattleExt checkbox). */
+    function isGuildWarSalvageEnabled() {
+        const builtin = isAutoDailyGuildWarSalvageEnabled()
+            && typeof window.HWHClasses?.BestOrWinFixBattle === 'function';
+        const extension = isHwhAutoFixExtensionLoaded() && isHwhAutoFixEnabled();
+        return builtin || extension;
+    }
+
     function shouldAutoDismissDefeatDialog(message) {
         const text = String(message || '').toLowerCase();
         return /defeat|defeated|have been defeated|поражен|msg_have_been|best_result/i.test(text);
@@ -3078,7 +3094,7 @@
         }
     }
 
-    /** Local HWH FixBattle salvage (requires HWHAutoFixBattleExt for PvP modes other than Cosmic). */
+    /** Local HWH FixBattle salvage (HeroWarsHelper BestOrWinFixBattle; extension optional). */
     async function salvageWithHwhFixBattle(battleData, options = {}) {
         const {
             mode = 'pvp', // 'pvp' | 'boss'
@@ -3091,7 +3107,7 @@
         }
         const FixClass = mode === 'boss'
             ? (window.HWHAutoFixBoss || window.HWHClasses?.BossFixBattle)
-            : (window.HWHAutoFixBestOrWin || window.HWHClasses?.BestOrWinFixBattle);
+            : (window.HWHClasses?.BestOrWinFixBattle || window.HWHAutoFixBestOrWin);
         if (typeof FixClass !== 'function') {
             console.warn(`[${label}] HWH FixBattle class unavailable — salvage skipped`);
             return null;
@@ -5875,9 +5891,10 @@
                 return;
             }
 
-            const useAutoFix = isHwhAutoFixEnabled();
+            const useAutoFix = isGuildWarSalvageEnabled();
             if (useAutoFix) {
-                console.log('[GUILD_WAR] HWH AutoFix on — using clanWarAttack → Calc → clanWarEndBattle');
+                const src = isAutoDailyGuildWarSalvageEnabled() ? 'Auto Daily built-in' : 'HWHAutoFixBattleExt';
+                console.log(`[GUILD_WAR] Win salvage on (${src}) — clanWarAttack → Calc → salvage → clanWarEndBattle`);
             }
 
             setProgress(
@@ -6017,7 +6034,8 @@
 
         this.attackSlot = async function(slotId, options = {}) {
             console.log(`Attacking slot ${slotId}...`);
-            const useAutoFix = options.useAutoFix === true || (options.useAutoFix == null && isHwhAutoFixEnabled());
+            const useAutoFix = options.useAutoFix === true
+                || (options.useAutoFix == null && isGuildWarSalvageEnabled());
 
             if (this.myTries === null || this.myTries === undefined) {
                 throw new Error('Guild War attempts not available - war may not be active');
@@ -9121,6 +9139,8 @@
         return {
             epicBrawlEnabled: true,
             epicBrawlMode: 'auto', // 'hero' | 'titan' | 'auto'
+            cosmicSalvageEnabled: true,
+            guildWarSalvageEnabled: true,
         };
     }
 
@@ -9130,6 +9150,8 @@
         return {
             epicBrawlEnabled: state.epicBrawlEnabled !== false,
             epicBrawlMode: (mode === 'hero' || mode === 'titan' || mode === 'auto') ? mode : defaults.epicBrawlMode,
+            cosmicSalvageEnabled: state.cosmicSalvageEnabled !== false,
+            guildWarSalvageEnabled: state.guildWarSalvageEnabled !== false,
         };
     }
 
@@ -9309,12 +9331,16 @@
             return { ok: false, reason: 'no_calc' };
         }
 
-        const useBuiltinCosmicSalvage = typeof window.HWHClasses?.WinFixBattle === 'function';
+        const useBuiltinCosmicSalvage = isAutoDailyCosmicSalvageEnabled()
+            && typeof window.HWHClasses?.WinFixBattle === 'function';
         const useOnSendAutoFix = isHwhAutoFixExtensionLoaded() && isHwhAutoFixEnabled();
+        if (isAutoDailyCosmicSalvageEnabled() && !useBuiltinCosmicSalvage) {
+            console.warn('[Cosmic Battle] Win salvage enabled but HeroWarsHelper WinFixBattle is unavailable');
+        }
         if (useBuiltinCosmicSalvage) {
             console.log(
-                '[Cosmic Battle] built-in win salvage (HeroWarsHelper WinFixBattle)'
-                + (useOnSendAutoFix ? ' + AutoFix extension checkbox on-send hook' : '')
+                '[Cosmic Battle] Auto Daily win salvage (HeroWarsHelper WinFixBattle)'
+                + (useOnSendAutoFix ? ' + AutoFix extension on-send hook' : '')
             );
         }
 
@@ -9632,6 +9658,20 @@
                     <span class="auto-daily-event-meta" id="epic-brawl-meta"></span>
                     <button class="auto-daily-fire-btn" id="epic-brawl-run-btn" title="Run Cosmic Battle now">${UI_ICON.fire}</button>
                 </div>
+                <div class="auto-daily-event-row" title="After Calc loss, search for a winning replay (HeroWarsHelper WinFixBattle). Does not require HWHAutoFixBattleExt.">
+                    <label class="event-enable">
+                        <input type="checkbox" id="cosmic-salvage-enabled" ${eventSettingsState.cosmicSalvageEnabled !== false ? 'checked' : ''}>
+                        <span>Cosmic win salvage</span>
+                    </label>
+                    <span class="auto-daily-event-meta">Built-in AutoFix for Cosmic Battle only</span>
+                </div>
+                <div class="auto-daily-event-row" title="Do All / Guild War: Calc losses → BestOrWinFixBattle salvage. Does not require HWHAutoFixBattleExt.">
+                    <label class="event-enable">
+                        <input type="checkbox" id="guild-war-salvage-enabled" ${eventSettingsState.guildWarSalvageEnabled !== false ? 'checked' : ''}>
+                        <span>Guild War win salvage</span>
+                    </label>
+                    <span class="auto-daily-event-meta">Built-in AutoFix for Guild War only (abGuildWar)</span>
+                </div>
             </div>
             <div class="auto-daily-events-section">
                 <h2>TOE</h2>
@@ -9750,6 +9790,20 @@
                 } finally {
                     epicRunBtn.disabled = false;
                 }
+            });
+        }
+        const cosmicSalvageEnabled = document.getElementById('cosmic-salvage-enabled');
+        if (cosmicSalvageEnabled) {
+            cosmicSalvageEnabled.addEventListener('change', (e) => {
+                eventSettingsState.cosmicSalvageEnabled = e.target.checked;
+                saveAllSettings();
+            });
+        }
+        const guildWarSalvageEnabled = document.getElementById('guild-war-salvage-enabled');
+        if (guildWarSalvageEnabled) {
+            guildWarSalvageEnabled.addEventListener('change', (e) => {
+                eventSettingsState.guildWarSalvageEnabled = e.target.checked;
+                saveAllSettings();
             });
         }
         const toeGapInput = document.getElementById('toe-power-max-gap');
