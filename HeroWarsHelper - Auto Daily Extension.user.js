@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.103
+// @version      3.5.104
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -17,7 +17,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.103";
+    const EXTENSION_VERSION = "3.5.104";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -448,6 +448,40 @@
         toeBattleSeedCaptureSessions.add(session);
         unsubs.push(() => toeBattleSeedCaptureSessions.delete(session));
 
+        const originalXhrSend = XMLHttpRequest.prototype.send;
+        function toeBattleSeedXhrSend(body) {
+            let saw = false;
+            try {
+                const text = typeof body === 'string' ? body : null;
+                const parsed = text ? JSON.parse(text) : null;
+                saw = (parsed?.calls || []).some((call) => call?.name === 'battleSeed_next');
+            } catch (_) { /* ignore */ }
+            if (saw) {
+                session.sawReseed = true;
+                const xhr = this;
+                const previous = xhr.onreadystatechange;
+                xhr.onreadystatechange = function toeBattleSeedXhrStateChange() {
+                    if (xhr.readyState === 4) {
+                        try {
+                            let response = xhr.response;
+                            if (typeof response === 'string') response = JSON.parse(response);
+                            absorbBattleSeedApiResult(session, response);
+                        } catch (error) {
+                            console.warn('[ToE] battleSeed_next XHR capture failed:', error);
+                        }
+                    }
+                    if (typeof previous === 'function') return previous.apply(this, arguments);
+                };
+            }
+            return originalXhrSend.apply(this, arguments);
+        }
+        XMLHttpRequest.prototype.send = toeBattleSeedXhrSend;
+        unsubs.push(() => {
+            if (XMLHttpRequest.prototype.send === toeBattleSeedXhrSend) {
+                XMLHttpRequest.prototype.send = originalXhrSend;
+            }
+        });
+
         const Events = resolveHwhEvents();
         if (Events?.on) {
             const onSend = async (_xhr, call) => {
@@ -563,10 +597,11 @@
         progress[0] = wave;
         const ready = !!(wave.rs?.length && wave.proof);
         if (!ready && requireReseedProof) {
-            console.warn(
-                '[ToE] ultReseed battle missing rs/proof after calc'
-                    + (session?.sawReseed ? ' (battleSeed_next seen but incomplete)' : ' (no battleSeed_next during calc)'),
-            );
+            const detail = session?.sawReseed
+                ? 'ToE reseed was seen but the server proof is incomplete, so the fight was not submitted'
+                : 'ToE BattleCalc did not collect the server reseed proof, so the fight was not submitted';
+            console.warn('[ToE] ultReseed battle missing rs/proof after calc', detail);
+            throw new Error(detail);
         } else if (ready) {
             const reseedIndex = wave.proof?.reseedIndex;
             console.log(
@@ -624,6 +659,12 @@
             uninstall();
         }
     }
+
+    /** Arena Training ToE calc attacks — same reseed capture as legacy Auto Daily ToE. */
+    window.HWHRunToeBattleCalc = (battleData, options = {}) => {
+        const calcFn = resolveBattleCalcFn(window.BattleCalc || window.cheats?.BattleCalc);
+        return runToeBattleCalc(calcFn, battleData, options);
+    };
 
     async function getQuestData(forceRefresh = false) {
         if (cachedQuestData && !forceRefresh) {

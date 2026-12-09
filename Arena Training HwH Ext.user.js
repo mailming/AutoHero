@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.34.61
+// @version      1.34.62
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.34.61';
+    const EXTENSION_VERSION = '1.34.62';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -5456,7 +5456,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         return { open, refreshAttackTeam };
     }
     // --- Counter Suggest panel (merged from Arena Counter Suggest HwH Ext) ---
-        const COUNTER_SUGGEST_VERSION = '1.34.61';
+        const COUNTER_SUGGEST_VERSION = '1.34.62';
     function initializeCounterSuggestPanel({ HWHClasses, HWHFuncs, Send, cheats, lib, training }) {
         let titanTrainingPageRef = null;
         const EXTENSION_NAME = 'Arena Counter Suggest';
@@ -11578,9 +11578,23 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 const battleData = parseToeRpcResponse(startResponse, 'body')?.battle;
                 if (!battleData) throw new Error('ToE startBattle did not return battle data');
 
-                const calc = await calcTitanArenaBattle(battleData);
+                const runCalc = typeof window.HWHRunToeBattleCalc === 'function'
+                    ? window.HWHRunToeBattleCalc
+                    : (data) => calcTitanArenaBattle(data);
+                const calc = await runCalc(battleData, {
+                    battleType: 'get_titanClanPvp',
+                    requireReseedProof: true,
+                });
                 if (!calc?.result || !Array.isArray(calc?.progress)) {
                     throw new Error('ToE BattleCalc did not return a result');
+                }
+                if (battleData?.effects?.ultReseed) {
+                    const wave = calc.progress[0];
+                    if (!(wave?.rs?.length && wave?.proof)) {
+                        throw new Error(
+                            'ToE BattleCalc did not collect the server reseed proof, so the fight was not submitted'
+                        );
+                    }
                 }
 
                 const endArgs = {
