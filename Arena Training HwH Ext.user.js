@@ -8,8 +8,8 @@
 // @match        https://apps-1701433570146040.apps.fbsbx.com/*
 // @grant        none
 // @run-at       document-end
-// @downloadURL http://127.0.0.1:9876/scripts/Arena%20Training%20HwH%20Ext.user.js
-// @updateURL    http://127.0.0.1:9876/scripts/Arena%20Training%20HwH%20Ext.user.js
+// @downloadURL https://github.com/mailming/AutoHero/raw/refs/heads/develop/Arena%20Training%20HwH%20Ext.user.js
+// @updateURL    https://github.com/mailming/AutoHero/raw/refs/heads/develop/Arena%20Training%20HwH%20Ext.user.js
 // ==/UserScript==
 
 (function() {
