@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.34.54
+// @version      1.34.55
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.34.54';
+    const EXTENSION_VERSION = '1.34.55';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -104,19 +104,33 @@
         };
     }
 
-    /** True while Auto Daily / AutoBattle / dungeon should outrank arena training (auto-start + loop yield). */
+    /**
+     * Auto Daily / AutoBattle invoked SimLab, Counter Suggest, or ToE train — must not yield to the
+     * same Auto Daily flags (avoids deadlock while Arena/ToE tasks run inline training).
+     */
+    function isInlineAutoDailyArenaTraining() {
+        return Number(window.HWH_ARENA_TRAINING_INLINE_DEPTH) > 0;
+    }
+
+    /** True while Auto Daily / AutoBattle / dungeon should outrank background arena training. */
     function isHigherPriorityBusy() {
         return !!(
             window.HWH_AUTO_DAILY_RUNNING
+            || window.HWH_AUTO_DAILY_DO_ALL_RUNNING
             || window.HWH_AUTOBATTLE_RUNNING
             || window.HWH_DUNGEON_RUNNING
             || window.HWH_DUNGEON_BATTLE_OPEN
         );
     }
 
+    /** Yield loop / auto-start wait — skip while Auto Daily is running nested Counter Suggest / SimLab. */
+    function shouldDeferToHigherPriorityWork() {
+        return isHigherPriorityBusy() && !isInlineAutoDailyArenaTraining();
+    }
+
     function describeHigherPriorityBusy() {
         const parts = [];
-        if (window.HWH_AUTO_DAILY_RUNNING) parts.push('Auto Daily');
+        if (window.HWH_AUTO_DAILY_RUNNING || window.HWH_AUTO_DAILY_DO_ALL_RUNNING) parts.push('Auto Daily');
         if (window.HWH_AUTOBATTLE_RUNNING) parts.push('AutoBattle');
         if (window.HWH_DUNGEON_RUNNING || window.HWH_DUNGEON_BATTLE_OPEN) parts.push('Dungeon');
         return parts.join(' + ') || 'higher-priority work';
@@ -132,7 +146,7 @@
         scheduleSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     } = {}) {
         let announced = false;
-        while (isHigherPriorityBusy()) {
+        while (shouldDeferToHigherPriorityWork()) {
             if (shouldCancel()) {
                 return false;
             }
@@ -1919,7 +1933,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
 
         /** Yield CPU while Do All / ToE / dungeon / AutoBattle are active (does not block manual ▶ start). */
         async function waitWhileHigherPriorityBusy() {
-            if (stopRequested || !isHigherPriorityBusy()) {
+            if (stopRequested || !shouldDeferToHigherPriorityWork()) {
                 return;
             }
             if (!higherPriorityYieldTask) {

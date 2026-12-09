@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.102
+// @version      3.5.103
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -17,7 +17,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.102";
+    const EXTENSION_VERSION = "3.5.103";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -28,18 +28,20 @@
     function getArenaTrainingFeatures() {
         const simLab = window.AHSimLab;
         const training = window.ArenaTraining;
-        const runAfterArenaLoss = typeof simLab?.runAfterArenaLoss === 'function'
-            ? (opts) => simLab.runAfterArenaLoss(opts)
-            : null;
-        const attackTitanArena = typeof simLab?.attackTitanArena === 'function'
-            ? (opts) => simLab.attackTitanArena(opts)
-            : null;
-        const trainBestTitanPowerCounter = typeof simLab?.trainBestTitanPowerCounter === 'function'
-            ? (opts) => simLab.trainBestTitanPowerCounter(opts)
-            : null;
-        const resolveToeAttackLineup = typeof simLab?.resolveToeAttackLineup === 'function'
-            ? (opts) => simLab.resolveToeAttackLineup(opts)
-            : null;
+        const runAfterArenaLoss = wrapArenaTrainingCall(
+            typeof simLab?.runAfterArenaLoss === 'function' ? simLab.runAfterArenaLoss.bind(simLab) : null
+        );
+        const attackTitanArena = wrapArenaTrainingCall(
+            typeof simLab?.attackTitanArena === 'function' ? simLab.attackTitanArena.bind(simLab) : null
+        );
+        const trainBestTitanPowerCounter = wrapArenaTrainingCall(
+            typeof simLab?.trainBestTitanPowerCounter === 'function'
+                ? simLab.trainBestTitanPowerCounter.bind(simLab)
+                : null
+        );
+        const resolveToeAttackLineup = wrapArenaTrainingCall(
+            typeof simLab?.resolveToeAttackLineup === 'function' ? simLab.resolveToeAttackLineup.bind(simLab) : null
+        );
         return {
             installed: !!(training || runAfterArenaLoss || attackTitanArena),
             runAfterArenaLoss,
@@ -112,6 +114,30 @@
     let cachedQuestData = null;
     let autoRunInProgress = false;
     let dungeonRunning = false;
+
+    function setAutoRunInProgress(active) {
+        autoRunInProgress = !!active;
+        window.HWH_AUTO_DAILY_DO_ALL_RUNNING = autoRunInProgress;
+    }
+
+    /**
+     * Counter Suggest / SimLab / ToE train invoked from Arena or ToE during Auto Daily must not
+     * yield to HWH_AUTO_DAILY_RUNNING (Arena Training ext reads HWH_ARENA_TRAINING_INLINE_DEPTH).
+     */
+    async function withInlineArenaTraining(runner) {
+        window.HWH_ARENA_TRAINING_INLINE_DEPTH = (Number(window.HWH_ARENA_TRAINING_INLINE_DEPTH) || 0) + 1;
+        try {
+            return await runner();
+        } finally {
+            const next = (Number(window.HWH_ARENA_TRAINING_INLINE_DEPTH) || 1) - 1;
+            window.HWH_ARENA_TRAINING_INLINE_DEPTH = next > 0 ? next : 0;
+        }
+    }
+
+    function wrapArenaTrainingCall(fn) {
+        if (typeof fn !== 'function') return fn;
+        return (opts) => withInlineArenaTraining(() => fn(opts));
+    }
 
     function setDungeonBattleOpen(isOpen) {
         window.HWH_DUNGEON_BATTLE_OPEN = !!isOpen;
@@ -10464,7 +10490,7 @@
                 console.log('[Auto Daily] Skipping auto-run — dungeon already in progress');
                 return;
             }
-            autoRunInProgress = true;
+            setAutoRunInProgress(true);
             window.HWH_AUTO_DAILY_RUNNING = true;
             try {
                 await executeTidyInventoryIfAvailable();
@@ -10503,7 +10529,7 @@
                 HWHFuncs.setProgress(`Auto Daily: Stopped (${e.message || 'error'})`, true);
             } finally {
                 dismissBlockingUi('auto-run end');
-                autoRunInProgress = false;
+                setAutoRunInProgress(false);
                 reconcileAutoBattleFlags();
                 if (autoBattleRunCount === 0) {
                     window.HWH_AUTOBATTLE_RUNNING = false;
