@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.101
+// @version      3.5.102
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -17,7 +17,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.98";
+    const EXTENSION_VERSION = "3.5.102";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -120,9 +120,41 @@
     let autoBattleRunCount = 0;
 
     function setIsCancalBattle(value) {
-        if (window.setIsCancalBattle && typeof window.setIsCancalBattle === 'function') {
-            window.setIsCancalBattle(value);
+        const fn = window.HWHFuncs?.setIsCancalBattle || window.setIsCancalBattle;
+        if (typeof fn === 'function') {
+            fn(value);
         }
+    }
+
+    function isUnattendedAutoRun() {
+        return !!(window.HWH_AUTO_DAILY_RUNNING || window.HWH_AUTOBATTLE_RUNNING);
+    }
+
+    /** WinFixBattle.showResult uses click-to-dismiss setProgress — override during Auto Daily / AutoBattle. */
+    function fixBattleClassForAutoRun(FixClass) {
+        if (typeof FixClass !== 'function') {
+            return FixClass;
+        }
+        if (!isUnattendedAutoRun()) {
+            return FixClass;
+        }
+        if (FixClass.__ahAutoDailyUnattended) {
+            return FixClass.__ahAutoDailyUnattended;
+        }
+        class UnattendedFixBattle extends FixClass {
+            showResult() {
+                if (!isUnattendedAutoRun()) {
+                    super.showResult();
+                    return;
+                }
+                const endTime = (((this.endTime || Date.now()) - Date.now()) / 1000).toFixed(2);
+                const bestValue = Number(this.bestResult?.value || 0).toFixed(2);
+                const msg = `AutoFix ${this.count}/${this.maxCount} — ${endTime}s left (best ${bestValue})`;
+                window.HWHFuncs?.setProgress?.(msg, true);
+            }
+        }
+        FixClass.__ahAutoDailyUnattended = UnattendedFixBattle;
+        return UnattendedFixBattle;
     }
 
     function reconcileAutoBattleFlags() {
@@ -2875,9 +2907,16 @@
         return builtin || extension;
     }
 
-    function shouldAutoDismissDefeatDialog(message) {
+    function shouldAutoDismissDefeatDialog(message, buttons) {
         const text = String(message || '').toLowerCase();
-        return /defeat|defeated|have been defeated|поражен|msg_have_been|best_result/i.test(text);
+        if (/defeat|defeated|have been defeated|поражен|msg_have_been|best_result|потерпели/i.test(text)) {
+            return true;
+        }
+        if (!Array.isArray(buttons) || !isUnattendedAutoRun()) {
+            return false;
+        }
+        const labels = buttons.map((b) => String(b?.msg || '').toLowerCase()).join(' ');
+        return /\bauto\b|f5|авто/.test(labels);
     }
 
     /** HWH shows OK vs Auto (F5) on GW/COW losses when cancelBattle + isCancalBattle — skip during Auto Daily. */
@@ -2888,8 +2927,7 @@
         }
         const original = popup.confirm.bind(popup);
         popup.confirm = async function ahAutoDailyDefeatConfirm(message, buttons) {
-            const autoRun = !!(window.HWH_AUTO_DAILY_RUNNING || window.HWH_AUTOBATTLE_RUNNING);
-            if (autoRun && shouldAutoDismissDefeatDialog(message)) {
+            if (shouldAutoDismissDefeatDialog(message, buttons)) {
                 console.log('[Auto Daily] Auto-answered defeat dialog with OK (non-blocking)');
                 return false;
             }
@@ -3105,9 +3143,10 @@
         if (!battleData) {
             return null;
         }
-        const FixClass = mode === 'boss'
+        const BaseFixClass = mode === 'boss'
             ? (window.HWHAutoFixBoss || window.HWHClasses?.BossFixBattle)
             : (window.HWHClasses?.BestOrWinFixBattle || window.HWHAutoFixBestOrWin);
+        const FixClass = fixBattleClassForAutoRun(BaseFixClass);
         if (typeof FixClass !== 'function') {
             console.warn(`[${label}] HWH FixBattle class unavailable — salvage skipped`);
             return null;
@@ -5946,6 +5985,7 @@
                 } catch (error) {
                     console.error(`[GUILD_WAR] Error attacking ${label}:`, error);
                     Utils.log('warn', `Failed to attack ${label}: ${error.message}, continuing`);
+                    dismissBlockingUi('guild war attack error');
                 }
 
                 if (i < targets.length - 1) {
@@ -6177,6 +6217,9 @@
             }
 
             const ended = await this.endGuildWarBattle(battleResult, true);
+            if (!ended.win) {
+                dismissBlockingUi('guild war loss end');
+            }
             console.log(`Slot ${slotId} attack completed (${ended.win ? 'WIN' : 'LOSS/unknown'})`);
             return { win: ended.win || battleResult.win, result: ended.response, calc: battleResult };
         }
@@ -7626,6 +7669,7 @@
                     } else {
                         this.attacksCompleted++;
                         console.error(`Cross Clan War: Error attacking slot ${slotId}:`, error);
+                        dismissBlockingUi('clash attack error');
                     }
                 }
                 if (i < myTargets.length - 1) {
@@ -7709,8 +7753,12 @@
                 }
 
                 console.log(`Cross Clan War: Slot ${slotId} ${battleResult.win ? 'WIN' : 'LOSS'}`);
+                if (!battleResult.win) {
+                    dismissBlockingUi('clash loss end');
+                }
             } catch (error) {
                 console.error(`Cross Clan War: attackSlot ${slotId} failed:`, error);
+                dismissBlockingUi('clash attack failed');
                 throw error;
             }
         }
@@ -8950,6 +8998,7 @@
 
     async function withAutoBattleFlag(runner) {
         ensureAutoBattleReady();
+        installNonBlockingDefeatDialogs();
         autoBattleRunCount++;
         window.HWH_AUTOBATTLE_RUNNING = true;
         window.HWH_AUTO_DAILY_RUNNING = true;
