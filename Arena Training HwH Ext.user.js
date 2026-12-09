@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.34.59
+// @version      1.34.60
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.34.59';
+    const EXTENSION_VERSION = '1.34.60';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -5456,7 +5456,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         return { open, refreshAttackTeam };
     }
     // --- Counter Suggest panel (merged from Arena Counter Suggest HwH Ext) ---
-        const COUNTER_SUGGEST_VERSION = '1.34.59';
+        const COUNTER_SUGGEST_VERSION = '1.34.60';
     function initializeCounterSuggestPanel({ HWHClasses, HWHFuncs, Send, cheats, lib, training }) {
         let titanTrainingPageRef = null;
         const EXTENSION_NAME = 'Arena Counter Suggest';
@@ -11436,6 +11436,109 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             });
         }
 
+        function parseToeRpcResponse(response, ident) {
+            if (response?.error) {
+                throw new Error(response.error.description || response.error.name || 'ToE RPC failed');
+            }
+            for (const row of response?.results || []) {
+                if (ident && row.ident !== ident) continue;
+                if (row?.error) {
+                    throw new Error(row.error.description || row.error.name || 'ToE RPC failed');
+                }
+                if (row?.result?.response != null) return row.result.response;
+                if (!ident && row?.result != null) return row.result;
+            }
+            if (!ident) {
+                const row = response?.results?.[0];
+                if (row?.error) throw new Error(row.error.description || row.error.name || 'ToE RPC failed');
+                return row?.result?.response ?? null;
+            }
+            return null;
+        }
+
+        function readToeAttackScoreFromResp(resp, rivalId) {
+            if (!resp || typeof resp !== 'object') return null;
+            const nested = resp.rivals?.[String(rivalId)] || resp.enemy || resp.rival || null;
+            const raw = resp.attackScore
+                ?? resp.attackScoreEarned
+                ?? resp.scoreEarned
+                ?? nested?.attackScore
+                ?? nested?.attackScoreEarned
+                ?? null;
+            if (raw == null || raw === '') return null;
+            const score = Number(raw);
+            return Number.isFinite(score) ? score : null;
+        }
+
+        /** Auto Daily path: server start → BattleCalc → titanArenaEndBattle (no live battle UI). */
+        async function attackTitanArenaCalc(options = {}) {
+            const titans = (options.titans || []).map(Number).filter((id) => id >= TITAN_ID_MIN);
+            if (titans.length !== 5) throw new Error('ToE attack needs 5 titans');
+            if (options.rivalId == null || options.rivalId === '') throw new Error('ToE rival is missing');
+            const rivalId = String(options.rivalId);
+            const rivalArg = Number.isFinite(Number(rivalId)) ? Number(rivalId) : rivalId;
+
+            installToeLiveSendBypass();
+            installToeEndResponseWatch();
+            window.AH_TOE_LIVE_BATTLE = (Number(window.AH_TOE_LIVE_BATTLE) || 0) + 1;
+            try {
+                const startResponse = await Send({
+                    calls: [{
+                        name: 'titanArenaStartBattle',
+                        args: { rivalId: rivalArg, titans },
+                        ident: 'body',
+                    }],
+                });
+                const battleData = parseToeRpcResponse(startResponse, 'body')?.battle;
+                if (!battleData) throw new Error('ToE startBattle did not return battle data');
+
+                const calc = await calcTitanArenaBattle(battleData);
+                if (!calc?.result || !Array.isArray(calc?.progress)) {
+                    throw new Error('ToE BattleCalc did not return a result');
+                }
+
+                const endArgs = {
+                    result: calc.result,
+                    progress: calc.progress,
+                    rivalId: String(battleData.typeId ?? rivalId),
+                };
+                const endResponse = await Send({
+                    calls: [{
+                        name: 'titanArenaEndBattle',
+                        args: endArgs,
+                        ident: 'body',
+                    }],
+                });
+                const endBody = parseToeRpcResponse(endResponse, 'body');
+                const attackScore = readToeAttackScoreFromResp(endBody, rivalId);
+                const attackScoreEarned = endBody?.attackScoreEarned ?? null;
+                const win = attackScore != null ? attackScore >= 250 : calc.result?.win === true;
+                const lineup = formatTitanLineup(titans, (id) => resolveTitanName(id, cheats, lib));
+                const outcome = {
+                    ok: true,
+                    win,
+                    stars: calc.result?.stars ?? null,
+                    attackScore,
+                    attackScoreEarned,
+                    rivalId,
+                    titans,
+                    lineup,
+                    submitted: true,
+                    mode: 'calc',
+                };
+                console.log(`[${EXTENSION_NAME}] ToE calc attack finished`, outcome);
+                return outcome;
+            } finally {
+                const next = (Number(window.AH_TOE_LIVE_BATTLE) || 1) - 1;
+                window.AH_TOE_LIVE_BATTLE = next > 0 ? next : 0;
+            }
+        }
+
+        async function attackTitanArena(options = {}) {
+            if (options.live === true) return attackTitanArenaLive(options);
+            return attackTitanArenaCalc(options);
+        }
+
         async function attackTitanArenaLive(options = {}) {
             const titans = (options.titans || []).map(Number).filter((id) => id >= TITAN_ID_MIN);
             if (titans.length !== 5) throw new Error('ToE attack needs 5 titans');
@@ -12579,7 +12682,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             extractDefenceFromAttackResponse: extractDefenceFromArenaAttackResponse,
             runForDefender,
             runAfterArenaLoss,
-            attackTitanArena: attackTitanArenaLive,
+            attackTitanArena,
             trainBestTitanPowerCounter,
             resolveToeAttackLineup,
         };
