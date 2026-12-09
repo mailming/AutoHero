@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.34.56
+// @version      1.34.57
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.34.56';
+    const EXTENSION_VERSION = '1.34.57';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -10721,19 +10721,76 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         let toeEndSentHook = null;
         let toeEndResponseHook = null;
 
+        function mergeToeOutcomes(primary, secondary) {
+            const a = primary && typeof primary === 'object' ? primary : null;
+            const b = secondary && typeof secondary === 'object' ? secondary : null;
+            if (!a && !b) {
+                return { ok: false, win: null, stars: null, attackScoreEarned: null, attackScore: null };
+            }
+            const pick = (left, right) => (left != null && left !== '' ? left : right ?? null);
+            const pickBool = (left, right) => (
+                typeof left === 'boolean' ? left : (typeof right === 'boolean' ? right : null)
+            );
+            return {
+                ok: !!(a?.ok || b?.ok),
+                win: pickBool(a?.win, b?.win),
+                stars: pick(a?.stars, b?.stars),
+                attackScoreEarned: pick(a?.attackScoreEarned, b?.attackScoreEarned),
+                attackScore: pick(a?.attackScore, b?.attackScore),
+            };
+        }
+
         function toeOutcomeFromResponse(call, response) {
-            const replayResult = response?.replay?.result;
-            const sent = call?.args?.result;
+            const body = response && typeof response === 'object' ? response : null;
+            const args = call?.args && typeof call.args === 'object' ? call.args : {};
+            const rivalId = args.rivalId ?? args.enemyId ?? args.userId ?? null;
+            const sent = args.result && typeof args.result === 'object' ? args.result : args;
+            const replayResult = body?.replay?.result ?? body?.result?.replay?.result;
+            const nested = rivalId != null
+                ? (body?.rivals?.[String(rivalId)] || body?.defenders?.[String(rivalId)] || null)
+                : null;
             const win = typeof replayResult?.win === 'boolean'
                 ? replayResult.win
-                : (typeof sent?.win === 'boolean' ? sent.win : null);
+                : (typeof sent?.win === 'boolean'
+                    ? sent.win
+                    : (typeof nested?.win === 'boolean' ? nested.win : null));
+            const attackScoreEarned = body?.attackScoreEarned
+                ?? nested?.attackScoreEarned
+                ?? sent?.attackScoreEarned
+                ?? null;
+            const attackScore = body?.attackScore
+                ?? body?.attackScoreEarned
+                ?? body?.scoreEarned
+                ?? nested?.attackScore
+                ?? nested?.attackScoreEarned
+                ?? sent?.attackScore
+                ?? sent?.attackScoreEarned
+                ?? sent?.scoreEarned
+                ?? null;
             return {
                 ok: true,
                 win,
-                stars: replayResult?.stars ?? sent?.stars ?? null,
-                attackScoreEarned: response?.attackScoreEarned ?? null,
-                attackScore: response?.attackScore ?? response?.scoreEarned ?? null,
+                stars: replayResult?.stars ?? sent?.stars ?? nested?.stars ?? null,
+                attackScoreEarned,
+                attackScore,
             };
+        }
+
+        function resetLiveToeThread(thread) {
+            if (!thread || typeof thread !== 'object') return;
+            thread.__ahToeFinished = false;
+            thread.__ahToeFknCalled = false;
+        }
+
+        async function waitForPriorLiveToe(maxWaitMs = 120000) {
+            const deadline = Date.now() + maxWaitMs;
+            while (Number(window.AH_TOE_LIVE_BATTLE) > 0 && Date.now() < deadline) {
+                await new Promise((resolve) => setTimeout(resolve, 250));
+            }
+            if (Number(window.AH_TOE_LIVE_BATTLE) > 0) {
+                console.warn(`[${EXTENSION_NAME}] clearing stale AH_TOE_LIVE_BATTLE counter`);
+                window.AH_TOE_LIVE_BATTLE = 0;
+            }
         }
 
         function installToeEndResponseWatch() {
@@ -10880,6 +10937,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             if (proto && !proto.__ahToeAutoSubmit && typeof proto.Dm === 'function') {
                 const originalDm = proto.Dm;
                 proto.Dm = function ahToeAutoDm() {
+                    if (window.AH_TOE_LIVE_BATTLE) resetLiveToeThread(this);
                     // Ask the game to skip as soon as the wave starts, win or loss.
                     this.MGd = true;
                     const result = originalDm.apply(this, arguments);
@@ -10931,6 +10989,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     const result = originalVq.apply(this, arguments);
                     if (!window.AH_TOE_LIVE_BATTLE) return result;
                     const thread = this;
+                    resetLiveToeThread(thread);
                     const drive = (attempt) => {
                         if (thread.__ahToeFinished || attempt > 100) return;
                         try {
@@ -10965,6 +11024,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     const result = originalWq.apply(this, arguments);
                     if (!window.AH_TOE_LIVE_BATTLE) return result;
                     const thread = this;
+                    resetLiveToeThread(thread);
                     const drive = (attempt) => {
                         if (thread.__ahToeFinished || attempt > 100) return;
                         try {
@@ -11257,6 +11317,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             }
             installToeLiveSendBypass();
             installToeEndResponseWatch();
+            if (window.__ahToeLiveSequence && typeof window.__ahToeLiveSequence === 'object') {
+                window.__ahToeLiveSequence.__ahToeCibRan = false;
+            }
             window.AH_TOE_LIVE_BATTLE = (Number(window.AH_TOE_LIVE_BATTLE) || 0) + 1;
             const releaseLive = () => {
                 const next = (Number(window.AH_TOE_LIVE_BATTLE) || 1) - 1;
@@ -11265,6 +11328,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             return new Promise((resolve, reject) => {
                 let settled = false;
                 let timer = null;
+                let responseOutcome = null;
                 const finish = (fn, value) => {
                     if (settled) return;
                     settled = true;
@@ -11276,6 +11340,11 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     }
                     releaseLive();
                     fn(value);
+                };
+                const settleSuccess = (commandOutcome, rpcOutcome) => {
+                    const merged = mergeToeOutcomes(commandOutcome, rpcOutcome);
+                    console.log(`[${EXTENSION_NAME}] ToE end accepted`, merged);
+                    finish(resolve, merged);
                 };
                 const arm = (ms) => {
                     clearTimeout(timer);
@@ -11291,18 +11360,20 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         finish(reject, new Error(message));
                         return;
                     }
-                    console.log(`[${EXTENSION_NAME}] ToE end accepted`, outcome);
-                    finish(resolve, outcome);
+                    responseOutcome = outcome;
+                    if (!finishHandler?.key) {
+                        settleSuccess(null, outcome);
+                    }
                 };
                 if (finishHandler?.proto && finishHandler.key) {
                     const { proto, key, fn: originalFinish } = finishHandler;
                     proto[key] = function ahToeFinishHook(command) {
                         this.__ahToeCibRan = true;
-                        const outcome = readToeBattleOutcome(command);
                         try {
                             return originalFinish.apply(this, arguments);
                         } finally {
-                            finish(resolve, outcome);
+                            const commandOutcome = readToeBattleOutcome(command);
+                            settleSuccess(commandOutcome, responseOutcome);
                         }
                     };
                 }
@@ -11325,6 +11396,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             if (titans.length !== 5) throw new Error('ToE attack needs 5 titans');
             if (options.rivalId == null || options.rivalId === '') throw new Error('ToE rival is missing');
             installToeAutoSubmit();
+            await waitForPriorLiveToe();
             const found = await resolveToeRival(options.rivalId);
             const Team = findClass('game.data.storage.battle.BattleTeam');
             if (typeof Team !== 'function') throw new Error('Battle team class was not found');
@@ -12574,6 +12646,19 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             }
             delete window.__ahCounterSuggestTeardown;
         };
+
+        function scheduleToeHookWarmup() {
+            let attempts = 0;
+            const tick = () => {
+                installToeAutoSubmit();
+                const Thread = findClass('game.battle.controller.thread.TitanArenaBattleThread');
+                if (Thread?.prototype?.__ahToeAutoSubmit || attempts >= 120) return;
+                attempts += 1;
+                setTimeout(tick, 500);
+            };
+            tick();
+        }
+        scheduleToeHookWarmup();
 
         console.log(`${EXTENSION_NAME}: polling for ${POPUP_CLASS}, ${CD_ATTACK_POPUP_CLASS}, and ${CD_MAP_POPUP_CLASS} (observe getEnemyTeams); AHSimLab API ready`);
         return {
