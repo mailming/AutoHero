@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.34.58
+// @version      1.34.59
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.34.58';
+    const EXTENSION_VERSION = '1.34.59';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -5456,7 +5456,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         return { open, refreshAttackTeam };
     }
     // --- Counter Suggest panel (merged from Arena Counter Suggest HwH Ext) ---
-        const COUNTER_SUGGEST_VERSION = '1.34.58';
+        const COUNTER_SUGGEST_VERSION = '1.34.59';
     function initializeCounterSuggestPanel({ HWHClasses, HWHFuncs, Send, cheats, lib, training }) {
         let titanTrainingPageRef = null;
         const EXTENSION_NAME = 'Arena Counter Suggest';
@@ -10780,6 +10780,44 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             if (!thread || typeof thread !== 'object') return;
             thread.__ahToeFinished = false;
             thread.__ahToeFknCalled = false;
+            thread.__ahToeDriveActive = false;
+        }
+
+        function findActiveToeBattleThread() {
+            if (window.__ahToeLiveThread && typeof window.__ahToeLiveThread === 'object') {
+                return window.__ahToeLiveThread;
+            }
+            const threadName = 'game.battle.controller.thread.TitanArenaBattleThread';
+            const ThreadCls = findClass(threadName);
+            const seen = new Set();
+            const walk = (obj, depth) => {
+                if (!obj || depth > 7 || typeof obj !== 'object' || seen.has(obj)) return null;
+                seen.add(obj);
+                if (ThreadCls && obj.__class__ === ThreadCls) return obj;
+                if (classNameOf(obj) === threadName) return obj;
+                for (const value of safeObjectValues(obj)) {
+                    const found = walk(value, depth + 1);
+                    if (found) return found;
+                }
+                return null;
+            };
+            return walk(gameModelInstance(), 0)
+                || walk(window.__ahToeLiveSequence, 0)
+                || null;
+        }
+
+        function scheduleKickLiveToeDrive() {
+            if (!window.AH_TOE_LIVE_BATTLE) return;
+            const kick = (attempt) => {
+                if (!window.AH_TOE_LIVE_BATTLE || attempt > 150) return;
+                const thread = findActiveToeBattleThread();
+                if (thread) {
+                    beginLiveToeBattleDrive(thread, null, null);
+                    return;
+                }
+                setTimeout(() => kick(attempt + 1), 100);
+            };
+            setTimeout(() => kick(0), 50);
         }
 
         async function waitForPriorLiveToe(maxWaitMs = 120000) {
@@ -10817,7 +10855,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 const original = proto.sDn;
                 proto.sDn = function ahToeSdn(command) {
                     window.__ahToeLiveSequence = this;
-                    return original.apply(this, arguments);
+                    const result = original.apply(this, arguments);
+                    if (window.AH_TOE_LIVE_BATTLE) scheduleKickLiveToeDrive();
+                    return result;
                 };
                 proto.__ahToeSdn = true;
                 return;
@@ -10826,7 +10866,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 const originalStart = proto.start;
                 proto.start = function ahToeStart() {
                     window.__ahToeLiveSequence = this;
-                    return originalStart.apply(this, arguments);
+                    const result = originalStart.apply(this, arguments);
+                    if (window.AH_TOE_LIVE_BATTLE) scheduleKickLiveToeDrive();
+                    return result;
                 };
                 proto.__ahToeSdn = true;
             }
@@ -10977,9 +11019,12 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         }
 
         function beginLiveToeBattleDrive(thread, arg, skipKey) {
-            if (!window.AH_TOE_LIVE_BATTLE) return;
+            if (!window.AH_TOE_LIVE_BATTLE || !thread) return;
+            if (thread.__ahToeDriveActive) return;
+            thread.__ahToeDriveActive = true;
             window.__ahToeLiveThread = thread;
             resetLiveToeThread(thread);
+            thread.__ahToeDriveActive = true;
             if (skipKey && arg && typeof arg === 'object') arg[skipKey] = true;
             thread.MGd = true;
             const state = {};
@@ -10989,7 +11034,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         function forceLiveToeEndAfterTimeout() {
             try {
                 const sequence = window.__ahToeLiveSequence;
-                const thread = window.__ahToeLiveThread;
+                const thread = findActiveToeBattleThread();
                 if (!window.AH_TOE_LIVE_BATTLE || !sequence || !thread || typeof sequence.Fkn !== 'function') {
                     return;
                 }
@@ -11021,6 +11066,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 if (!store[key]) store[key] = unwrapToeStartFn(proto[key]);
                 const original = store[key];
                 proto[key] = function ahToeLiveStart(arg) {
+                    window.__ahToeLiveThread = this;
                     if (window.AH_TOE_LIVE_BATTLE && skipKey && arg && typeof arg === 'object') {
                         arg[skipKey] = true;
                     }
@@ -11383,6 +11429,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                             if (err) finish(reject, new Error(`ToE battle did not start (${err})`));
                         });
                     }
+                    scheduleKickLiveToeDrive();
                 } catch (error) {
                     finish(reject, error);
                 }
