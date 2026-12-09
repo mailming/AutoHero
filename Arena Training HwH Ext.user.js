@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.34.55
+// @version      1.34.56
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.34.55';
+    const EXTENSION_VERSION = '1.34.56';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -10476,19 +10476,35 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             return null;
         }
 
-        /** TitanArenaBattleSequence end-command handler (was Cib; newer builds use ejb). */
+        /** TitanArenaBattleSequence end-command handler (was Cib; 2233568+ builds use ejb). */
         function resolveToeFinishHandler(Sequence) {
             const proto = Sequence?.prototype;
             if (!proto) return null;
             if (typeof proto.Cib === 'function') {
                 return { key: 'Cib', fn: proto.Cib, proto };
             }
+            if (typeof proto.ejb === 'function') {
+                return { key: 'ejb', fn: proto.ejb, proto };
+            }
             const match = findPrototypeMethodWithKey(proto, (_key, fn) => {
                 if (fn.length !== 1) return false;
                 const src = Function.prototype.toString.call(fn);
+                if (src.includes('.YI()') && (src.includes('.fl.YRn') || src.includes('this.mth='))) {
+                    return true;
+                }
                 return src.includes('this.mth=') && src.includes('.YI()') && src.includes('.jai(');
             });
             return match ? { key: match.key, fn: match.fn, proto: match.proto } : null;
+        }
+
+        function resolveRpcCallName(call, callsIdent) {
+            if (call?.name) return call.name;
+            const ident = call?.ident;
+            if (!ident || !callsIdent || typeof callsIdent !== 'object') return null;
+            for (const name of Object.keys(callsIdent)) {
+                if (callsIdent[name] === ident) return name;
+            }
+            return null;
         }
 
         function invokeToeFinishHandler(sequence, command) {
@@ -10689,6 +10705,11 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 const call = args[1];
                 if (event === 'checkChangeSend' && call?.name === 'titanArenaEndBattle' && window.AH_TOE_LIVE_BATTLE) {
                     console.log(`[${EXTENSION_NAME}] live ToE end — sending without salvage`);
+                    try {
+                        toeEndSentHook?.();
+                    } catch (hookError) {
+                        console.warn(`[${EXTENSION_NAME}] toeEndSentHook failed:`, hookError);
+                    }
                     return true;
                 }
                 return original(event, ...args);
@@ -10718,8 +10739,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         function installToeEndResponseWatch() {
             const Events = window.HWHFuncs?.Events;
             if (!Events?.on || Events.__ahToeEndWatch) return;
-            Events.on('checkChangeResponse', (_xhr, call) => {
-                if (call?.name !== 'titanArenaEndBattle' || typeof toeEndResponseHook !== 'function') return;
+            Events.on('checkChangeResponse', (_xhr, call, callsIdent) => {
+                const rpcName = resolveRpcCallName(call, callsIdent);
+                if (rpcName !== 'titanArenaEndBattle' || typeof toeEndResponseHook !== 'function') return;
                 const error = call.result?.error;
                 if (error) {
                     toeEndResponseHook(null, error);
@@ -10907,6 +10929,40 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         arg.fCb = true;
                     }
                     const result = originalVq.apply(this, arguments);
+                    if (!window.AH_TOE_LIVE_BATTLE) return result;
+                    const thread = this;
+                    const drive = (attempt) => {
+                        if (thread.__ahToeFinished || attempt > 100) return;
+                        try {
+                            let battle = null;
+                            forEachObjectValue(thread, (value) => {
+                                if (battle || value?.__class__ !== BattleCls) return;
+                                battle = value;
+                            });
+                            if (battle && typeof battle.oBe === 'function') {
+                                battle.oBe();
+                            }
+                        } catch (error) {
+                            if (attempt === 0) {
+                                console.warn(`[${EXTENSION_NAME}] ToE auto skip failed:`, error);
+                            }
+                        }
+                        if (!thread.__ahToeFinished) {
+                            setTimeout(() => drive(attempt + 1), 250);
+                        }
+                    };
+                    setTimeout(() => drive(0), 100);
+                    return result;
+                };
+                proto.__ahToeAutoSubmit = true;
+            } else if (proto && !proto.__ahToeAutoSubmit && typeof proto.wQ === 'function') {
+                const originalWq = proto.wQ;
+                const BattleCls = findClass('game.battle.controller.thread.Battle');
+                proto.wQ = function ahToeAutoWq(arg) {
+                    if (window.AH_TOE_LIVE_BATTLE && arg && typeof arg === 'object') {
+                        arg.gCb = true;
+                    }
+                    const result = originalWq.apply(this, arguments);
                     if (!window.AH_TOE_LIVE_BATTLE) return result;
                     const thread = this;
                     const drive = (attempt) => {
@@ -11177,7 +11233,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 : (typeof command?.OI === 'function' ? !!command.OI() : false);
             const attackScoreEarned = typeof command?.Qwb === 'function'
                 ? command.Qwb()
-                : (typeof command?.hwb === 'function' ? command.hwb() : null);
+                : (typeof command?.Rwb === 'function'
+                    ? command.Rwb()
+                    : (typeof command?.hwb === 'function' ? command.hwb() : null));
             const attackScore = typeof command?.WKe === 'function'
                 ? command.WKe()
                 : (typeof command?.kKe === 'function' ? command.kKe() : null);
