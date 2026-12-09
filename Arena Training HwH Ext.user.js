@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.34.60
+// @version      1.34.61
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.34.60';
+    const EXTENSION_VERSION = '1.34.61';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -5456,7 +5456,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         return { open, refreshAttackTeam };
     }
     // --- Counter Suggest panel (merged from Arena Counter Suggest HwH Ext) ---
-        const COUNTER_SUGGEST_VERSION = '1.34.60';
+        const COUNTER_SUGGEST_VERSION = '1.34.61';
     function initializeCounterSuggestPanel({ HWHClasses, HWHFuncs, Send, cheats, lib, training }) {
         let titanTrainingPageRef = null;
         const EXTENSION_NAME = 'Arena Counter Suggest';
@@ -10365,6 +10365,92 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             };
         }
 
+        let toeBattleSeedSendDepth = 0;
+        let toeBattleSeedSendOriginal = null;
+        const toeBattleSeedCaptureSessions = new Set();
+
+        function absorbToeBattleSeedApiResult(session, apiResult) {
+            if (!session || !apiResult?.results) return;
+            for (const row of apiResult.results) {
+                const resp = row?.result?.response;
+                if (!resp) continue;
+                if (!resp.issueProof && resp.seed == null) continue;
+                const seed = normalizeUint32Seed(resp.seed);
+                if (seed != null) {
+                    session.rs.push(seed);
+                }
+                if (resp.issueProof) {
+                    session.lastProof = structuredClone(resp.issueProof);
+                    session.proof = session.lastProof;
+                    session.sawReseed = true;
+                }
+            }
+        }
+
+        function installBattleSeedCapture(session) {
+            const unsubs = [];
+            toeBattleSeedCaptureSessions.add(session);
+            unsubs.push(() => toeBattleSeedCaptureSessions.delete(session));
+
+            const Events = window.HWHFuncs?.Events || window.Events || null;
+            if (Events?.on) {
+                const onSend = async (_xhr, call) => {
+                    if (call?.name === 'battleSeed_next') session.sawReseed = true;
+                };
+                const onResponse = async (_xhr, call) => {
+                    if (call?.name !== 'battleSeed_next') return;
+                    const resp = call.result?.response;
+                    if (!resp) return;
+                    absorbToeBattleSeedApiResult(session, { results: [{ result: { response: resp } }] });
+                };
+                Events.on('checkChangeSend', onSend);
+                Events.on('checkChangeResponse', onResponse);
+                unsubs.push(() => {
+                    Events.off('checkChangeSend', onSend);
+                    Events.off('checkChangeResponse', onResponse);
+                });
+            }
+
+            const SendFn = typeof window.Send === 'function' ? window.Send : (typeof Send === 'function' ? Send : null);
+            if (SendFn) {
+                if (toeBattleSeedSendDepth === 0) {
+                    toeBattleSeedSendOriginal = SendFn;
+                    window.Send = async function toeBattleSeedSendWrap(json, pr) {
+                        let sawBattleSeedNext = false;
+                        try {
+                            const body = typeof json === 'string' ? JSON.parse(json) : json;
+                            const calls = body?.calls;
+                            if (Array.isArray(calls)) {
+                                for (const call of calls) {
+                                    if (call?.name === 'battleSeed_next') {
+                                        sawBattleSeedNext = true;
+                                        for (const s of toeBattleSeedCaptureSessions) s.sawReseed = true;
+                                    }
+                                }
+                            }
+                        } catch (_) { /* ignore */ }
+                        const result = await toeBattleSeedSendOriginal.call(this, json, pr);
+                        if (sawBattleSeedNext || [...toeBattleSeedCaptureSessions].some((s) => s.sawReseed)) {
+                            for (const s of toeBattleSeedCaptureSessions) {
+                                absorbToeBattleSeedApiResult(s, result);
+                            }
+                        }
+                        return result;
+                    };
+                }
+                toeBattleSeedSendDepth += 1;
+                unsubs.push(() => {
+                    toeBattleSeedSendDepth = Math.max(0, toeBattleSeedSendDepth - 1);
+                    if (toeBattleSeedSendDepth === 0 && toeBattleSeedSendOriginal) {
+                        window.Send = toeBattleSeedSendOriginal;
+                        toeBattleSeedSendOriginal = null;
+                    }
+                });
+            }
+
+            return () => unsubs.forEach((fn) => fn());
+        }
+
         function shapeToeProgressWave(wave, battle, session) {
             const shaped = { ...wave };
             const startSeed = normalizeUint32Seed(battle?.seed ?? shaped.seed);
@@ -10375,7 +10461,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             const sessionRs = session?.rs?.map((seed) => normalizeUint32Seed(seed) ?? seed) ?? [];
             const rs = calcRs.length ? calcRs : sessionRs;
             if (rs.length) shaped.rs = rs;
-            const proof = shaped.proof || session?.proof;
+            const proof = shaped.proof || session?.lastProof || session?.proof;
             if (proof) {
                 shaped.proof = structuredClone(proof);
                 if (shaped.proof.rejectedCount == null) shaped.proof.rejectedCount = 0;
@@ -10406,8 +10492,8 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         async function calcTitanArenaBattle(battle) {
             const battleType = 'get_titanClanPvp';
             const needsProof = !!battle?.effects?.ultReseed;
-            const session = { rs: [], proof: null, sawReseed: false };
-            const uninstall = needsProof ? installToeSeedCapture(session) : () => {};
+            const session = { rs: [], lastProof: null, proof: null, sawReseed: false };
+            const uninstall = needsProof ? installBattleSeedCapture(session) : () => {};
             try {
                 const calcFn = window.BattleCalc || cheats.BattleCalc;
                 const calc = await new Promise((resolve, reject) => {
