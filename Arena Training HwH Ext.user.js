@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.34.57
+// @version      1.34.58
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.34.57';
+    const EXTENSION_VERSION = '1.34.58';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -5456,7 +5456,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         return { open, refreshAttackTeam };
     }
     // --- Counter Suggest panel (merged from Arena Counter Suggest HwH Ext) ---
-        const COUNTER_SUGGEST_VERSION = '1.34.36';
+        const COUNTER_SUGGEST_VERSION = '1.34.58';
     function initializeCounterSuggestPanel({ HWHClasses, HWHFuncs, Send, cheats, lib, training }) {
         let titanTrainingPageRef = null;
         const EXTENSION_NAME = 'Arena Counter Suggest';
@@ -10926,6 +10926,116 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             }
         }
 
+        const TOE_DRIVE_VER = 3;
+        let toeLiveAttackTail = Promise.resolve();
+
+        function findLiveToeBattleWave(thread) {
+            const BattleCls = findClass('game.battle.controller.thread.Battle');
+            if (!thread) return null;
+            if (thread.FG && (typeof thread.FG.oBe === 'function' || typeof thread.FG.EAe === 'function')) {
+                return thread.FG;
+            }
+            let wave = null;
+            forEachObjectValue(thread, (value) => {
+                if (wave) return;
+                const name = classNameOf(value);
+                if (name === 'game.battle.controller.thread.Battle' || (BattleCls && value?.__class__ === BattleCls)) {
+                    wave = value;
+                }
+            });
+            return wave;
+        }
+
+        function driveLiveToeBattleForward(thread, attempt, state = {}) {
+            if (!thread || thread.__ahToeFinished || attempt > 120) return;
+            if (window.AH_TOE_LIVE_BATTLE) window.__ahToeLiveThread = thread;
+            try {
+                thread.MGd = true;
+                const ui = typeof thread.Cu === 'function' ? thread.Cu() : thread.D2;
+                if (ui?.Sr?.hza && typeof ui.Sr.hza.C$ === 'function') ui.Sr.hza.C$(true);
+                const wave = findLiveToeBattleWave(thread);
+                if (wave) {
+                    if (typeof wave.oBe === 'function') wave.oBe();
+                    else if (typeof wave.EAe === 'function') wave.EAe();
+                    const clock = wave.mc?.pd || wave.mc?.nd;
+                    if (Number(clock?.time) > 0 && !state.forwarded) {
+                        state.forwarded = true;
+                        console.log(`[${EXTENSION_NAME}] ToE battle fast-forwarded (attempt ${attempt})`);
+                    }
+                } else if (attempt >= 6 && thread.wd && typeof thread.UPk === 'function' && !thread.Bpb) {
+                    thread.UPk();
+                }
+            } catch (error) {
+                if (!state.warned) {
+                    state.warned = true;
+                    console.warn(`[${EXTENSION_NAME}] ToE auto submit failed:`, error);
+                }
+            }
+            if (!thread.__ahToeFinished) {
+                setTimeout(() => driveLiveToeBattleForward(thread, attempt + 1, state), 250);
+            }
+        }
+
+        function beginLiveToeBattleDrive(thread, arg, skipKey) {
+            if (!window.AH_TOE_LIVE_BATTLE) return;
+            window.__ahToeLiveThread = thread;
+            resetLiveToeThread(thread);
+            if (skipKey && arg && typeof arg === 'object') arg[skipKey] = true;
+            thread.MGd = true;
+            const state = {};
+            setTimeout(() => driveLiveToeBattleForward(thread, 0, state), 50);
+        }
+
+        function forceLiveToeEndAfterTimeout() {
+            try {
+                const sequence = window.__ahToeLiveSequence;
+                const thread = window.__ahToeLiveThread;
+                if (!window.AH_TOE_LIVE_BATTLE || !sequence || !thread || typeof sequence.Fkn !== 'function') {
+                    return;
+                }
+                console.warn(`[${EXTENSION_NAME}] ToE submit timed out — forcing end send`);
+                thread.__ahToeFinished = true;
+                sequence.Fkn(thread);
+            } catch (error) {
+                console.warn(`[${EXTENSION_NAME}] ToE forced end failed:`, error);
+            }
+        }
+
+        function unwrapToeStartFn(fn) {
+            let cur = fn;
+            const seen = new Set();
+            while (cur && typeof cur === 'function' && !seen.has(cur)) {
+                seen.add(cur);
+                const next = cur.__ahToeOrigStart || cur.__ahToeOriginal;
+                if (!next || next === cur) break;
+                cur = next;
+            }
+            return cur;
+        }
+
+        function installToeThreadDrive(proto) {
+            if (!proto || proto.__ahToeDriveVer === TOE_DRIVE_VER) return;
+            const attach = (key, skipKey) => {
+                if (typeof proto[key] !== 'function') return false;
+                const store = proto.__ahToeOrigStart || (proto.__ahToeOrigStart = {});
+                if (!store[key]) store[key] = unwrapToeStartFn(proto[key]);
+                const original = store[key];
+                proto[key] = function ahToeLiveStart(arg) {
+                    if (window.AH_TOE_LIVE_BATTLE && skipKey && arg && typeof arg === 'object') {
+                        arg[skipKey] = true;
+                    }
+                    const result = original.apply(this, arguments);
+                    beginLiveToeBattleDrive(this, arg, null);
+                    return result;
+                };
+                proto[key].__ahToeOrigStart = original;
+                return true;
+            };
+            if (!(attach('wQ', 'gCb') || attach('vQ', 'fCb') || attach('Dm', null))) return;
+            proto.__ahToeDriveVer = TOE_DRIVE_VER;
+            proto.__ahToeAutoSubmit = true;
+        }
+
         function installToeAutoSubmit() {
             installToeLiveSendBypass();
             installToeSafeSkip();
@@ -10934,122 +11044,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             installToeEndResponseWatch();
             const Thread = findClass('game.battle.controller.thread.TitanArenaBattleThread');
             const proto = Thread?.prototype;
-            if (proto && !proto.__ahToeAutoSubmit && typeof proto.Dm === 'function') {
-                const originalDm = proto.Dm;
-                proto.Dm = function ahToeAutoDm() {
-                    if (window.AH_TOE_LIVE_BATTLE) resetLiveToeThread(this);
-                    // Ask the game to skip as soon as the wave starts, win or loss.
-                    this.MGd = true;
-                    const result = originalDm.apply(this, arguments);
-                    const thread = this;
-                    let forwarded = false;
-                    let skipError = '';
-                    // Do not call mU().then(). The game stores one completion callback
-                    // there, and a second listener replaces the submit.
-                    const drive = (attempt) => {
-                        if (thread.__ahToeFinished) {
-                            console.log(`[${EXTENSION_NAME}] ToE battle finished, submitting`);
-                            return;
-                        }
-                        try {
-                            const ui = typeof thread.Cu === 'function' ? thread.Cu() : thread.D2;
-                            if (ui?.Sr?.hza && typeof ui.Sr.hza.C$ === 'function') ui.Sr.hza.C$(true);
-                            const wave = thread.FG;
-                            const skipReady = !!(wave && wave.mc && wave.Psa && wave.wd && typeof wave.EAe === 'function');
-                            if (!forwarded && skipReady) {
-                                wave.EAe();
-                                const time = Number(wave.mc?.nd?.time);
-                                if (time > 0) {
-                                    forwarded = true;
-                                    console.log(`[${EXTENSION_NAME}] ToE battle fast-forwarded to submit`);
-                                }
-                            } else if (!wave && attempt >= 8 && thread.wd && typeof thread.UPk === 'function' && !thread.Bpb) {
-                                thread.UPk();
-                            }
-                        } catch (error) {
-                            const message = error?.message || String(error);
-                            if (message !== skipError) {
-                                skipError = message;
-                                console.warn(`[${EXTENSION_NAME}] ToE auto submit failed:`, error);
-                            }
-                        }
-                        if (!thread.__ahToeFinished && attempt < 100) setTimeout(() => drive(attempt + 1), 250);
-                    };
-                    setTimeout(() => drive(0), 100);
-                    return result;
-                };
-                proto.__ahToeAutoSubmit = true;
-            } else if (proto && !proto.__ahToeAutoSubmit && typeof proto.vQ === 'function') {
-                const originalVq = proto.vQ;
-                const BattleCls = findClass('game.battle.controller.thread.Battle');
-                proto.vQ = function ahToeAutoVq(arg) {
-                    if (window.AH_TOE_LIVE_BATTLE && arg && typeof arg === 'object') {
-                        arg.fCb = true;
-                    }
-                    const result = originalVq.apply(this, arguments);
-                    if (!window.AH_TOE_LIVE_BATTLE) return result;
-                    const thread = this;
-                    resetLiveToeThread(thread);
-                    const drive = (attempt) => {
-                        if (thread.__ahToeFinished || attempt > 100) return;
-                        try {
-                            let battle = null;
-                            forEachObjectValue(thread, (value) => {
-                                if (battle || value?.__class__ !== BattleCls) return;
-                                battle = value;
-                            });
-                            if (battle && typeof battle.oBe === 'function') {
-                                battle.oBe();
-                            }
-                        } catch (error) {
-                            if (attempt === 0) {
-                                console.warn(`[${EXTENSION_NAME}] ToE auto skip failed:`, error);
-                            }
-                        }
-                        if (!thread.__ahToeFinished) {
-                            setTimeout(() => drive(attempt + 1), 250);
-                        }
-                    };
-                    setTimeout(() => drive(0), 100);
-                    return result;
-                };
-                proto.__ahToeAutoSubmit = true;
-            } else if (proto && !proto.__ahToeAutoSubmit && typeof proto.wQ === 'function') {
-                const originalWq = proto.wQ;
-                const BattleCls = findClass('game.battle.controller.thread.Battle');
-                proto.wQ = function ahToeAutoWq(arg) {
-                    if (window.AH_TOE_LIVE_BATTLE && arg && typeof arg === 'object') {
-                        arg.gCb = true;
-                    }
-                    const result = originalWq.apply(this, arguments);
-                    if (!window.AH_TOE_LIVE_BATTLE) return result;
-                    const thread = this;
-                    resetLiveToeThread(thread);
-                    const drive = (attempt) => {
-                        if (thread.__ahToeFinished || attempt > 100) return;
-                        try {
-                            let battle = null;
-                            forEachObjectValue(thread, (value) => {
-                                if (battle || value?.__class__ !== BattleCls) return;
-                                battle = value;
-                            });
-                            if (battle && typeof battle.oBe === 'function') {
-                                battle.oBe();
-                            }
-                        } catch (error) {
-                            if (attempt === 0) {
-                                console.warn(`[${EXTENSION_NAME}] ToE auto skip failed:`, error);
-                            }
-                        }
-                        if (!thread.__ahToeFinished) {
-                            setTimeout(() => drive(attempt + 1), 250);
-                        }
-                    };
-                    setTimeout(() => drive(0), 100);
-                    return result;
-                };
-                proto.__ahToeAutoSubmit = true;
-            }
+            installToeThreadDrive(proto);
             if (proto && !proto.__ahToeFinishMark && typeof proto.xBj === 'function') {
                 const originalXBj = proto.xBj;
                 proto.xBj = function ahToeXBj() {
@@ -11348,7 +11343,10 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 };
                 const arm = (ms) => {
                     clearTimeout(timer);
-                    timer = setTimeout(() => finish(reject, new Error('ToE battle did not submit')), ms);
+                    timer = setTimeout(() => {
+                        forceLiveToeEndAfterTimeout();
+                        finish(reject, new Error('ToE battle did not submit'));
+                    }, ms);
                 };
                 arm(25000);
                 // The end command is already built, win or loss. Don't keep the
@@ -11396,7 +11394,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             if (titans.length !== 5) throw new Error('ToE attack needs 5 titans');
             if (options.rivalId == null || options.rivalId === '') throw new Error('ToE rival is missing');
             installToeAutoSubmit();
-            await waitForPriorLiveToe();
+            const runAttack = async () => {
             const found = await resolveToeRival(options.rivalId);
             const Team = findClass('game.data.storage.battle.BattleTeam');
             if (typeof Team !== 'function') throw new Error('Battle team class was not found');
@@ -11428,6 +11426,10 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 titans: applied,
                 lineup,
             };
+            };
+            const resultPromise = toeLiveAttackTail.then(runAttack);
+            toeLiveAttackTail = resultPromise.catch(() => {});
+            return resultPromise;
         }
 
         function pickMaxSuggestTitanLine(payload, minMaxWinRate) {
@@ -12652,7 +12654,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             const tick = () => {
                 installToeAutoSubmit();
                 const Thread = findClass('game.battle.controller.thread.TitanArenaBattleThread');
-                if (Thread?.prototype?.__ahToeAutoSubmit || attempts >= 120) return;
+                if (Thread?.prototype?.__ahToeDriveVer === TOE_DRIVE_VER || attempts >= 120) return;
                 attempts += 1;
                 setTimeout(tick, 500);
             };
