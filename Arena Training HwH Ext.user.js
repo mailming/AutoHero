@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.34.47
+// @version      1.34.52
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,14 +16,14 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.34.47';
+    const EXTENSION_VERSION = '1.34.52';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
     /** Minimum settle time after load before auto-start may begin waiting on Auto Daily. */
     const AUTO_START_DELAY_MS = 5 * 60_000;
-    /** How often to re-check Auto Daily / dungeon / AutoBattle busy flags. */
-    const AUTO_START_POLL_MS = 60_000;
+    /** How often to re-check while Auto Daily / dungeon / AutoBattle block training (auto-start + loop yield). */
+    const HIGHER_PRIORITY_POLL_MS = 5 * 60_000;
     /** Retry binding Auto Arena Training checkbox until HWH settings UI exists. */
     const AUTO_START_BIND_RETRY_MS = 500;
     const AUTO_START_BIND_RETRY_MAX_MS = 60_000;
@@ -104,12 +104,11 @@
         };
     }
 
-    /** True while Auto Daily / AutoBattle / dungeon should outrank arena training. */
+    /** True while Auto Daily / AutoBattle / dungeon should outrank arena training (auto-start + loop yield). */
     function isHigherPriorityBusy() {
-        // Do not block on HWH_AUTO_DAILY_RUNNING alone — Do All can sit idle between tasks while
-        // manual Arena / Counter Suggest ToE should still work when AutoBattle is not active.
         return !!(
-            window.HWH_AUTOBATTLE_RUNNING
+            window.HWH_AUTO_DAILY_RUNNING
+            || window.HWH_AUTOBATTLE_RUNNING
             || window.HWH_DUNGEON_RUNNING
             || window.HWH_DUNGEON_BATTLE_OPEN
         );
@@ -117,9 +116,36 @@
 
     function describeHigherPriorityBusy() {
         const parts = [];
+        if (window.HWH_AUTO_DAILY_RUNNING) parts.push('Auto Daily');
         if (window.HWH_AUTOBATTLE_RUNNING) parts.push('AutoBattle');
         if (window.HWH_DUNGEON_RUNNING || window.HWH_DUNGEON_BATTLE_OPEN) parts.push('Dungeon');
         return parts.join(' + ') || 'higher-priority work';
+    }
+
+    /**
+     * Poll until higher-priority flags clear or shouldCancel() is true.
+     * onBeginWait(busyLabel) runs once per wait session (log / progress).
+     */
+    async function delayWhileHigherPriorityBusy({
+        shouldCancel = () => false,
+        onBeginWait = null,
+        scheduleSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    } = {}) {
+        let announced = false;
+        while (isHigherPriorityBusy()) {
+            if (shouldCancel()) {
+                return false;
+            }
+            if (!announced) {
+                announced = true;
+                onBeginWait?.(describeHigherPriorityBusy());
+            }
+            await scheduleSleep(HIGHER_PRIORITY_POLL_MS);
+            if (shouldCancel()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     function registerSettingsCheckbox() {
@@ -237,23 +263,20 @@
     }
 
     async function waitForHigherPriorityIdle(HWHFuncs, waitToken) {
-        let loggedBusy = false;
-        while (isHigherPriorityBusy()) {
-            if (waitToken !== autoStartWaitToken || !isAutoStartEnabled(HWHFuncs)) {
-                return false;
-            }
-            const busyLabel = describeHigherPriorityBusy();
-            if (!loggedBusy) {
+        const ok = await delayWhileHigherPriorityBusy({
+            shouldCancel: () => waitToken !== autoStartWaitToken || !isAutoStartEnabled(HWHFuncs),
+            onBeginWait: (busyLabel) => {
                 console.log(`[Arena Training] Waiting for ${busyLabel} to finish before auto-start`);
-                loggedBusy = true;
-            }
-            HWHFuncs.setProgress?.(`Arena Training: waiting for ${busyLabel}...`, true);
-            await new Promise((resolve) => {
-                autoStartTimer = setTimeout(resolve, AUTO_START_POLL_MS);
-            });
-            autoStartTimer = null;
-        }
-        return waitToken === autoStartWaitToken && isAutoStartEnabled(HWHFuncs);
+                HWHFuncs.setProgress?.(`Arena Training: waiting for ${busyLabel}...`, true);
+            },
+            scheduleSleep: (ms) => new Promise((resolve) => {
+                autoStartTimer = setTimeout(() => {
+                    autoStartTimer = null;
+                    resolve();
+                }, ms);
+            }),
+        });
+        return ok && waitToken === autoStartWaitToken && isAutoStartEnabled(HWHFuncs);
     }
 
     function scheduleAutoStart(training, HWHFuncs) {
@@ -1855,6 +1878,8 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         let opponentsCache = null;
         let opponentsMeta = { myPlace: null, serverId: null };
         let statusListener = null;
+        /** One shared yield loop so BattleCalc sims do not each sleep a full poll interval. */
+        let higherPriorityYieldTask = null;
 
         function sleep(ms) {
             return new Promise((resolve) => setTimeout(resolve, ms));
@@ -1882,8 +1907,40 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             };
         }
 
+        /** Yield CPU while Do All / ToE / dungeon / AutoBattle are active (does not block manual ▶ start). */
+        async function waitWhileHigherPriorityBusy() {
+            if (stopRequested || !isHigherPriorityBusy()) {
+                return;
+            }
+            if (!higherPriorityYieldTask) {
+                higherPriorityYieldTask = (async () => {
+                    let didYield = false;
+                    try {
+                        const ok = await delayWhileHigherPriorityBusy({
+                            shouldCancel: () => stopRequested,
+                            onBeginWait: (busyLabel) => {
+                                didYield = true;
+                                console.log(`[Arena Training] Yielding to ${busyLabel}`);
+                                status.message = `Waiting for ${busyLabel}`;
+                                emitStatusChange();
+                                HWHFuncs.setProgress?.(`Arena Training: waiting for ${busyLabel}...`, true);
+                            },
+                            scheduleSleep: (ms) => sleep(ms),
+                        });
+                        if (ok && didYield && !stopRequested) {
+                            HWHFuncs.setProgress?.('Arena Training: resuming after Auto Daily / battles...', true);
+                        }
+                    } finally {
+                        higherPriorityYieldTask = null;
+                    }
+                })();
+            }
+            await higherPriorityYieldTask;
+        }
+
         /** Cooperative pause: waits between sims/combos/rounds until resume() or stop(). */
         async function waitWhilePaused() {
+            await waitWhileHigherPriorityBusy();
             if (!paused || stopRequested) return;
             let announced = false;
             while (paused && !stopRequested) {
