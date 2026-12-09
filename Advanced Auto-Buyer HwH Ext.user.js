@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Advanced Auto-Buyer HwH Ext
 // @namespace    HeroWarsHelper.AdvancedAutoBuyer
-// @version      1.11
-// @description  Slot-ID auto-buyer for standard shops, Secret Wealth (shopBuy …0026), and Clan Raid (Mon–Wed). Per-shop Run for testing.
+// @version      1.12
+// @description  Slot-ID auto-buyer for standard shops, Secret Wealth (shopBuy …0026), and Clan Raid (Mon–Wed). Checks slot availability and affordability (like HWH shop 1).
 // @author       YourName & Coding Partner
 // @match        https://www.hero-wars.com/*
 // @match        https://apps-1701433570146040.apps.fbsbx.com/*
@@ -146,6 +146,123 @@
             return keys.some(k => k === 'gold' || k === 'coin' || k === 'consumable' || k === 'starmoney');
         }
 
+        /** Lookup slot by configured id (matches HWH buyInStoreForGold: shops[1].slots[i]). */
+        function getShopSlot(shopData, slotId) {
+            if (!shopData || !shopData.slots) return null;
+            const slots = shopData.slots;
+            return slots[slotId] || slots[String(slotId)] || slots[Number(slotId)] || null;
+        }
+
+        /** Standard shop slot can still be purchased (shopGetAll). */
+        function isStandardSlotAvailable(slot) {
+            if (!slot || typeof slot !== 'object') return false;
+            return slot.bought !== true;
+        }
+
+        function unwrapApiPayload(value) {
+            if (Array.isArray(value)) return value[0];
+            return value;
+        }
+
+        /** Gold / inventory / emeralds snapshot for affordability (see buyInStoreForGold, buyHeroFragments). */
+        function createPurchaseWallet(userInfo, inventory) {
+            const user = unwrapApiPayload(userInfo) || {};
+            const inv = unwrapApiPayload(inventory) || {};
+            return {
+                gold: Number(user.gold) || 0,
+                starMoney: Number(user.starMoney) || 0,
+                inv: inv && typeof inv === 'object' ? inv : {}
+            };
+        }
+
+        function readGoldCost(cost) {
+            if (!cost || cost.gold == null) return null;
+            if (typeof cost.gold === 'number') return cost.gold;
+            if (typeof cost.gold === 'string' && cost.gold !== '' && !isNaN(Number(cost.gold))) {
+                return Number(cost.gold);
+            }
+            if (typeof cost.gold === 'object') {
+                const first = Object.values(cost.gold)[0];
+                const n = Number(first);
+                return Number.isFinite(n) ? n : null;
+            }
+            return null;
+        }
+
+        function readInventoryCost(cost, walletType) {
+            const bucket = cost && cost[walletType];
+            if (!bucket || typeof bucket !== 'object') return null;
+            const entries = Object.entries(bucket);
+            if (entries.length === 0) return null;
+            const [id, amount] = entries[0];
+            const n = Number(amount);
+            if (!Number.isFinite(n)) return null;
+            return { walletType, id: String(id), amount: n };
+        }
+
+        function readStarmoneyCost(cost) {
+            if (!cost || cost.starmoney == null) return null;
+            if (typeof cost.starmoney === 'number') return cost.starmoney;
+            if (typeof cost.starmoney === 'object') {
+                const first = Object.values(cost.starmoney)[0];
+                const n = Number(first);
+                return Number.isFinite(n) ? n : null;
+            }
+            const n = Number(cost.starmoney);
+            return Number.isFinite(n) ? n : null;
+        }
+
+        function canAffordSlotCost(cost, wallet) {
+            if (!cost || !wallet) return false;
+
+            const goldCost = readGoldCost(cost);
+            if (goldCost != null) {
+                return wallet.gold >= goldCost;
+            }
+
+            const starmoneyCost = readStarmoneyCost(cost);
+            if (starmoneyCost != null) {
+                return wallet.starMoney >= starmoneyCost;
+            }
+
+            for (const walletType of ['coin', 'consumable']) {
+                const parsed = readInventoryCost(cost, walletType);
+                if (!parsed) continue;
+                const stock = wallet.inv[parsed.walletType]?.[parsed.id]
+                    ?? wallet.inv[parsed.walletType]?.[Number(parsed.id)]
+                    ?? 0;
+                return Number(stock) >= parsed.amount;
+            }
+
+            return false;
+        }
+
+        function deductSlotCost(cost, wallet) {
+            if (!cost || !wallet) return;
+
+            const goldCost = readGoldCost(cost);
+            if (goldCost != null) {
+                wallet.gold -= goldCost;
+                return;
+            }
+
+            const starmoneyCost = readStarmoneyCost(cost);
+            if (starmoneyCost != null) {
+                wallet.starMoney -= starmoneyCost;
+                return;
+            }
+
+            for (const walletType of ['coin', 'consumable']) {
+                const parsed = readInventoryCost(cost, walletType);
+                if (!parsed) continue;
+                if (!wallet.inv[parsed.walletType]) wallet.inv[parsed.walletType] = {};
+                const key = wallet.inv[parsed.walletType][parsed.id] != null ? parsed.id : Number(parsed.id);
+                const stock = Number(wallet.inv[parsed.walletType][key] ?? wallet.inv[parsed.walletType][parsed.id] ?? 0);
+                wallet.inv[parsed.walletType][key] = stock - parsed.amount;
+                return;
+            }
+        }
+
         // --- Import/Export Functions ---
         function exportSettings() {
             const settingsToExport = {};
@@ -253,7 +370,7 @@
                 headerContainer.appendChild(buttonContainer);
 
                 const hint = document.createElement('p');
-                hint.textContent = 'Slot IDs per shop (e.g. 6, 3). Use Run to test one shop. Clan Raid: Mon–Wed only, available slots.';
+                hint.textContent = 'Slot IDs per shop (e.g. 4, 5, 6 for Town Shop). Buys only if the slot exists, is not bought, and you can afford it. Clan Raid: Mon–Wed.';
                 hint.style.cssText = 'color: #fce1ac; font-size: 12px; margin: 0 0 10px 0; opacity: 0.9;';
 
                 const listContainer = document.createElement('div');
@@ -456,7 +573,7 @@
             }
         }
 
-        function collectStandardShopBuys(shopsData, shop, secretWealthShop, callsToMake) {
+        function collectStandardShopBuys(shopsData, shop, secretWealthShop, callsToMake, wallet) {
             let shopId = shop.id;
             let currentShopData = null;
             const isSecret = shopId === 'SECRET_WEALTH';
@@ -473,32 +590,48 @@
             }
 
             if (!currentShopData || !currentShopData.slots) {
-                console.log(`Shop ${shop.name} (ID: ${shopId}): No shop data or slots found`);
+                console.log(`Shop ${shop.name} (ID: ${shopId}): Shop not available or has no slots`);
                 return;
             }
 
             const storageKey = getShopStorageKey(shop.id);
             const fixedSlotIds = JSON.parse(localStorage.getItem(storageKey + '_slots') || '[]');
-            const slotIdSet = new Set(fixedSlotIds.map(Number));
 
-            console.log(`Shop ${shop.name} (ID: ${shopId}): Found ${Object.keys(currentShopData.slots).length} slots, ${fixedSlotIds.length} fixed slots`);
+            console.log(`Shop ${shop.name} (ID: ${shopId}): ${Object.keys(currentShopData.slots).length} slot(s) in data, ${fixedSlotIds.length} configured`);
 
             if (fixedSlotIds.length === 0) {
                 return;
             }
 
-            for (const [slotKey, slot] of Object.entries(currentShopData.slots)) {
-                if (!slot) continue;
+            // Walk configured slot IDs (same pattern as HWH buyInStoreForGold for shopId 1).
+            for (const configuredSlotId of fixedSlotIds) {
+                const slotId = Number(configuredSlotId);
+                const slot = getShopSlot(currentShopData, slotId);
 
-                const slotId = resolveSlotId(slotKey, slot);
-                if (slotId == null || !slotIdSet.has(Number(slotId))) continue;
+                if (!slot) {
+                    console.log(`Shop ${shop.name}: Slot ${slotId} not in shop (unavailable)`);
+                    continue;
+                }
 
-                if (slot.bought === true) {
+                if (!isStandardSlotAvailable(slot)) {
                     console.log(`Shop ${shop.name}: Slot ${slotId} already bought, skipping`);
                     continue;
                 }
 
-                let itemDisplayName = `Slot ${slotId}`;
+                const slotCost = slot.cost || {};
+                if (!isSupportedShopCost(slotCost)) {
+                    console.log(`Shop ${shop.name}: Slot ${slotId} has unsupported cost, skipping`, slotCost);
+                    continue;
+                }
+
+                const resolvedSlotId = resolveSlotId(slotId, slot) ?? slotId;
+
+                if (wallet && !canAffordSlotCost(slotCost, wallet)) {
+                    console.log(`Shop ${shop.name}: Slot ${resolvedSlotId} not affordable with current balance, skipping`);
+                    continue;
+                }
+
+                let itemDisplayName = `Slot ${resolvedSlotId}`;
                 try {
                     const rewardType = Object.keys(slot.reward || {})[0];
                     const rewardId = rewardType != null ? Object.keys(slot.reward[rewardType])[0] : null;
@@ -511,10 +644,8 @@
                     // Keep default slot ID if translation fails
                 }
 
-                const slotCost = slot.cost || {};
-                if (!isSupportedShopCost(slotCost)) {
-                    console.log(`Shop ${shop.name}: Slot ${slotId} has unsupported cost, skipping`, slotCost);
-                    continue;
+                if (wallet) {
+                    deductSlotCost(slotCost, wallet);
                 }
 
                 const normalizedCost = isSecret
@@ -525,7 +656,7 @@
                 // { shopId: 2898000026, slot: 6, cost: { consumable: { "85": 40000 } }, reward: { consumable: { "55": 80 } } }
                 const shopBuyArgs = {
                     shopId: Number(shopId),
-                    slot: Number(slotId),
+                    slot: Number(resolvedSlotId),
                     cost: normalizedCost,
                     reward: normalizeMoneyTree(slot.reward || {})
                 };
@@ -536,11 +667,11 @@
                     shopBuyArgs.amount = savedAmount > 0 ? savedAmount : (slot.maxAmount || slot.maxPurchaseAmount || 9999);
                 }
 
-                console.log(`Queue shopBuy:`, shopBuyArgs);
+                console.log('Queue shopBuy:', shopBuyArgs);
                 callsToMake.push({
                     name: 'shopBuy',
                     args: shopBuyArgs,
-                    itemInfo: `- ${itemDisplayName} (Slot ${slotId}) from ${shop.name}`
+                    itemInfo: `- ${itemDisplayName} (Slot ${resolvedSlotId}) from ${shop.name}`
                 });
             }
         }
@@ -635,7 +766,7 @@
          */
         async function runAutoBuy(shopFilter = null) {
             const filterLabel = shopFilter == null ? 'all shops' : String(shopFilter);
-            console.log(`--- Advanced Auto-Buyer RUNNING (v1.11, ${filterLabel}) ---`);
+            console.log(`--- Advanced Auto-Buyer RUNNING (v1.12, ${filterLabel}) ---`);
             HWHFuncs.setProgress(shopFilter == null
                 ? "Auto-Buyer: Fetching data..."
                 : `Auto-Buyer: Running ${filterLabel}...`);
@@ -654,11 +785,21 @@
                 let shopsData = null;
                 let secretWealthShop = null;
 
+                let wallet = null;
+
                 if (needsShopGetAll) {
-                    const caller = new Caller(['shopGetAll']);
+                    const caller = new Caller(['shopGetAll', 'userGetInfo', 'inventoryGet']);
                     await caller.send();
-                    shopsData = caller.result('shopGetAll');
-                    if (Array.isArray(shopsData)) shopsData = shopsData[0];
+                    shopsData = unwrapApiPayload(caller.result('shopGetAll'));
+
+                    wallet = createPurchaseWallet(
+                        caller.result('userGetInfo'),
+                        caller.result('inventoryGet')
+                    );
+                    console.log('Purchase wallet:', {
+                        gold: wallet.gold,
+                        starMoney: wallet.starMoney
+                    });
 
                     secretWealthShop = findSecretWealthShop(shopsData);
                     if (secretWealthShop) {
@@ -674,7 +815,7 @@
                         await collectClanRaidBuys(callsToMake);
                         continue;
                     }
-                    collectStandardShopBuys(shopsData, shop, secretWealthShop, callsToMake);
+                    collectStandardShopBuys(shopsData, shop, secretWealthShop, callsToMake, wallet);
                 }
 
                 await executePurchases(callsToMake);

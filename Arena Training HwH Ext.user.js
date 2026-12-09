@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.34.52
+// @version      1.34.54
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.34.52';
+    const EXTENSION_VERSION = '1.34.54';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -1656,10 +1656,13 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
 
         // Keep ▶/⏸/■ labels + enabled state in sync with running/paused/idle.
         if (typeof training.setStatusListener === 'function') {
-            training.setStatusListener(() => syncTrainingTransportButtons(transportButtons, training));
+            training.setStatusListener(() => syncTrainingTransportButtons(transportButtons, training, counterPanel));
         }
-        syncTrainingTransportButtons(transportButtons, training);
-        setInterval(() => syncTrainingTransportButtons(transportButtons, training), TRANSPORT_SYNC_MS);
+        syncTrainingTransportButtons(transportButtons, training, counterPanel);
+        setInterval(
+            () => syncTrainingTransportButtons(transportButtons, training, counterPanel),
+            TRANSPORT_SYNC_MS
+        );
 
         console.log(`${EXTENSION_NAME} v${EXTENSION_VERSION} ready (Counter Suggest + Titan Arena training + play/pause/stop)`);
     }
@@ -1718,7 +1721,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                             false
                         );
                     }
-                    syncTrainingTransportButtons(buttons, training);
+                    syncTrainingTransportButtons(buttons, training, counterPanel);
                 },
                 color: 'green',
             },
@@ -1741,7 +1744,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     } else {
                         training.pause();
                     }
-                    syncTrainingTransportButtons(buttons, training);
+                    syncTrainingTransportButtons(buttons, training, counterPanel);
                 },
                 color: 'orange',
             },
@@ -1750,7 +1753,8 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 title: 'Stop arena training',
                 onClick: () => {
                     const status = training.getStatus?.() || {};
-                    const active = !!(status.running || status.loopRunning);
+                    const counterActive = !!(counterPanel?.isActiveWork?.());
+                    const active = !!(status.running || status.loopRunning || counterActive);
                     if (!active) {
                         window.HWHFuncs?.setProgress?.(
                             'Arena Training: nothing to stop — press ▶ to start',
@@ -1758,8 +1762,13 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         );
                     } else {
                         training.stop();
+                        counterPanel?.cancelActiveWork?.();
+                        window.HWHFuncs?.setProgress?.(
+                            'Arena Training: stop requested (loop + Counter Suggest)',
+                            true
+                        );
                     }
-                    syncTrainingTransportButtons(buttons, training);
+                    syncTrainingTransportButtons(buttons, training, counterPanel);
                 },
                 color: 'red',
             },
@@ -1796,10 +1805,11 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         return buttons;
     }
 
-    function syncTrainingTransportButtons(buttons, training) {
+    function syncTrainingTransportButtons(buttons, training, counterPanel) {
         if (!buttons) return;
         const status = training?.getStatus?.() || {};
-        const active = !!(status.running || status.loopRunning);
+        const counterActive = !!(counterPanel?.isActiveWork?.());
+        const active = !!(status.running || status.loopRunning || counterActive);
         const isPaused = !!(status.paused && active);
 
         if (!active) {
@@ -3301,13 +3311,26 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 return { paused: false, ...this.getStatus(), message: 'Resumed' };
             },
 
+            isStopRequested() {
+                return !!stopRequested;
+            },
+
+            resetStopRequest() {
+                stopRequested = false;
+                return this.getStatus();
+            },
+
             stop() {
                 stopRequested = true;
                 paused = false;
                 loopRunning = false;
+                running = false;
+                status.running = false;
+                status.loopRunning = false;
                 status.paused = false;
                 status.message = 'Stop requested…';
                 emitStatusChange();
+                HWHFuncs.setProgress?.('Arena Training: stop requested', true);
                 return this.getStatus();
             },
 
@@ -3868,6 +3891,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             },
 
             async run(options = {}) {
+                this.resetStopRequest();
                 options = applyTrainingOptions(options);
 
                 if (options.includeUserTeamTest === false) {
@@ -3913,10 +3937,17 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 if (running) {
                     throw new Error('Arena training already running');
                 }
+                if (stopRequested) {
+                    return {
+                        skipped: true,
+                        stopReason: 'user_stop',
+                        label: options.label || 'arena-training',
+                        completedAt: new Date().toISOString(),
+                    };
+                }
 
                 options = applyTrainingOptions(options);
                 running = true;
-                stopRequested = false;
                 // Preserve an outer loop pause; only clear pause for standalone single runs.
                 if (!loopRunning) {
                     paused = false;
@@ -5043,6 +5074,16 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
              * Reuses counterLineupOnly + opponentOverride; saves to bridge by default.
              */
             async simulateMatchup(options = {}) {
+                if (stopRequested) {
+                    return {
+                        skipped: true,
+                        stopReason: 'user_stop',
+                        label: options.label || 'simlab-counter',
+                        winRate: 0,
+                        wins: 0,
+                        losses: 0,
+                    };
+                }
                 const myTeam = options.myTeam || {};
                 const opponentTeam = options.opponentTeam || {};
                 const heroes = (Array.isArray(myTeam.heroes) ? myTeam.heroes : [])
@@ -5507,6 +5548,22 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             return panelState.attacking || panelState.simming || panelState.training;
         }
 
+        function trainingStopRequested() {
+            return typeof training?.isStopRequested === 'function' && training.isStopRequested();
+        }
+
+        function cancelActiveWork() {
+            panelState.training = false;
+            panelState.simming = false;
+            panelState.attacking = false;
+            stopTrainStatusPolling();
+            if (panelState.status === 'training' || panelState.status === 'simming' || panelState.status === 'attacking') {
+                panelState.status = panelState.enemy ? 'ready' : panelState.status;
+            }
+            panelState.message = 'Stopped';
+            panelController?.render(true);
+        }
+
         function needsTrainingData() {
             if (panelState.training) return true;
             if (panelState.status === 'bridge_error' || panelState.status === 'loading') return false;
@@ -5657,7 +5714,11 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 return;
             }
             if (teams.some((row) => row.id === panelState.selectedTitanAttackId)) return;
-            const prefer = teams.find((row) => row.id === 'gw') || teams[0];
+            const onToe = panelState.mode === 'titanArena' || panelState.enemy?.mode === 'titanArena';
+            const prefer = (onToe && teams.find((row) => row.id === 'toe'))
+                || teams.find((row) => row.id === 'gw')
+                || teams.find((row) => row.id === 'cow')
+                || teams[0];
             panelState.selectedTitanAttackId = prefer?.id || null;
         }
 
@@ -6992,13 +7053,23 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         function readEnemyFromGather() {
             try {
                 const popup = findOpenTeamGatherPopup();
-                if (!popup) return null;
-                const mediator = getMediatorFromPopup(
-                    popup,
-                    null,
-                    TEAM_GATHER_MEDIATOR_PATTERN
-                );
-                const extracted = extractEnemyFromMediator(mediator);
+                let mediator = popup
+                    ? getMediatorFromPopup(popup, null, TEAM_GATHER_MEDIATOR_PATTERN)
+                    : null;
+                if (!mediator && typeof findOpenTitanGatherMediator === 'function') {
+                    mediator = findOpenTitanGatherMediator();
+                }
+                if (!mediator) return null;
+
+                let extracted = extractEnemyFromMediator(mediator);
+                if (!extracted) {
+                    const toeEnemy = typeof resolveToeGatherEnemy === 'function'
+                        ? resolveToeGatherEnemy(mediator)
+                        : null;
+                    if (toeEnemy) {
+                        extracted = extractFromPlayerArenaEnemy(toeEnemy);
+                    }
+                }
 
                 if (!extracted) return { popup, mediator, enemy: null };
 
@@ -7124,6 +7195,16 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         function isTitanConquestEnemy(enemy) {
             return enemy?.unitKind === 'titan'
                 || (Array.isArray(enemy?.titans) && enemy.titans.length === 5);
+        }
+
+        function hasTitanRivalId(enemy) {
+            return enemy?.userId != null
+                && enemy.userId !== ''
+                && Number(enemy.userId) !== 0;
+        }
+
+        function preferClanPvpTitanForPanel() {
+            return panelState.mode !== 'titanArena' && panelState.enemy?.mode !== 'titanArena';
         }
 
         function readClanDominationTarget() {
@@ -8374,13 +8455,15 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
 
                 const atkPick = isTitanEnemy ? resolveTitanAttackForPanel() : null;
                 const canTrain = isTitanEnemy
-                    ? !!(enemy?.userId && Array.isArray(enemy.titans) && enemy.titans.length === 5 && atkPick)
+                    ? !!(hasTitanRivalId(enemy) && Array.isArray(enemy.titans) && enemy.titans.length === 5)
                     : !!(enemy?.userId && Array.isArray(enemy.heroes) && enemy.heroes.length === 5);
                 if (panelState.training) {
                     trainHint.textContent = isTitanEnemy ? 'Titan demo…' : 'Training…';
                 } else if (!canTrain) {
                     trainHint.textContent = isTitanEnemy
-                        ? 'Set Guild War (clan_pvp_titan) and/or CoW (clan_global_pvp_titan) team'
+                        ? (atkPick
+                            ? 'Optional: pick attack team above · Train also tests meta presets'
+                            : 'Set a 5-titan ToE / Guild War / CoW team in-game (meta presets always tested)')
                         : '';
                 } else if (isTitanEnemy) {
                     trainHint.textContent = `Train: max→max until ${CONSTANTS.DEFAULT_TARGET_WIN_RATE}%, then your power vs max until ${CONSTANTS.DEFAULT_USER_TEAM_TARGET_WIN_RATE}%`;
@@ -9212,7 +9295,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 panelController?.render();
                 try {
                     const [attackContext, saved] = await Promise.all([
-                        training.loadOwnedTitans({ preferClanPvpTitan: true }),
+                        training.loadOwnedTitans({ preferClanPvpTitan: preferClanPvpTitanForPanel() }),
                         fetchTitanSavedCounters(enemy).catch((error) => {
                             console.warn(`[${EXTENSION_NAME}] titan counter fetch failed:`, error);
                             return { mine: [], max: [], bestByAttack: {} };
@@ -9539,14 +9622,33 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         }
 
         async function onTitanCounterTrainClick() {
-            if (panelState.training || isBusy()) return;
+            if (panelState.training) return;
+            if (isBusy()) {
+                HWHFuncs.setProgress?.(
+                    `${EXTENSION_NAME}: finish or stop SimLab / Attack before Train`,
+                    false
+                );
+                return;
+            }
             const enemy = panelState.enemy;
             if (!isTitanConquestEnemy(enemy)) throw new Error('Not an AoC titan target');
             if (!Array.isArray(enemy.titans) || enemy.titans.length !== 5) {
                 throw new Error('AoC titan defense incomplete');
             }
+            if (!hasTitanRivalId(enemy)) {
+                throw new Error('ToE rival id missing — reopen the titan gather popup');
+            }
             if (typeof training?.runTitanCounterSuggestTrain !== 'function') {
                 throw new Error('Titan counter train API missing');
+            }
+            training?.resetStopRequest?.();
+            if (!panelState.titanAttackTeams?.length || !panelState.titanAttackContext) {
+                const attackContext = await training.loadOwnedTitans({
+                    preferClanPvpTitan: preferClanPvpTitanForPanel(),
+                });
+                panelState.titanAttackContext = attackContext;
+                panelState.titanAttackTeams = attackContext?.attackTeams || [];
+                ensureDefaultTitanAttackSelection();
             }
             const attackPick = resolveTitanAttackForPanel();
             panelState.training = true;
@@ -9560,7 +9662,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     {
                         attackContext: panelState.titanAttackContext,
                         attackTeamId: attackPick?.id,
-                        preferClanPvpTitan: true,
+                        preferClanPvpTitan: preferClanPvpTitanForPanel(),
                         onProgress: (ev) => {
                             const rate = Number(ev.winRate);
                             const rateText = Number.isFinite(rate)
@@ -9608,14 +9710,21 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
 
         async function onTrainClick() {
             if (panelState.training) return;
-            if (isBusy()) return;
+            if (isBusy()) {
+                HWHFuncs.setProgress?.(
+                    `${EXTENSION_NAME}: finish or stop SimLab / Attack before Train`,
+                    false
+                );
+                return;
+            }
             const enemy = panelState.enemy;
-            if (!enemy?.userId) throw new Error('Enemy userId missing');
 
             if (isTitanConquestEnemy(enemy)) {
                 await onTitanCounterTrainClick();
                 return;
             }
+
+            if (!enemy?.userId) throw new Error('Enemy userId missing');
 
             if (!Array.isArray(enemy.heroes) || enemy.heroes.length !== 5) {
                 throw new Error('Enemy lineup incomplete');
@@ -9698,6 +9807,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             const defenceOverride = options.defenceOverride && typeof options.defenceOverride === 'object'
                 ? options.defenceOverride
                 : null;
+            training?.resetStopRequest?.();
             panelState.simming = true;
             panelState.attacking = false;
             panelState.status = 'simming';
@@ -9844,6 +9954,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 };
 
                 const runOne = async (pet, banner, bannerStones, favorMap, phaseLabel) => {
+                    if (trainingStopRequested()) {
+                        return null;
+                    }
                     const petName = petLabel(pet);
                     const favorCount = favorMap && typeof favorMap === 'object'
                         ? Object.keys(favorMap).length
@@ -9903,6 +10016,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 let bestPet = basePet;
                 let bestPetResult = null;
                 for (let i = 0; i < pets.length; i++) {
+                    if (trainingStopRequested()) break;
                     const pet = pets[i];
                     const result = await runOne(
                         pet,
@@ -9941,6 +10055,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 let bestBannerStones = bestPetResult?.bannerStones || baseBannerStones;
                 let bestFlagWinRate = Number(bestPetResult?.winRate) || -1;
                 for (let i = 0; i < flagsToRun.length; i++) {
+                    if (trainingStopRequested()) break;
                     const loadout = flagsToRun[i];
                     // Pet phase already covered base flag + bestPet.
                     const result = await runOne(
@@ -9967,6 +10082,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 });
                 let bestSlotStones = bestBannerStones;
                 for (let i = 0; i < slotCombos.length; i++) {
+                    if (trainingStopRequested()) break;
                     const stones = slotCombos[i];
                     const result = await runOne(
                         bestPet,
@@ -10008,6 +10124,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     stones: bestSlotStones,
                 });
                 for (let i = 0; i < favorVariants.length; i++) {
+                    if (trainingStopRequested()) break;
                     const favorMap = favorVariants[i] || {};
                     const result = await runOne(
                         bestPet,
@@ -10019,7 +10136,15 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     consider(result);
                 }
 
-                if (!best) throw new Error('SimLab produced no results');
+                if (!best) {
+                    if (trainingStopRequested()) {
+                        panelState.message = 'SimLab stopped';
+                        panelState.status = 'ready';
+                        HWHFuncs.setProgress?.(`${EXTENSION_NAME}: SimLab stopped`, false);
+                        return;
+                    }
+                    throw new Error('SimLab produced no results');
+                }
 
                 const names = Array.isArray(match?.myHeroNames) && match.myHeroNames.length === 5
                     ? match.myHeroNames
@@ -12381,6 +12506,8 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         console.log(`${EXTENSION_NAME}: polling for ${POPUP_CLASS}, ${CD_ATTACK_POPUP_CLASS}, and ${CD_MAP_POPUP_CLASS} (observe getEnemyTeams); AHSimLab API ready`);
         return {
             openCounters,
+            isActiveWork: isBusy,
+            cancelActiveWork,
             setTitanTrainingPage(page) {
                 titanTrainingPageRef = page || null;
             },
