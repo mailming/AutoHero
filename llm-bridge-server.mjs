@@ -147,6 +147,25 @@ function listRepoUserscripts() {
         .sort((a, b) => a.localeCompare(b));
 }
 
+function escapeHtml(text) {
+    return String(text)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+/** Read Tampermonkey @version from the userscript header (first few KB). */
+function readUserscriptVersion(filePath) {
+    try {
+        const head = fs.readFileSync(filePath, 'utf8').slice(0, 8192);
+        const match = head.match(/^\s*\/\/\s*@version\s+(\S+)/m);
+        return match ? match[1].trim() : '—';
+    } catch {
+        return '—';
+    }
+}
+
 /** Tampermonkey dev: GET /scripts index; GET /scripts/<name>.user.js from repo root (no cache). */
 function serveUserscriptIndex(req, res, url) {
     if (req.method !== 'GET' || (url.pathname !== '/scripts' && url.pathname !== '/scripts/')) {
@@ -156,8 +175,9 @@ function serveUserscriptIndex(req, res, url) {
     const files = listRepoUserscripts();
     const rows = files.map((name) => {
         const href = `/scripts/${encodeURIComponent(name)}`;
-        const safe = name.replace(/&/g, '&amp;').replace(/</g, '&lt;');
-        return `<tr><td><a href="${href}">${safe}</a></td><td><code>${href}</code></td></tr>`;
+        const filePath = path.join(REPO_ROOT, name);
+        const version = readUserscriptVersion(filePath);
+        return `<tr><td><a href="${href}">${escapeHtml(name)}</a></td><td><code>${escapeHtml(version)}</code></td></tr>`;
     }).join('\n');
 
     const html = `<!DOCTYPE html>
@@ -177,7 +197,7 @@ th{background:#f4f4f4}
 <p><strong>Dev update:</strong> click a script link below → Tampermonkey shows <em>Install</em>/<em>Update</em> on the extension icon → confirm → hard-refresh Hero Wars.</p>
 <p>Quick: <a href="/scripts/HeroWarsHelper%20-%20Auto%20Daily%20Extension.user.js">Auto Daily</a> · <a href="/scripts/Arena%20Training%20HwH%20Ext.user.js">Arena Training</a></p>
 <table>
-<thead><tr><th>File</th><th>URL path</th></tr></thead>
+<thead><tr><th>File</th><th>Version</th></tr></thead>
 <tbody>
 ${rows || '<tr><td colspan="2">No <code>.user.js</code> files in repo root.</td></tr>'}
 </tbody>

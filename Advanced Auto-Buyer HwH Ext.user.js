@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Advanced Auto-Buyer HwH Ext
 // @namespace    HeroWarsHelper.AdvancedAutoBuyer
-// @version      1.12
-// @description  Slot-ID auto-buyer for standard shops, Secret Wealth (shopBuy …0026), and Clan Raid (Mon–Wed). Checks slot availability and affordability (like HWH shop 1).
+// @version      1.13
+// @description  Slot-ID auto-buyer for standard shops, Secret Wealth (shopBuy xxxx000026), and Clan Raid (Mon–Wed). Checks slot availability and affordability (like HWH shop 1).
 // @author       YourName & Coding Partner
 // @match        https://www.hero-wars.com/*
 // @match        https://apps-1701433570146040.apps.fbsbx.com/*
@@ -45,6 +45,15 @@
             { id: 'CLAN_RAID', name: 'Clan Raid Shop', buyApi: 'clanRaid_shopBuy' }
         ];
 
+        /** Secret Wealth instance shopId format: xxxx000026 (10 digits; prefix rotates per instance). */
+        const SECRET_WEALTH_SHOP_ID_PATTERN = /^\d{4}000026$/;
+
+        function isSecretWealthShopId(shopId) {
+            const shopIdNum = typeof shopId === 'string' ? parseInt(shopId, 10) : shopId;
+            if (!Number.isFinite(shopIdNum)) return false;
+            return SECRET_WEALTH_SHOP_ID_PATTERN.test(String(shopIdNum));
+        }
+
         function shopLooksLikeSecretWealth(shop) {
             if (!shop || !shop.slots) return false;
             for (const slot of Object.values(shop.slots)) {
@@ -56,17 +65,16 @@
         }
 
         /**
-         * Secret Wealth shopId is dynamic (e.g. 2898000026 / 1576000026) — ends with 0026.
+         * Secret Wealth shopId is dynamic prefix + fixed 000026 (e.g. 3105000026 / 2898000026).
          * Matches captured shopBuy: { shopId, slot, cost: { consumable|starmoney }, reward }.
          */
         function findSecretWealthShop(shopsData) {
             if (!shopsData || typeof shopsData !== 'object') return null;
 
-            // Prefer IDs ending in 0026 (real Secret Wealth instances)
             for (const shopId in shopsData) {
                 if (!Object.prototype.hasOwnProperty.call(shopsData, shopId)) continue;
                 const shopIdNum = typeof shopId === 'string' ? parseInt(shopId, 10) : shopId;
-                if (isNaN(shopIdNum) || !String(shopIdNum).endsWith('0026')) continue;
+                if (!isSecretWealthShopId(shopIdNum)) continue;
                 const shop = shopsData[shopId];
                 if (shopLooksLikeSecretWealth(shop)) {
                     return { id: shopIdNum, shop };
@@ -805,7 +813,7 @@
                     if (secretWealthShop) {
                         console.log(`Secret Wealth Shop detected with ID: ${secretWealthShop.id}`);
                     } else {
-                        console.log("Secret Wealth Shop not found (no …0026 / consumable-starmoney shop)");
+                        console.log("Secret Wealth Shop not found (no xxxx000026 / consumable-starmoney shop)");
                     }
                 }
 

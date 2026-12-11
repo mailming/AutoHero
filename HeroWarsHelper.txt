@@ -3,7 +3,7 @@
 // @name:en			HeroWarsHelper
 // @name:ru			HeroWarsHelper
 // @namespace		HeroWarsHelper
-// @version			2.477
+// @version			2.480
 // @description		Automation of actions for the game Hero Wars
 // @description:en	Automation of actions for the game Hero Wars
 // @description:ru	Автоматизация действий для игры Хроники Хаоса
@@ -5866,8 +5866,8 @@ async function getAutoGifts() {
 		console.log(`${I18N('GIFTS')}: ${countGetGifts}`);
 		setProgress(`${I18N('GIFTS')}: ${countGetGifts}`, true);
 	} catch (e) {
-		console.error(error);
-		const reason = error.message == 'Access denied' ? error.message : 'Error';
+		console.error(e);
+		const reason = e?.message == 'Access denied' ? e.message : 'Error';
 		setProgress(`${I18N('GIFTS')}: ${reason}`, true);
 	}
 }
@@ -10549,6 +10549,9 @@ function executeTitanArena(resolve, reject) {
 	 */
 	function calcResult(data) {
 		let battlesInfo = data.results[0].result.response.battle;
+		if (battlesInfo?.effects?.ultReseed) {
+			battlesInfo.progress = [{ attackers: { input: ['auto', 0, 0] } }];
+		}
 		/**
 		 * If attempts are equal to the current battle number we make
 		 * Если попытки равны номеру текущего боя делаем прерасчет
@@ -15197,7 +15200,7 @@ class ZingerYWebsiteAPI {
 		return {
 			'X-Request-Signature': this.sign(),
 			'X-Script-Name': GM_info.script.name,
-			'X-Script-Version': '2.477',
+			'X-Script-Version': '2.480',
 			'X-Script-Author': GM_info.script.author,
 			'X-Script-ZingerY': 43,
 			'X-Script-Key': '1',
@@ -15205,7 +15208,7 @@ class ZingerYWebsiteAPI {
 	}
 
 	async request() {
-		if (this.fd.info[0] != 'HeroWarsHelper' || this.fd.info[1] != '2.477') {
+		if (this.fd.info[0] != 'HeroWarsHelper' || this.fd.info[1] != '2.480') {
 			throw Error('Access denied');
 		}
 

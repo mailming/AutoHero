@@ -5096,7 +5096,7 @@ Send({
 ```
 
 **Request Parameters:**
-- `shopId` (number): Unique identifier for the shop instance (1576000026 for Secret Wealth Shop)
+- `shopId` (number): Unique identifier for the shop instance; Secret Wealth uses format **xxxx000026** (10 digits, e.g. `3105000026`, `1576000026`)
 - `slot` (number): The slot number of the item being purchased (typically 1-6)
 - `cost` (object): The cost of the item
   - `cost.consumable` (object): Map of consumable IDs to amounts (when paying with consumables)

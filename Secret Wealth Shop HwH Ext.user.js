@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Secret Wealth Shop HwH Ext
 // @namespace    HeroWarsHelper.SecretWealthShop
-// @version      1.2
+// @version      1.3
 // @description  Manual purchase interface for Secret Wealth Shop with consumable and GEM payment options
 // @author       YourName
 // @match        https://www.hero-wars.com/*
@@ -29,7 +29,49 @@
         console.log('Secret Wealth Shop: HWH UI is ready, initializing extension...');
 
         const { HWHClasses, HWHFuncs, Send, cheats, Caller, lib } = window;
-        const SECRET_WEALTH_SHOP_ID = 1576000026; // Base shop ID (may change per instance)
+
+        /** Secret Wealth instance shopId format: xxxx000026 (10 digits; prefix rotates per instance). */
+        const SECRET_WEALTH_SHOP_ID_PATTERN = /^\d{4}000026$/;
+
+        function isSecretWealthShopId(shopId) {
+            const shopIdNum = typeof shopId === 'string' ? parseInt(shopId, 10) : shopId;
+            if (!Number.isFinite(shopIdNum)) return false;
+            return SECRET_WEALTH_SHOP_ID_PATTERN.test(String(shopIdNum));
+        }
+
+        function shopLooksLikeSecretWealth(shop) {
+            if (!shop || !shop.slots) return false;
+            for (const slot of Object.values(shop.slots)) {
+                if (slot && slot.cost && (slot.cost.consumable || slot.cost.starmoney != null)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        function findSecretWealthShop(shopsData) {
+            if (!shopsData || typeof shopsData !== 'object') return null;
+
+            for (const shopId in shopsData) {
+                if (!Object.prototype.hasOwnProperty.call(shopsData, shopId)) continue;
+                const shopIdNum = typeof shopId === 'string' ? parseInt(shopId, 10) : shopId;
+                if (!isSecretWealthShopId(shopIdNum)) continue;
+                const shop = shopsData[shopId];
+                if (shopLooksLikeSecretWealth(shop)) {
+                    return { id: shopIdNum, shop };
+                }
+            }
+
+            for (const shopId in shopsData) {
+                if (!Object.prototype.hasOwnProperty.call(shopsData, shopId)) continue;
+                const shop = shopsData[shopId];
+                if (shopLooksLikeSecretWealth(shop)) {
+                    const shopIdNum = typeof shopId === 'string' ? parseInt(shopId, 10) : shopId;
+                    return { id: shopIdNum, shop };
+                }
+            }
+            return null;
+        }
 
         // Helper function to translate consumable/reward names
         function getItemName(reward) {
@@ -90,32 +132,9 @@
                 await caller.send();
                 const shopsData = caller.result('shopGetAll');
 
-                // Find Secret Wealth Shop
-                let secretWealthShop = null;
-                let actualShopId = null;
-
-                // First try the known ID
-                if (shopsData[SECRET_WEALTH_SHOP_ID]) {
-                    secretWealthShop = shopsData[SECRET_WEALTH_SHOP_ID];
-                    actualShopId = SECRET_WEALTH_SHOP_ID;
-                } else {
-                    // Search for shop with slots that have consumable or starmoney costs
-                    for (const shopId in shopsData) {
-                        const shop = shopsData[shopId];
-                        if (shop && shop.slots) {
-                            const slots = shop.slots;
-                            for (const slotId in slots) {
-                                const slot = slots[slotId];
-                                if (slot.cost && (slot.cost.consumable || slot.cost.starmoney)) {
-                                    secretWealthShop = shop;
-                                    actualShopId = parseInt(shopId);
-                                    break;
-                                }
-                            }
-                            if (secretWealthShop) break;
-                        }
-                    }
-                }
+                const found = findSecretWealthShop(shopsData);
+                const secretWealthShop = found?.shop;
+                const actualShopId = found?.id ?? null;
 
                 if (!secretWealthShop || !secretWealthShop.slots || !secretWealthShop.slots[6]) {
                     const errorMsg = 'Secret Wealth Shop: Slot 6 not found in shop data.';
@@ -238,33 +257,9 @@
                 await caller.send();
                 const shopsData = caller.result('shopGetAll');
 
-                // Find Secret Wealth Shop - it might have a dynamic ID
-                let secretWealthShop = null;
-                let actualShopId = null;
-
-                // First try the known ID
-                if (shopsData[SECRET_WEALTH_SHOP_ID]) {
-                    secretWealthShop = shopsData[SECRET_WEALTH_SHOP_ID];
-                    actualShopId = SECRET_WEALTH_SHOP_ID;
-                } else {
-                    // Search for shop with slots that have consumable or starmoney costs
-                    for (const shopId in shopsData) {
-                        const shop = shopsData[shopId];
-                        if (shop && shop.slots) {
-                            const slots = shop.slots;
-                            // Check if any slot has consumable or starmoney cost (typical of Secret Wealth Shop)
-                            for (const slotId in slots) {
-                                const slot = slots[slotId];
-                                if (slot.cost && (slot.cost.consumable || slot.cost.starmoney)) {
-                                    secretWealthShop = shop;
-                                    actualShopId = parseInt(shopId);
-                                    break;
-                                }
-                            }
-                            if (secretWealthShop) break;
-                        }
-                    }
-                }
+                const found = findSecretWealthShop(shopsData);
+                const secretWealthShop = found?.shop;
+                const actualShopId = found?.id ?? null;
 
                 if (!secretWealthShop || !secretWealthShop.slots) {
                     contentContainer.innerHTML = '<p style="color: #ff6666;">Secret Wealth Shop not found or not available.</p>';

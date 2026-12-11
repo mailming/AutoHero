@@ -972,7 +972,18 @@
 		Events.on('checkChangeSend', async (request, call) => {
 			// A live ToE fight already built its server reseed proof. Holding the
 			// end command here for offline salvage blocks that submit for minutes.
-			if (call.name == 'titanArenaEndBattle' && window.AH_TOE_LIVE_BATTLE) {
+			const toeIdent = call.ident != null ? String(call.ident) : '';
+			const isToeEnd = call.name == 'titanArenaEndBattle'
+				|| (
+					call.args?.rivalId != null
+					&& Array.isArray(call.args?.progress)
+					&& call.args?.result != null
+					&& (toeIdent.includes('body') || call.args?.result?.stars != null)
+				);
+			if (
+				isToeEnd
+				&& (window.AH_TOE_LIVE_BATTLE || window.AH_TOE_END_SUBMIT_PENDING)
+			) {
 				console.log(LOG_PREFIX, 'live ToE end — sending without salvage');
 				return;
 			}

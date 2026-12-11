@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.104
+// @version      3.5.122
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -17,7 +17,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.104";
+    const EXTENSION_VERSION = "3.5.122";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -56,6 +56,8 @@
     //   HWH_TOE_TRAIN_CACHE_DAYS — power→max sim cache (default 7).
     //   HWH_TOE_MAX_TRAIN_CACHE_DAYS — max→max sim cache (default 30).
     //   HWH_TOE_AUTO_STARTUP — true/false overrides Mon–Fri 1pm–5pm auto-run window (page load / scheduled Do All only).
+    //   HWH_TOE_API_ONLY — default true: start → battleSeed_next (client) → end (no salvage/BattleCalc).
+    //   Set HWH_TOE_API_ONLY=false for Arena realtime-auto / full live UI fights.
     // Dungeon knobs (set on window before run): HWH_DEBUG_DUNGEON, HWH_LOG_PREDICTION_CARDS,
     // HWH_DUNGEON_USE_ORACLE_CARDS, HWH_DUNGEON_NUM_TRIES, HWH_DUNGEON_STEP_DELAY_MS,
     // HWH_DUNGEON_BRUTEFORCE_MS, HWH_DUNGEON_EVAL_BRUTEFORCE_MS, HWH_DUNGEON_EXECUTE_BRUTEFORCE_MS,
@@ -371,23 +373,49 @@
         return !!(battle?.effects?.ultReseed);
     }
 
-    // A losing ToE end must still be sent. AutoFix otherwise holds that command
+    function isToeEndBypassActive() {
+        return !!(Number(window.AH_TOE_LIVE_BATTLE) > 0 || window.AH_TOE_END_SUBMIT_PENDING);
+    }
+
+  // A losing ToE end must still be sent. AutoFix otherwise holds that command
     // and the fight never records.
-    function holdToeEndForSubmit() {
-        const Events = window.HWHFuncs?.Events;
-        if (Events && typeof Events.emit === 'function' && !Events.emit.__ahToeLiveBypass) {
-            const original = Events.emit.bind(Events);
-            const wrapped = async function ahToeEmit(event, ...args) {
-                const call = args[1];
-                if (event === 'checkChangeSend' && call?.name === 'titanArenaEndBattle' && window.AH_TOE_LIVE_BATTLE) {
-                    console.log('[ToE] submitting end without salvage');
-                    return true;
-                }
-                return original(event, ...args);
-            };
-            wrapped.__ahToeLiveBypass = true;
-            Events.emit = wrapped;
+    function isToeEndBattleSendCall(call, callsIdent) {
+        if (!call) return false;
+        if (call.name === 'titanArenaEndBattle') return true;
+        if (callsIdent && call.ident != null) {
+            for (const name of Object.keys(callsIdent)) {
+                if (name === 'titanArenaEndBattle' && callsIdent[name] === call.ident) return true;
+            }
         }
+        const ident = call.ident != null ? String(call.ident) : '';
+        return !!(ident.includes('body') && call.args?.rivalId != null && Array.isArray(call.args?.progress));
+    }
+
+    function ensureToeEndBypassInstalled() {
+        const Events = window.HWHFuncs?.Events;
+        if (!Events || typeof Events.emit !== 'function' || Events.emit.__ahToeLiveBypass || Events.emit.__ahToeArenaLiveBypassOuter) {
+            return;
+        }
+        const original = Events.emit.bind(Events);
+        const wrapped = async function ahToeEmit(event, ...args) {
+            const call = args[1];
+            const callsIdent = args[2];
+            if (
+                event === 'checkChangeSend'
+                && isToeEndBattleSendCall(call, callsIdent)
+                && isToeEndBypassActive()
+            ) {
+                console.log('[ToE] submitting end without salvage');
+                return true;
+            }
+            return original(event, ...args);
+        };
+        wrapped.__ahToeLiveBypass = true;
+        Events.emit = wrapped;
+    }
+
+    function holdToeEndForSubmit() {
+        ensureToeEndBypassInstalled();
         window.AH_TOE_LIVE_BATTLE = (Number(window.AH_TOE_LIVE_BATTLE) || 0) + 1;
         return () => {
             const next = (Number(window.AH_TOE_LIVE_BATTLE) || 1) - 1;
@@ -410,7 +438,7 @@
             const fromLib = cfg?.battleVersion ?? cfg?.version;
             if (fromLib != null) return Number(fromLib);
         } catch (_) { /* ignore */ }
-        return 303;
+        return 305;
     }
 
     function createBattleSeedCaptureSession() {
@@ -421,34 +449,94 @@
         return window.HWHFuncs?.Events || window.Events || null;
     }
 
+    function isBattleSeedRpcCall(call, callsIdent) {
+        if (!call) return false;
+        if (call.name === 'battleSeed_next') return true;
+        return !!(callsIdent && call.ident != null && callsIdent.battleSeed_next === call.ident);
+    }
+
+    function absorbBattleSeedIntoSession(session, resp) {
+        if (!session || !resp) return;
+        if (!resp.issueProof && resp.seed == null) return;
+        const seed = normalizeUint32Seed(resp.seed);
+        if (seed != null && !session.rs.includes(seed)) {
+            session.rs.push(seed);
+            console.log(`[ToE] battleSeed_next accepted — seed ${seed} (reseed #${session.rs.length})`);
+        }
+        if (resp.issueProof) {
+            session.lastProof = structuredClone(resp.issueProof);
+            session.proof = session.lastProof;
+            session.sawReseed = true;
+        }
+    }
+
     function absorbBattleSeedApiResult(session, apiResult) {
-        if (!session || !apiResult?.results) return;
+        if (!apiResult?.results) return;
         for (const row of apiResult.results) {
             const resp = row?.result?.response;
             if (!resp) continue;
-            if (!resp.issueProof && resp.seed == null) continue;
-            const seed = normalizeUint32Seed(resp.seed);
-            if (seed != null) {
-                session.rs.push(seed);
-                console.log(`[ToE] battleSeed_next accepted — seed ${seed} (reseed #${session.rs.length})`);
+            if (session) absorbBattleSeedIntoSession(session, resp);
+            const live = window.__ahToeLiveReseedSession;
+            if (live && session !== live && Number(window.AH_TOE_LIVE_BATTLE) > 0) {
+                absorbBattleSeedIntoSession(live, resp);
             }
-            if (resp.issueProof) {
-                session.lastProof = structuredClone(resp.issueProof);
-                session.sawReseed = true;
-            }
+        }
+        if (Number(window.AH_TOE_LIVE_BATTLE) > 0
+            && window.__ahToeLiveReseedSession?.rs?.length
+            && window.__ahToeLiveReseedSession?.lastProof
+            && typeof window.__ahToeNotifyLiveReseed === 'function') {
+            try {
+                window.__ahToeNotifyLiveReseed();
+            } catch (_) { /* ignore */ }
         }
     }
 
     let toeBattleSeedSendDepth = 0;
     let toeBattleSeedSendOriginal = null;
+    let toeBattleSeedSendRequestDepth = 0;
+    let toeBattleSeedSendRequestOriginal = null;
     const toeBattleSeedCaptureSessions = new Set();
+
+    function ensureToeBattleSeedEventTap() {
+        const Events = resolveHwhEvents();
+        if (!Events?.emit || Events.emit.__ahToeBattleSeedTap) return;
+        const origEmit = Events.emit.bind(Events);
+        Events.emit = async function ahToeBattleSeedEmit(event, ...args) {
+            const ret = await origEmit(event, ...args);
+            try {
+                if (event === 'checkChangeSend') {
+                    const call = args[1];
+                    if (call?.name === 'battleSeed_next') {
+                        for (const s of toeBattleSeedCaptureSessions) s.sawReseed = true;
+                    }
+                } else if (event === 'checkChangeResponse') {
+                    const call = args[1];
+                    const callsIdent = args[2];
+                    if (isBattleSeedRpcCall(call, callsIdent) && call?.result?.response) {
+                        for (const s of toeBattleSeedCaptureSessions) {
+                            absorbBattleSeedApiResult(s, { results: [{ result: call.result }] });
+                        }
+                    }
+                }
+            } catch (_) { /* ignore */ }
+            return ret;
+        };
+        Events.emit.__ahToeBattleSeedTap = true;
+    }
 
     function installBattleSeedCapture(session) {
         const unsubs = [];
         toeBattleSeedCaptureSessions.add(session);
         unsubs.push(() => toeBattleSeedCaptureSessions.delete(session));
+        ensureToeBattleSeedEventTap();
 
-        const originalXhrSend = XMLHttpRequest.prototype.send;
+        const prevXhrSend = XMLHttpRequest.prototype.send;
+        if (prevXhrSend.__ahToeBattleSeedLayer) {
+            return () => {
+                toeBattleSeedCaptureSessions.delete(session);
+            };
+        }
+        const originalXhrSend = prevXhrSend;
         function toeBattleSeedXhrSend(body) {
             let saw = false;
             try {
@@ -457,24 +545,29 @@
                 saw = (parsed?.calls || []).some((call) => call?.name === 'battleSeed_next');
             } catch (_) { /* ignore */ }
             if (saw) {
-                session.sawReseed = true;
+                for (const s of toeBattleSeedCaptureSessions) s.sawReseed = true;
                 const xhr = this;
+                const absorbFromXhr = () => {
+                    if (xhr.readyState !== 4 || xhr.status !== 200) return;
+                    try {
+                        let response = xhr.response;
+                        if (response == null && xhr.responseText) response = JSON.parse(xhr.responseText);
+                        if (typeof response === 'string') response = JSON.parse(response);
+                        for (const s of toeBattleSeedCaptureSessions) absorbBattleSeedApiResult(s, response);
+                    } catch (error) {
+                        console.warn('[ToE] battleSeed_next XHR capture failed:', error);
+                    }
+                };
+                xhr.addEventListener('load', absorbFromXhr, { once: true });
                 const previous = xhr.onreadystatechange;
                 xhr.onreadystatechange = function toeBattleSeedXhrStateChange() {
-                    if (xhr.readyState === 4) {
-                        try {
-                            let response = xhr.response;
-                            if (typeof response === 'string') response = JSON.parse(response);
-                            absorbBattleSeedApiResult(session, response);
-                        } catch (error) {
-                            console.warn('[ToE] battleSeed_next XHR capture failed:', error);
-                        }
-                    }
+                    if (xhr.readyState === 4) absorbFromXhr();
                     if (typeof previous === 'function') return previous.apply(this, arguments);
                 };
             }
             return originalXhrSend.apply(this, arguments);
         }
+        toeBattleSeedXhrSend.__ahToeBattleSeedLayer = true;
         XMLHttpRequest.prototype.send = toeBattleSeedXhrSend;
         unsubs.push(() => {
             if (XMLHttpRequest.prototype.send === toeBattleSeedXhrSend) {
@@ -487,8 +580,8 @@
             const onSend = async (_xhr, call) => {
                 if (call?.name === 'battleSeed_next') session.sawReseed = true;
             };
-            const onResponse = async (_xhr, call) => {
-                if (call?.name !== 'battleSeed_next') return;
+            const onResponse = async (_xhr, call, callsIdent) => {
+                if (!isBattleSeedRpcCall(call, callsIdent)) return;
                 const resp = call.result?.response;
                 if (!resp) return;
                 absorbBattleSeedApiResult(session, { results: [{ result: { response: resp } }] });
@@ -539,15 +632,71 @@
             });
         }
 
-        if (!Events?.on && !SendFn) {
-            console.warn('[ToE] No HWH Events or Send — cannot observe battleSeed_next during calc');
+        const SendRequestFn = typeof window.SendRequest === 'function' ? window.SendRequest : null;
+        if (SendRequestFn) {
+            if (toeBattleSeedSendRequestDepth === 0) {
+                toeBattleSeedSendRequestOriginal = SendRequestFn;
+                window.SendRequest = function toeBattleSeedSendRequestWrap(json, callback, pr, isJson) {
+                    let sawBattleSeedNext = false;
+                    try {
+                        const body = typeof json === 'string' ? JSON.parse(json) : json;
+                        const calls = body?.calls;
+                        if (Array.isArray(calls)) {
+                            for (const call of calls) {
+                                if (call?.name === 'battleSeed_next') {
+                                    sawBattleSeedNext = true;
+                                    for (const s of toeBattleSeedCaptureSessions) s.sawReseed = true;
+                                }
+                            }
+                        }
+                    } catch (_) { /* ignore */ }
+                    const wrappedCb = function toeBattleSeedSendRequestCb(apiResult, prArg) {
+                        if (sawBattleSeedNext || [...toeBattleSeedCaptureSessions].some((s) => s.sawReseed)) {
+                            try {
+                                const parsed = typeof apiResult === 'string' ? JSON.parse(apiResult) : apiResult;
+                                for (const s of toeBattleSeedCaptureSessions) {
+                                    absorbBattleSeedApiResult(s, parsed);
+                                }
+                            } catch (_) { /* ignore */ }
+                        }
+                        return callback(apiResult, prArg);
+                    };
+                    return toeBattleSeedSendRequestOriginal.call(this, json, wrappedCb, pr, isJson);
+                };
+            }
+            toeBattleSeedSendRequestDepth += 1;
+            unsubs.push(() => {
+                toeBattleSeedSendRequestDepth = Math.max(0, toeBattleSeedSendRequestDepth - 1);
+                if (toeBattleSeedSendRequestDepth === 0 && toeBattleSeedSendRequestOriginal) {
+                    window.SendRequest = toeBattleSeedSendRequestOriginal;
+                    toeBattleSeedSendRequestOriginal = null;
+                }
+            });
+        }
+
+        if (!Events?.on && !SendFn && !SendRequestFn) {
+            console.warn('[ToE] No HWH Events, Send, or SendRequest — cannot observe battleSeed_next during calc');
         }
 
         return () => unsubs.forEach((fn) => fn());
     }
 
+    function prepareToeBattleForCalc(battle) {
+        if (!battle || !hasUltReseed(battle)) return battle;
+        if (!Array.isArray(battle.progress) || !battle.progress.length) {
+            battle.progress = [{ attackers: { input: ['auto', 0, 0, 'auto', 0, 0] } }];
+            return battle;
+        }
+        const wave = battle.progress[0] || {};
+        const atk = wave.attackers && typeof wave.attackers === 'object' ? { ...wave.attackers } : {};
+        atk.input = [...TOE_DEFAULT_ATTACKER_INPUT];
+        battle.progress = [...battle.progress];
+        battle.progress[0] = { ...wave, attackers: atk };
+        return battle;
+    }
+
     const TOE_DEFAULT_ATTACKER_INPUT = ['auto', 0, 0, 'auto', 0, 0];
-    /** Canonical minimal ult-reseed capture: fixtures/titan-arena-ult-reseed-simple.json (1× battleSeed_next). */
+    /** Reference capture: fixtures/titan-arena-live-auto-v305.json (auto input, v305, loss still submits). */
     function shapeToeLiveProgressWave(wave, battle, session) {
         const shaped = { ...wave };
         const startSeed = normalizeUint32Seed(battle?.seed ?? shaped.seed);
@@ -567,7 +716,7 @@
         }
 
         const atk = shaped.attackers && typeof shaped.attackers === 'object' ? { ...shaped.attackers } : {};
-        atk.input = Array.isArray(atk.input) && atk.input.length ? atk.input : [...TOE_DEFAULT_ATTACKER_INPUT];
+        atk.input = [...TOE_DEFAULT_ATTACKER_INPUT];
         atk.heroes = atk.heroes && typeof atk.heroes === 'object' && !Array.isArray(atk.heroes) ? atk.heroes : {};
         shaped.attackers = atk;
 
@@ -618,7 +767,7 @@
     function finalizeToeEndBattleArgs(battleData, resultBattle) {
         const result = resultBattle?.result;
         let progress = Array.isArray(resultBattle?.progress) ? resultBattle.progress.slice() : [];
-        if (hasUltReseed(battleData) && progress[0]) {
+        if (progress[0]) {
             progress = [...progress];
             progress[0] = shapeToeLiveProgressWave(progress[0], battleData, null);
         }
@@ -630,6 +779,17 @@
      * Titan Arena live fights: run BattleCalc while capturing battleSeed_next (ult reseed protocol).
      * Random-seed previews strip ultReseed — only valid for offline win-chance estimates.
      */
+    async function runToeGameCalc(battle, timeoutMs) {
+        const CalcFn = typeof window.Calc === 'function' ? window.Calc : null;
+        if (!CalcFn) return null;
+        const ms = timeoutMs ?? Math.max(getBattleCalcTimeoutMs(), 120000);
+        return withTimeout(
+            Promise.resolve().then(() => CalcFn(structuredClone(battle))),
+            ms,
+            `Calc timed out after ${ms}ms`,
+        );
+    }
+
     async function runToeBattleCalc(battleCalcFallback, battleData, options = {}) {
         const {
             battleType = 'get_titanClanPvp',
@@ -639,21 +799,27 @@
         } = options;
         const battleCalcFn = resolveBattleCalcFn(battleCalcFallback);
         let battle = structuredClone(battleData);
+        prepareToeBattleForCalc(battle);
         if (randomizeSeed) {
             battle.seed = Math.floor(Date.now() / 1000) + Math.floor(Math.random() * 1000);
             if (battle.effects?.ultReseed) {
                 delete battle.effects.ultReseed;
             }
         }
+        const reseedTimeout = timeoutMs ?? Math.max(getBattleCalcTimeoutMs(), 120000);
         if (!hasUltReseed(battle)) {
+            const viaCalc = await runToeGameCalc(battle, reseedTimeout);
+            if (viaCalc?.result && viaCalc?.progress) return viaCalc;
             return runBattleCalc(battleCalcFn, battle, battleType, timeoutMs);
         }
 
         const session = createBattleSeedCaptureSession();
         const uninstall = installBattleSeedCapture(session);
-        const reseedTimeout = timeoutMs ?? Math.max(getBattleCalcTimeoutMs(), 120000);
         try {
-            const result = await runBattleCalc(battleCalcFn, battle, battleType, reseedTimeout);
+            let result = await runToeGameCalc(battle, reseedTimeout);
+            if (!result?.result || !result?.progress) {
+                result = await runBattleCalc(battleCalcFn, battle, battleType, reseedTimeout);
+            }
             return attachUltReseedToProgress(battleData, result, session, { requireReseedProof });
         } finally {
             uninstall();
@@ -665,6 +831,305 @@
         const calcFn = resolveBattleCalcFn(window.BattleCalc || window.cheats?.BattleCalc);
         return runToeBattleCalc(calcFn, battleData, options);
     };
+
+    /** Wire battleSeed_next XHR/Send capture during Counter Suggest / API live ToE fights. */
+    window.HWHInstallToeReseedCaptureForFight = () => {
+        const session = createBattleSeedCaptureSession();
+        return installBattleSeedCapture(session);
+    };
+
+    function resetToeReseedSession(session) {
+        if (!session) return;
+        session.rs.length = 0;
+        session.lastProof = null;
+        session.sawReseed = false;
+    }
+
+    let ToeUltReseedSalvageClass = null;
+
+    /** Built-in ToE ult-reseed salvage (HWH BestOrWinFixBattle + battleSeed capture). No AutoFix extension. */
+    function getToeUltReseedSalvageClass() {
+        const BestOrWinFixBattle = window.HWHClasses?.BestOrWinFixBattle;
+        if (typeof BestOrWinFixBattle !== 'function') {
+            return null;
+        }
+        if (ToeUltReseedSalvageClass) {
+            return ToeUltReseedSalvageClass;
+        }
+
+        class ToeUltReseedSalvage extends BestOrWinFixBattle {
+            _bestSubmittable = null;
+
+            constructor(battle) {
+                super(battle, true);
+                prepareToeBattleForCalc(this.battle);
+                this._reseedSession = null;
+                this._uninstallReseedCapture = null;
+                this.isGetTimer = false;
+                this.indexTimer = 0;
+                this.offSet = 1;
+            }
+
+            getToeDamageScore(result) {
+                const battleData = result.battleData || this.battle;
+                const wave = result.progress?.[0];
+                if (!wave?.defenders) {
+                    return result.result?.win ? 100 : 0;
+                }
+                const def0 = battleData?.defenders?.[0];
+                const beforeHeroes = def0?.heroes && typeof def0.heroes === 'object' && !Array.isArray(def0.heroes)
+                    ? def0.heroes
+                    : (def0 && typeof def0 === 'object' ? def0 : {});
+                const afterHeroes = wave.defenders.heroes;
+                if (!afterHeroes || typeof afterHeroes !== 'object' || !Object.keys(beforeHeroes).length) {
+                    return result.result?.win ? 100 : 0;
+                }
+                let beforeSum = 0;
+                let afterSum = 0;
+                for (const id of Object.keys(beforeHeroes)) {
+                    const before = beforeHeroes[id];
+                    let beforeFactor = 1;
+                    const state = before?.state;
+                    if (state && state.hp > 0) {
+                        const hp = state.hp / (before.hp || 1);
+                        const energy = state.energy / 1e3;
+                        beforeFactor = hp + energy * 0.05;
+                    }
+                    beforeSum += beforeFactor;
+                    const after = afterHeroes[id];
+                    let afterFactor = 0;
+                    if (after && after.hp > 0) {
+                        const hp = after.hp / (before.hp || 1);
+                        const energy = after.energy / 1e3;
+                        afterFactor = hp + energy * 0.05;
+                    }
+                    afterSum += afterFactor;
+                }
+                if (!beforeSum) return result.result?.win ? 100 : 0;
+                return 100 - Math.floor((afterSum / beforeSum) * 1e4) / 100;
+            }
+
+            maybeRecordSubmittable(score, progress) {
+                if (!hasUltReseed(this.battle) || !progress) return;
+                if (!canSubmitSalvageProgress(this.battle, progress)) return;
+                const value = this.lastBattleResult?.win ? Math.max(score, 100) : score;
+                if (!this._bestSubmittable || value > this._bestSubmittable.value) {
+                    const shaped = shapeToeLiveProgressWave(progress[0], this.battle, this._reseedSession);
+                    this._bestSubmittable = {
+                        count: this.count,
+                        timer: this.lastTimer,
+                        value,
+                        result: structuredClone(this.lastBattleResult),
+                        progress: [shaped, ...progress.slice(1).map((w) => structuredClone(w))],
+                    };
+                }
+            }
+
+            async runToeBattleCalc() {
+                const CalcFn = window.Calc;
+                if (typeof CalcFn !== 'function') {
+                    throw new Error('Calc unavailable');
+                }
+                resetToeReseedSession(this._reseedSession);
+                prepareToeBattleForCalc(this.battle);
+                const timeoutMs = 120000;
+                const raw = await Promise.race([
+                    CalcFn(this.battle),
+                    new Promise((_, reject) => {
+                        setTimeout(() => reject(new Error('Calc timeout')), timeoutMs);
+                    }),
+                ]);
+                return attachUltReseedToProgress(this.battle, raw, this._reseedSession, { requireReseedProof: false });
+            }
+
+            async start(endTime = Date.now() + 6e4, maxCount = 100) {
+                this.endTime = endTime;
+                this.maxCount = Math.max(1, Number(maxCount) || 50);
+                this.init();
+                this._reseedSession = createBattleSeedCaptureSession();
+                this._uninstallReseedCapture = installBattleSeedCapture(this._reseedSession);
+                console.log('[ToE] built-in ult-reseed salvage (BestOrWinFixBattle + battleSeed_next capture)');
+                return await new Promise((resolve) => {
+                    this.resolve = resolve;
+                    this.count = 0;
+                    this.loop();
+                });
+            }
+
+            async loop() {
+                const start = Date.now();
+                if (this.isEndLoop()) {
+                    this.endFix();
+                    return;
+                }
+                this.count++;
+                try {
+                    this.lastResult = await this.runToeBattleCalc();
+                } catch (e) {
+                    console.warn('[ToE] salvage calc failed', e?.message || e);
+                    this.updateProgressTimer(this.indexTimer++);
+                    this.timeout(this.loop.bind(this), 0);
+                    return;
+                }
+                const { progress, result } = this.lastResult;
+                this.lastBattleResult = result;
+                this.lastBattleProgress = progress;
+                this.setAvgTime(start);
+                this.checkResult();
+                this.showResult();
+                if (this.isEndLoop()) {
+                    this.endFix();
+                    return;
+                }
+                this.updateProgressTimer();
+                this.timeout(this.loop.bind(this), 0);
+            }
+
+            checkResult() {
+                if (this.lastBattleResult?.win) {
+                    const progress = structuredClone(this.lastBattleProgress);
+                    this.bestResult = {
+                        count: this.count,
+                        timer: this.lastTimer,
+                        value: Math.max(this.lastBattleResult.stars ?? 100, this.bestResult?.value ?? -Infinity),
+                        result: structuredClone(this.lastBattleResult),
+                        progress,
+                        battleTimer: this.lastResult?.battleTimer,
+                    };
+                    this.maybeRecordSubmittable(this.bestResult.value, progress);
+                    return;
+                }
+                let state;
+                try {
+                    state = this.getState(this.lastResult);
+                } catch (_) {
+                    state = this.getToeDamageScore(this.lastResult);
+                }
+                if (!Number.isFinite(state)) return;
+                if (state > (this.bestResult?.value ?? -Infinity)) {
+                    if (!(this.isNoMakeWin && this.lastBattleResult.win)) {
+                        this.bestResult = {
+                            count: this.count,
+                            timer: this.lastTimer,
+                            value: state,
+                            result: structuredClone(this.lastBattleResult),
+                            progress: structuredClone(this.lastBattleProgress),
+                            battleTimer: this.lastResult?.battleTimer,
+                        };
+                    }
+                }
+                this.maybeRecordSubmittable(state, this.lastBattleProgress);
+            }
+
+            updateProgressTimer() {
+                this.indexTimer += this.offSet;
+                this.lastTimer = this.randTimer();
+                this.battle.progress = [{
+                    attackers: { input: ['auto', 0, 0, 'auto', this.indexTimer, this.lastTimer] },
+                }];
+            }
+
+            isEndLoop() {
+                if (this.endTime < Date.now()) return true;
+                if (this.count >= this.maxCount) return true;
+                const winOk = this.bestResult?.result?.win
+                    && canSubmitSalvageProgress(this.battle, this.bestResult.progress);
+                return !!winOk;
+            }
+
+            endFix() {
+                try {
+                    if (this._bestSubmittable?.progress?.[0]) {
+                        this.bestResult = { ...this._bestSubmittable, calcAttempts: this.count };
+                    } else if (this.bestResult?.progress && canSubmitSalvageProgress(this.battle, this.bestResult.progress)) {
+                        const shaped = shapeToeLiveProgressWave(
+                            this.bestResult.progress[0],
+                            this.battle,
+                            this._reseedSession,
+                        );
+                        this.bestResult.progress = [
+                            shaped,
+                            ...this.bestResult.progress.slice(1).map((w) => structuredClone(w)),
+                        ];
+                    }
+                } catch (shapeErr) {
+                    console.warn('[ToE] salvage endFix shape failed', shapeErr);
+                }
+                try {
+                    this._uninstallReseedCapture?.();
+                } catch (_) { /* ignore */ }
+                this._uninstallReseedCapture = null;
+                console.log('[ToE] salvage done', {
+                    tries: this.count,
+                    hasSubmittable: !!this._bestSubmittable,
+                    rs: this._bestSubmittable?.progress?.[0]?.rs?.length
+                        ?? this.bestResult?.progress?.[0]?.rs?.length ?? 0,
+                    sawReseed: this._reseedSession?.sawReseed,
+                });
+                super.endFix();
+            }
+
+            showResult() {
+                const secsLeft = Math.max(0, ((this.endTime || Date.now()) - Date.now()) / 1000).toFixed(0);
+                window.HWHFuncs?.setProgress?.(`ToE salvage ${this.count}/${this.maxCount} — ${secsLeft}s left`, true);
+            }
+        }
+
+        ToeUltReseedSalvageClass = ToeUltReseedSalvage;
+        return ToeUltReseedSalvageClass;
+    }
+
+    /**
+     * Multi-try ult-reseed salvage for ToE (captures battleSeed_next during Calc loop).
+     * Does not use HWHAutoFixBattleExt.
+     */
+    async function runToeUltReseedSalvage(battleData, options = {}) {
+        if (!battleData || !hasUltReseed(battleData)) return null;
+        const SalvageClass = getToeUltReseedSalvageClass();
+        if (!SalvageClass) {
+            console.warn('[ToE] HeroWarsHelper BestOrWinFixBattle unavailable — load HeroWarsHelper first');
+            return null;
+        }
+        const {
+            maxCount = 50,
+            durationMs = 120000,
+            label = 'ToE salvage',
+        } = options;
+        const clone = structuredClone(battleData);
+        const deadline = Math.max(Date.now() + 30000, Date.now() + durationMs);
+        console.log(`[${label}] built-in ult-reseed salvage start`, { maxCount, durationMs });
+        try {
+            const bFix = new SalvageClass(clone);
+            const result = await bFix.start(deadline, maxCount);
+            const bundle = bFix._bestSubmittable
+                ?? (canSubmitSalvageProgress(battleData, result?.progress) ? result : null);
+            if (!bundle?.result || !Array.isArray(bundle.progress)) {
+                console.warn(`[${label}] salvage returned no submittable bundle`);
+                return null;
+            }
+            if (!canSubmitSalvageProgress(battleData, bundle.progress)) {
+                console.warn(`[${label}] salvage finished without rs/proof`, {
+                    tries: bundle.count,
+                    rs: bundle.progress?.[0]?.rs?.length ?? 0,
+                    proof: !!bundle.progress?.[0]?.proof,
+                });
+                return null;
+            }
+            console.log(`[${label}] salvage submittable`, {
+                win: !!bundle.result.win,
+                rs: bundle.progress[0].rs.length,
+                proof: !!bundle.progress[0].proof,
+                tries: bundle.count,
+            });
+            return { result: bundle.result, progress: bundle.progress };
+        } catch (err) {
+            console.warn(`[${label}] salvage failed:`, err);
+            return null;
+        } finally {
+            dismissBlockingUi(label);
+        }
+    }
+    window.HWHToeUltReseedSalvage = runToeUltReseedSalvage;
 
     async function getQuestData(forceRefresh = false) {
         if (cachedQuestData && !forceRefresh) {
@@ -3495,7 +3960,7 @@
         WIN_RATE_THRESHOLD: 89,
         SIMULATION_COUNT: 10,
         BATTLE_VERSION: 296,       // Arena demo endBattle
-        TITAN_BATTLE_VERSION: 303, // Titan live/demo progress v (ult reseed era)
+        TITAN_BATTLE_VERSION: 305, // fixtures/titan-arena-live-3-reseed-v305.json
         DELAY_BETWEEN_BATTLES: 1000,
         // Fallback GW map when lib.data.clanWar missing (4=Bridge; 7/8/9 unlock Citadel).
         GUILD_WAR_FORTIFICATION_FALLBACK: {
@@ -8402,7 +8867,7 @@
             if (isHwhAutoFixEnabled()) {
                 console.log('[ToE] HWH AutoFix on — losses on titanArenaEndBattle will be salvaged');
             }
-            console.log('[ToE] Live ult-reseed battles use battleSeed_next during BattleCalc (progress v', CONSTANTS.TITAN_BATTLE_VERSION, '+)');
+            console.log('[ToE] ult-reseed needs live battleSeed_next (Arena Training api path); HWH BattleCalc alone does not reseed');
 
             checkTier(titanArena);
         }
@@ -8582,16 +9047,22 @@
             if (ids.length !== 5) throw new Error('ToE team needs 5 titans');
             const features = getArenaTrainingFeatures();
             if (typeof features.attackTitanArena !== 'function') {
-                throw new Error('ToE live attack is not available');
+                throw new Error('ToE attack is not available (load Arena Training HwH Ext)');
             }
-            console.log('[ToE] live attack', { rivalId: String(rivalId), titans: ids });
+            const apiOnly = window.HWH_TOE_API_ONLY !== false;
+            console.log('[ToE] attack (start → battleSeed_next → end, no BattleCalc)', {
+                rivalId: String(rivalId),
+                titans: ids,
+                apiOnly,
+            });
             const outcome = await features.attackTitanArena({
                 rivalId: String(rivalId),
                 titans: ids,
+                mode: apiOnly ? 'api' : 'realtime',
             });
             const attackScore = readToeAttackScore(outcome, rivalId);
             const win = Number.isFinite(attackScore) && attackScore >= 250;
-            console.log('[ToE] live attack result', {
+            console.log('[ToE] attack result', {
                 rivalId: String(rivalId),
                 titans: ids,
                 win,
@@ -10613,6 +11084,7 @@
         loadAllSettings();
         loadTitanHealthSettings(); // Load dungeon titan health settings
         console.log(`${EXTENSION_NAME} v${EXTENSION_VERSION} is loading...`);
+        ensureToeEndBypassInstalled();
         HWHFuncs.addExtentionName(EXTENSION_NAME, EXTENSION_VERSION, EXTENSION_AUTHOR);
         installNonBlockingDefeatDialogs();
 
