@@ -1,0 +1,226 @@
+{
+  "description": "Minimal Titan Arena ult-reseed (1 battleSeed_next). Reference for Auto Daily ToE end payload.",
+  "captureId": "api-monitor-1796097387888",
+  "requests": [
+    {
+      "id": 1796097379931.6462,
+      "type": "xhr",
+      "method": "POST",
+      "url": "https://heroes-wb.nextersglobal.com/api/",
+      "headers": {
+        "X-Request-Id": "26",
+        "X-Auth-Network-Ident": "web",
+        "X-Auth-Application-Id": "3",
+        "X-Auth-Session-Id": "0tpcl3x06mb545",
+        "X-Auth-User-Id": "73660848",
+        "X-Auth-Player-Id": "62667827",
+        "X-Auth-Session-Key": "",
+        "X-Env-Library-Version": "1",
+        "X-Requested-With": "XMLHttpRequest",
+        "X-Server-Time": "0",
+        "X-Env-Unique-Session-Id": "7533375715692191693",
+        "X-Env-Unique-Session-Uuid": "c103b3f2-19ce-4308-b04c-e35bf9f594ef",
+        "X-Full-Referer": "https://www.hero-wars.com/",
+        "X-Auth-Signature": "b0226be67bd3fca6d78b29cb3e152839",
+        "X-Auth-Token": "ps-cXPnkmQvsOBax+rzTHWKlpJMdqYgLUNVRGwItjhSEfiDAu-1796096733-73.252.162.128-21a58124e8fe0afe2c49cd7b44abf62b",
+        "Content-Type": "application/json; charset=UTF-8",
+        "traceparent": "00-d4d621290e7c0b49bc4a0258b8b99c55-9c0adba244353690-01"
+      },
+      "body": {
+        "calls": [
+          {
+            "name": "titanArenaStartBattle",
+            "args": {
+              "rivalId": "12527029",
+              "titans": [
+                4033,
+                4031,
+                4034,
+                4032,
+                4030
+              ]
+            },
+            "context": {
+              "actionTs": 646844
+            },
+            "ident": "body"
+          }
+        ]
+      },
+      "timestamp": "2026-12-01T03:56:19.932Z"
+    },
+    {
+      "id": 1796097382637.2705,
+      "type": "xhr",
+      "method": "POST",
+      "url": "https://heroes-wb.nextersglobal.com/api/",
+      "headers": {
+        "X-Request-Id": "27",
+        "X-Auth-Network-Ident": "web",
+        "X-Auth-Application-Id": "3",
+        "X-Auth-Session-Id": "0tpcl3x06mb545",
+        "X-Auth-User-Id": "73660848",
+        "X-Auth-Player-Id": "62667827",
+        "X-Auth-Session-Key": "",
+        "X-Env-Library-Version": "1",
+        "X-Requested-With": "XMLHttpRequest",
+        "X-Server-Time": "0",
+        "X-Env-Unique-Session-Id": "7533375715692191693",
+        "X-Env-Unique-Session-Uuid": "c103b3f2-19ce-4308-b04c-e35bf9f594ef",
+        "X-Full-Referer": "https://www.hero-wars.com/",
+        "X-Auth-Signature": "5da12f7fc997fa94f52425161e11082b",
+        "X-Auth-Token": "ps-cXPnkmQvsOBax+rzTHWKlpJMdqYgLUNVRGwItjhSEfiDAu-1796096733-73.252.162.128-21a58124e8fe0afe2c49cd7b44abf62b",
+        "Content-Type": "application/json; charset=UTF-8",
+        "traceparent": "00-b6cebf1a9d58950536eee6e2ab644c43-6253ee2a66257c4e-01"
+      },
+      "body": {
+        "calls": [
+          {
+            "name": "battleSeed_next",
+            "args": {
+              "params": {
+                "battleId": "48de163389bec730d8af4bc47ee6ae64",
+                "userId": 62667827,
+                "battleType": "titan_arena",
+                "typeId": 12527029,
+                "startedAt": 1796097380,
+                "reseedInterval": 5,
+                "expiresAt": 1796097680,
+                "keyVersion": 2046122439,
+                "signature": "6c1f4230692acb3ff023b5617f1cdb2027b643b4aa59cbd416933e90e2c07b1b"
+              },
+              "reseedIndex": 1,
+              "waveIndex": 0,
+              "ultTime": 7.549111111112,
+              "ultHeroId": 4034,
+              "prevHistoryHash": "05ba267cfd8b2f39453717b0bf7e67851764f12f10ab7b8ca3b8894276b6eae9",
+              "historyHash": "cd928271ed7c04b957227a9067918f2558215567c5f00346e12782ec85c33a9a"
+            },
+            "context": {
+              "actionTs": 649556
+            },
+            "ident": "body"
+          }
+        ]
+      },
+      "timestamp": "2026-12-01T03:56:22.637Z"
+    },
+    {
+      "id": 1796097382839.7778,
+      "type": "xhr",
+      "method": "POST",
+      "url": "https://heroes-wb.nextersglobal.com/api/",
+      "headers": {
+        "X-Request-Id": "28",
+        "X-Auth-Network-Ident": "web",
+        "X-Auth-Application-Id": "3",
+        "X-Auth-Session-Id": "0tpcl3x06mb545",
+        "X-Auth-User-Id": "73660848",
+        "X-Auth-Player-Id": "62667827",
+        "X-Auth-Session-Key": "",
+        "X-Env-Library-Version": "1",
+        "X-Requested-With": "XMLHttpRequest",
+        "X-Server-Time": "0",
+        "X-Env-Unique-Session-Id": "7533375715692191693",
+        "X-Env-Unique-Session-Uuid": "c103b3f2-19ce-4308-b04c-e35bf9f594ef",
+        "X-Full-Referer": "https://www.hero-wars.com/",
+        "X-Auth-Signature": "95ada9af03708f6787953184ad1d848c",
+        "X-Auth-Token": "ps-cXPnkmQvsOBax+rzTHWKlpJMdqYgLUNVRGwItjhSEfiDAu-1796096733-73.252.162.128-21a58124e8fe0afe2c49cd7b44abf62b",
+        "Content-Type": "application/json; charset=UTF-8",
+        "traceparent": "00-4ee9f7cf63780dd3db0f21b81c0089db-6c55a0eb39325005-01"
+      },
+      "body": {
+        "calls": [
+          {
+            "name": "titanArenaEndBattle",
+            "args": {
+              "result": {
+                "win": true,
+                "stars": 3
+              },
+              "progress": [
+                {
+                  "v": 303,
+                  "b": 0,
+                  "seed": 191876865,
+                  "attackers": {
+                    "input": [
+                      "auto",
+                      0,
+                      0,
+                      "auto",
+                      0,
+                      0
+                    ],
+                    "heroes": {
+                      "4030": {
+                        "hp": 15140848,
+                        "energy": 650,
+                        "isDead": false
+                      },
+                      "4031": {
+                        "hp": 11592417,
+                        "energy": 400,
+                        "isDead": false
+                      },
+                      "4032": {
+                        "hp": 14830237,
+                        "energy": 600,
+                        "isDead": false
+                      },
+                      "4033": {
+                        "hp": 11714258,
+                        "energy": 700,
+                        "isDead": false
+                      },
+                      "4034": {
+                        "hp": 14833319,
+                        "energy": 1000,
+                        "isDead": false,
+                        "extra": {
+                          "titanSummonerStartEnergy": 1
+                        }
+                      }
+                    }
+                  },
+                  "defenders": {
+                    "input": [],
+                    "heroes": {}
+                  },
+                  "rs": [
+                    1058958343
+                  ],
+                  "proof": {
+                    "battleId": "48de163389bec730d8af4bc47ee6ae64",
+                    "reseedIndex": 1,
+                    "ultTime": 7.549111111112,
+                    "historyHash": "cd928271ed7c04b957227a9067918f2558215567c5f00346e12782ec85c33a9a",
+                    "rejectedCount": 0,
+                    "signature": "8f41c6f5178583a91bfae213d518f6dbf5fbfb19e18e923d4b9fa9b1b1e846d0"
+                  }
+                }
+              ],
+              "rivalId": "12527029"
+            },
+            "context": {
+              "actionTs": 649757
+            },
+            "ident": "body"
+          }
+        ]
+      },
+      "timestamp": "2026-12-01T03:56:22.839Z"
+    }
+  ],
+  "startBattleEffectsUltReseed": {
+    "battleId": "48de163389bec730d8af4bc47ee6ae64",
+    "userId": 62667827,
+    "battleType": "titan_arena",
+    "typeId": 12527029,
+    "startedAt": 1796097380,
+    "reseedInterval": 5,
+    "expiresAt": 1796097680,
+    "keyVersion": 2046122439,
+    "signature": "6c1f4230692acb3ff023b5617f1cdb2027b643b4aa59cbd416933e90e2c07b1b"
+  }
+}
