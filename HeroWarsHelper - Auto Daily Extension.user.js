@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.122
+// @version      3.5.125
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -17,7 +17,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.122";
+    const EXTENSION_VERSION = "3.5.125";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -681,21 +681,19 @@
         return () => unsubs.forEach((fn) => fn());
     }
 
+    /**
+     * Auto-mode ToE: attackers.input must be empty (full Auto). A single 'auto' token toggles Auto OFF
+     * (manual), which yields no ults and a server-rejected/low-score fight. Matches Arena Training v1.35.7.
+     */
     function prepareToeBattleForCalc(battle) {
         if (!battle || !hasUltReseed(battle)) return battle;
         if (!Array.isArray(battle.progress) || !battle.progress.length) {
-            battle.progress = [{ attackers: { input: ['auto', 0, 0, 'auto', 0, 0] } }];
-            return battle;
+            battle.progress = [{ attackers: { input: [] } }];
         }
-        const wave = battle.progress[0] || {};
-        const atk = wave.attackers && typeof wave.attackers === 'object' ? { ...wave.attackers } : {};
-        atk.input = [...TOE_DEFAULT_ATTACKER_INPUT];
-        battle.progress = [...battle.progress];
-        battle.progress[0] = { ...wave, attackers: atk };
         return battle;
     }
 
-    const TOE_DEFAULT_ATTACKER_INPUT = ['auto', 0, 0, 'auto', 0, 0];
+    const TOE_DEFAULT_ATTACKER_INPUT = [];
     /** Reference capture: fixtures/titan-arena-live-auto-v305.json (auto input, v305, loss still submits). */
     function shapeToeLiveProgressWave(wave, battle, session) {
         const shaped = { ...wave };
@@ -775,6 +773,52 @@
         return { result, progress, rivalId };
     }
 
+    function getBattleConfigStorageGetters() {
+        try {
+            const root = window.$haxe;
+            if (!root || typeof root !== 'object') return null;
+            const cls = Object.values(root).find(
+                (v) => typeof v === 'function' && v.j === 'game.data.storage.battle.BattleConfigStorage'
+            );
+            const props = cls?.prototype?.__properties__;
+            if (!props || typeof props !== 'object') return null;
+            return new Set(Object.values(props));
+        } catch {
+            return null;
+        }
+    }
+
+    function resolveValidToeBattleConfig(battleData, preferred) {
+        const typeHint = battleData?.effects?.battleConfig ?? battleData?.type ?? 'titan_arena';
+        const hwhMapped = typeof window.HWHFuncs?.getBattleType === 'function'
+            ? window.HWHFuncs.getBattleType(typeHint)
+            : null;
+        const localMapped = typeof getBattleType === 'function' ? getBattleType(typeHint) : null;
+        const candidates = [
+            preferred,
+            hwhMapped,
+            localMapped,
+            'get_titanClanPvp',
+            'get_titanPvpManual',
+            'get_titanPvp',
+            'get_titan',
+            'get_clanPvp',
+            'get_pvp',
+        ].filter(Boolean);
+        const valid = getBattleConfigStorageGetters();
+        if (!valid || !valid.size) {
+            return candidates[0] || 'get_titanClanPvp';
+        }
+        for (const key of candidates) {
+            if (valid.has(key)) return key;
+        }
+        for (const key of valid) {
+            if (/^get_titan/i.test(key)) return key;
+        }
+        console.warn('[ToE] No matching titan BattleConfigStorage getter found. Available:', [...valid]);
+        return candidates[0] || 'get_titanClanPvp';
+    }
+
     /**
      * Titan Arena live fights: run BattleCalc while capturing battleSeed_next (ult reseed protocol).
      * Random-seed previews strip ultReseed — only valid for offline win-chance estimates.
@@ -783,20 +827,26 @@
         const CalcFn = typeof window.Calc === 'function' ? window.Calc : null;
         if (!CalcFn) return null;
         const ms = timeoutMs ?? Math.max(getBattleCalcTimeoutMs(), 120000);
-        return withTimeout(
-            Promise.resolve().then(() => CalcFn(structuredClone(battle))),
-            ms,
-            `Calc timed out after ${ms}ms`,
-        );
+        try {
+            return await withTimeout(
+                Promise.resolve().then(() => CalcFn(structuredClone(battle))),
+                ms,
+                `Calc timed out after ${ms}ms`,
+            );
+        } catch (error) {
+            console.warn('[ToE] window.Calc failed, falling back to BattleCalc:', error?.message || error);
+            return null;
+        }
     }
 
     async function runToeBattleCalc(battleCalcFallback, battleData, options = {}) {
         const {
-            battleType = 'get_titanClanPvp',
+            battleType: requestedBattleType,
             randomizeSeed = false,
             timeoutMs,
             requireReseedProof = true,
         } = options;
+        const battleType = resolveValidToeBattleConfig(battleData, requestedBattleType);
         const battleCalcFn = resolveBattleCalcFn(battleCalcFallback);
         let battle = structuredClone(battleData);
         prepareToeBattleForCalc(battle);
@@ -926,19 +976,15 @@
             }
 
             async runToeBattleCalc() {
-                const CalcFn = window.Calc;
-                if (typeof CalcFn !== 'function') {
-                    throw new Error('Calc unavailable');
-                }
                 resetToeReseedSession(this._reseedSession);
                 prepareToeBattleForCalc(this.battle);
                 const timeoutMs = 120000;
-                const raw = await Promise.race([
-                    CalcFn(this.battle),
-                    new Promise((_, reject) => {
-                        setTimeout(() => reject(new Error('Calc timeout')), timeoutMs);
-                    }),
-                ]);
+                let raw = await runToeGameCalc(this.battle, timeoutMs);
+                if (!raw?.result || !raw?.progress) {
+                    const battleCalcFn = resolveBattleCalcFn(window.BattleCalc || window.cheats?.BattleCalc);
+                    const battleType = resolveValidToeBattleConfig(this.battle);
+                    raw = await runBattleCalc(battleCalcFn, structuredClone(this.battle), battleType, timeoutMs);
+                }
                 return attachUltReseedToProgress(this.battle, raw, this._reseedSession, { requireReseedProof: false });
             }
 
@@ -9050,7 +9096,7 @@
                 throw new Error('ToE attack is not available (load Arena Training HwH Ext)');
             }
             const apiOnly = window.HWH_TOE_API_ONLY !== false;
-            console.log('[ToE] attack (start → battleSeed_next → end, no BattleCalc)', {
+            console.log('[ToE] attack (RPC start → BattleCalc/salvage → end)', {
                 rivalId: String(rivalId),
                 titans: ids,
                 apiOnly,
@@ -9220,7 +9266,6 @@
 
         function getBattleInfo(battle, isRandSeed) {
             return runToeBattleCalc(BattleCalc, battle, {
-                battleType: 'get_titanClanPvp',
                 randomizeSeed: !!isRandSeed,
                 requireReseedProof: false,
             });
@@ -9351,7 +9396,7 @@
         }
 
         function calcBattleResult(battleData) {
-            return runToeBattleCalc(BattleCalc, battleData, { battleType: 'get_titanClanPvp' });
+            return runToeBattleCalc(BattleCalc, battleData, {});
         }
 
         function titanArenaEndRaid(results) {

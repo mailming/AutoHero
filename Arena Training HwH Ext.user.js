@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.34.102
+// @version      1.35.7
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.34.102';
+    const EXTENSION_VERSION = '1.35.7';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -1437,10 +1437,44 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         return args;
     }
 
+    function getBattleConfigStorageGetters() {
+        try {
+            const root = window.$haxe;
+            if (!root || typeof root !== 'object') return null;
+            const cls = Object.values(root).find(
+                (v) => typeof v === 'function' && v.j === 'game.data.storage.battle.BattleConfigStorage'
+            );
+            const props = cls?.prototype?.__properties__;
+            if (!props || typeof props !== 'object') return null;
+            return new Set(Object.values(props));
+        } catch {
+            return null;
+        }
+    }
+
     function getTitanBattleType(strBattleType) {
-        const s = String(strBattleType || '').toLowerCase();
-        if (s.includes('titan')) return 'get_titanClanPvp';
-        return 'get_titanClanPvp';
+        const valid = getBattleConfigStorageGetters();
+        const hwhMapped = typeof window.HWHFuncs?.getBattleType === 'function'
+            ? window.HWHFuncs.getBattleType(strBattleType || 'titan_arena')
+            : null;
+        const candidates = [
+            hwhMapped,
+            'get_titanClanPvp',
+            'get_titanPvpManual',
+            'get_titanPvp',
+            'get_titan',
+            'get_clanPvp',
+            'get_pvp',
+        ].filter(Boolean);
+        if (valid && valid.size) {
+            for (const key of candidates) {
+                if (valid.has(key)) return key;
+            }
+            for (const key of valid) {
+                if (/^get_titan/i.test(key)) return key;
+            }
+        }
+        return candidates[0] || 'get_titanClanPvp';
     }
 
     async function runLocalSeededTitanDemo(options) {
@@ -1679,7 +1713,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         );
 
         console.log(
-            `${EXTENSION_NAME} v${EXTENSION_VERSION} ready — ToE default: start → battleSeed_next → end (no BattleCalc); live UI: attackTitanArena({ mode: 'live' })`,
+            `${EXTENSION_NAME} v${EXTENSION_VERSION} ready — ToE default: RPC start → BattleCalc/salvage → end (GW/CoW-style); live UI: attackTitanArena({ mode: 'live' })`,
         );
     }
 
@@ -10497,25 +10531,56 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             };
         }
 
+        /** Map titanArenaStartBattle payload to a valid BattleConfigStorage key (verified against runtime __properties__). */
+        function resolveToeBattleConfigKey(battleData) {
+            const hint = battleData?.effects?.battleConfig ?? battleData?.type ?? 'titan_arena';
+            return getTitanBattleType(hint);
+        }
+
         async function calcTitanArenaBattle(battle) {
-            const battleType = 'get_titanClanPvp';
+            const battleType = resolveToeBattleConfigKey(battle);
             const needsProof = !!battle?.effects?.ultReseed;
             const session = { rs: [], lastProof: null, proof: null, sawReseed: false };
             const uninstall = needsProof ? installBattleSeedCapture(session) : () => {};
             try {
-                const calcFn = window.BattleCalc || cheats.BattleCalc;
-                const calc = await new Promise((resolve, reject) => {
-                    const timer = setTimeout(() => reject(new Error('BattleCalc timed out')), 120000);
+                let calc = null;
+                if (typeof window.Calc === 'function') {
                     try {
-                        calcFn(battle, battleType, (result) => {
-                            clearTimeout(timer);
-                            resolve(result);
+                        calc = await new Promise((resolve, reject) => {
+                            const timer = setTimeout(() => reject(new Error('Calc timed out')), 120000);
+                            window.Calc(structuredClone(battle))
+                                .then((result) => {
+                                    clearTimeout(timer);
+                                    resolve(result);
+                                })
+                                .catch((error) => {
+                                    clearTimeout(timer);
+                                    reject(error);
+                                });
                         });
                     } catch (error) {
-                        clearTimeout(timer);
-                        reject(error);
+                        console.warn(
+                            `[${EXTENSION_NAME}] ToE window.Calc failed — BattleCalc(${battleType})`,
+                            error?.message || error,
+                        );
+                        calc = null;
                     }
-                });
+                }
+                if (!calc?.result || !Array.isArray(calc?.progress)) {
+                    const calcFn = window.BattleCalc || cheats.BattleCalc;
+                    calc = await new Promise((resolve, reject) => {
+                        const timer = setTimeout(() => reject(new Error('BattleCalc timed out')), 120000);
+                        try {
+                            calcFn(battle, battleType, (result) => {
+                                clearTimeout(timer);
+                                resolve(result);
+                            });
+                        } catch (error) {
+                            clearTimeout(timer);
+                            reject(error);
+                        }
+                    });
+                }
                 const progress = Array.isArray(calc?.progress) ? calc.progress.slice() : [];
                 if (progress[0]) progress[0] = shapeToeProgressWave(progress[0], battle, session);
                 const wave = progress[0];
@@ -13386,8 +13451,8 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
 
             installToeAutoSubmit();
 
-            // Ult-reseed needs the real-time client battle (BattleInstantPlay / BattleCalc never call battleSeed_next).
-            if (options.clientLiveStart !== false && modeLabel === 'api') {
+            // Live client fight is opt-in only (broken gather wiring for many builds). Default is RPC like GW/CoW.
+            if (options.clientLiveStart === true && modeLabel === 'api') {
                 console.log(
                     `[${EXTENSION_NAME}] ToE ${modeLabel}: client startBattle RPC → battleSeed_next → end`,
                     { rivalId, note: 'single server start via game command (no cached prefetch)' },
@@ -13469,8 +13534,144 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         }
 
         /**
-         * RPC ToE: startBattle → optional delay → BattleCalc (captures battleSeed_next) → endBattle.
-         * Default delay 1s gives the ult-reseed session time before sim fires battleSeed_next.
+         * Headless live-reseed Auto-mode BattleInstantPlay:
+         * Uses the game's own BattleReseedSession + BattleReseedRandom + BattleEngine.advanceToEnd()
+         * to call battleSeed_next on every ult at full CPU speed and return { progress, result } with rs + proof.
+         */
+        async function calcTitanArenaWithLiveReseed(battleData, battleConfig) {
+            const haxe = window.$haxe;
+            if (!haxe || typeof haxe !== 'object') {
+                throw new Error('window.$haxe unavailable for live ultReseed');
+            }
+            const findClass = (fullName) => Object.values(haxe).find(
+                (v) => typeof v === 'function' && v.j === fullName
+            );
+            const BattleInstantPlay = findClass('game.battle.controller.instant.BattleInstantPlay');
+            const BattlePresets = findClass('game.battle.controller.thread.BattlePresets');
+            const BattleConfigStorage = findClass('game.data.storage.battle.BattleConfigStorage');
+            const DataStorage = findClass('game.data.storage.DataStorage');
+            const BattleReseedSession = findClass('game.battle.controller.reseed.BattleReseedSession');
+            const BattleReseedRandom = findClass('game.battle.controller.reseed.BattleReseedRandom');
+            const MultiBattleResult = findClass('game.battle.controller.MultiBattleResult');
+            if (!BattleInstantPlay || !BattlePresets || !BattleConfigStorage || !DataStorage || !BattleReseedSession || !BattleReseedRandom) {
+                throw new Error('Required $haxe battle/reseed classes not found');
+            }
+
+            const findPropGetter = (cls, name) => {
+                const props = cls?.prototype?.__properties__;
+                if (!props) return null;
+                const entry = Object.entries(props).find(([, v]) => v === name);
+                return entry ? entry[0] : null;
+            };
+            const cfgStorage = Object.values(DataStorage).find((v) => v instanceof BattleConfigStorage);
+            const cfgGetter = findPropGetter(BattleConfigStorage, battleConfig);
+            if (!cfgStorage || !cfgGetter || typeof cfgStorage[cfgGetter] !== 'function') {
+                throw new Error(`BattleConfigStorage getter not found: ${battleConfig}`);
+            }
+            const cfg = cfgStorage[cfgGetter]();
+            const presets = new BattlePresets(battleData.progress, false, true, cfg, false);
+            const instant = new BattleInstantPlay(battleData, presets);
+
+            const reseedSession = BattleReseedSession.create(battleData.effects.ultReseed, ~~battleData.seed);
+            const reseedRandom = new BattleReseedRandom(reseedSession, 0, battleData.seed);
+            instant.Sxa = { fvh: () => reseedRandom };
+
+            let pendingReseed = null;
+            reseedRandom.ffc.add((ultHeroId, ultTime) => {
+                pendingReseed = { ultHeroId, ultTime };
+            });
+
+            const rs = [];
+            let proof = null;
+
+            // Wait for battle assets (same as BattleInstantPlay.pIk -> e1h)
+            await new Promise((resolve, reject) => {
+                const timer = setTimeout(() => reject(new Error('ToE asset preload timed out')), 60000);
+                instant.e1h = () => {
+                    clearTimeout(timer);
+                    resolve();
+                };
+                instant.start();
+            });
+
+            const engine = instant.xyj(instant.Yy, 0);
+            engine.cEa.add((x) => instant.cEa(x));
+            engine.fSa.add(() => instant.fSa());
+            engine.R2b = true;
+
+            let safety = 0;
+            while (engine.pd.time < engine.Vi.K_b && !engine.data.Y9b() && safety < 50) {
+                safety += 1;
+                engine.advanceToEnd();
+                if (!engine.random.dF()) {
+                    if (!pendingReseed) {
+                        throw new Error('BattleReseedRandom paused without pending ult reseed event');
+                    }
+                    const { ultHeroId, ultTime } = pendingReseed;
+                    pendingReseed = null;
+                    const hist = reseedSession.history;
+                    const args = {
+                        params: battleData.effects.ultReseed,
+                        reseedIndex: hist.count,
+                        waveIndex: hist.Hga,
+                        ultTime,
+                        ultHeroId,
+                        prevHistoryHash: hist.zXk.fob(),
+                        historyHash: hist.hash.fob(),
+                    };
+                    const seedResp = await Send({
+                        calls: [{
+                            name: 'battleSeed_next',
+                            args,
+                            ident: 'body',
+                        }],
+                    });
+                    const seedErr = seedResp?.error || seedResp?.results?.[0]?.error || null;
+                    if (seedErr) {
+                        throw new Error(`battleSeed_next RPC error: ${seedErr.name || JSON.stringify(seedErr)}`);
+                    }
+                    const seedBody = parseToeRpcResponse(seedResp, 'body');
+                    if (!seedBody || seedBody.seed == null) {
+                        throw new Error(`battleSeed_next returned no seed: ${JSON.stringify(seedBody)}`);
+                    }
+                    const nextSeed = Number(seedBody.seed);
+                    rs.push(nextSeed);
+                    if (seedBody.issueProof) {
+                        proof = structuredClone(seedBody.issueProof);
+                        if (proof.rejectedCount == null) proof.rejectedCount = 0;
+                    }
+                    console.log(`[${EXTENSION_NAME}] ToE live reseed #${rs.length}: hero=${ultHeroId} t=${ultTime} -> seed=${nextSeed}`);
+                    reseedRandom.JQf(nextSeed);
+                }
+            }
+
+            engine.TJb();
+            instant.fPf();
+            const mbr = instant.cg();
+            const mbrClass = mbr?.__class__ || MultiBattleResult;
+            const getProgressFn = mbrClass ? findPropGetter(mbrClass, 'get_progress') : null;
+            const getResultFn = mbrClass ? findPropGetter(mbrClass, 'get_result') : null;
+            const progress = (getProgressFn && typeof mbr[getProgressFn] === 'function')
+                ? mbr[getProgressFn]()
+                : null;
+            const result = (getResultFn && typeof mbr[getResultFn] === 'function')
+                ? mbr[getResultFn]()
+                : null;
+            try { instant.dispose(); } catch (_) { /* ignore */ }
+
+            if (!Array.isArray(progress) || !result) {
+                throw new Error('Live reseed BattleInstantPlay did not return progress/result');
+            }
+            if (progress[0]) {
+                progress[0].rs = rs;
+                if (proof) progress[0].proof = proof;
+            }
+            return { progress, result, battleData };
+        }
+
+        /**
+         * Simple auto-mode RPC ToE (exact HWH v2.480 + GW/CoW pattern, plus native live ultReseed):
+         * titanArenaStartBattle → BattleInstantPlay (+ battleSeed_next when ultReseed) → verbatim titanArenaEndBattle.
          */
         async function attackTitanArenaRpc(options = {}, rpcOpts = {}) {
             const titans = (options.titans || []).map(Number).filter((id) => id >= TITAN_ID_MIN);
@@ -13479,7 +13680,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             const rivalId = String(options.rivalId);
             const rivalArg = Number.isFinite(Number(rivalId)) ? Number(rivalId) : rivalId;
             const delayMs = Math.max(0, Number(rpcOpts.delayMs) || 0);
-            const modeLabel = rpcOpts.modeLabel || 'rpc';
+            const modeLabel = rpcOpts.modeLabel || 'auto';
 
             installToeLiveSendBypass();
             installToeEndResponseWatch();
@@ -13493,67 +13694,50 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             const battleData = parseToeRpcResponse(startResponse, 'body')?.battle;
             if (!battleData) throw new Error('ToE startBattle did not return battle data');
 
-            const ultReseed = !!battleData?.effects?.ultReseed;
-            let calc = null;
-
-            if (ultReseed) {
-                const salvageMax = Math.max(10, Number(rpcOpts.salvageMax) || 50);
-                const salvageMs = Math.max(60000, Number(rpcOpts.salvageMs) || 120000);
-                console.log(
-                    `[${EXTENSION_NAME}] ToE ${modeLabel}: ult-reseed — built-in salvage (${salvageMax} tries, ${salvageMs}ms cap)`,
-                );
-                if (typeof window.HWHToeUltReseedSalvage === 'function') {
-                    calc = await window.HWHToeUltReseedSalvage(battleData, {
-                        maxCount: salvageMax,
-                        durationMs: salvageMs,
-                        label: `${EXTENSION_NAME} ${modeLabel}`,
-                    });
-                } else {
-                    throw new Error(
-                        'ToE ult-reseed needs Auto Daily 3.5.116+ (WHHToeUltReseedSalvage). Update HeroWarsHelper - Auto Daily Extension.',
-                    );
-                }
-            } else if (delayMs > 0) {
-                console.log(`[${EXTENSION_NAME}] ToE ${modeLabel}: start ok — wait ${delayMs}ms, then BattleCalc`);
+            if (delayMs > 0) {
                 await toeSleep(delayMs);
             }
 
-            if (!calc) {
-                const runCalc = typeof window.HWHRunToeBattleCalc === 'function'
-                    ? window.HWHRunToeBattleCalc
-                    : (data) => calcTitanArenaBattle(data);
-                calc = await runCalc(battleData, {
-                    battleType: 'get_titanClanPvp',
-                    requireReseedProof: ultReseed,
+            const battleForCalc = structuredClone(battleData);
+            const battleConfig = resolveToeBattleConfigKey(battleForCalc);
+            let calc;
+            if (battleForCalc?.effects?.ultReseed) {
+                calc = await calcTitanArenaWithLiveReseed(battleForCalc, battleConfig);
+            } else {
+                const BattleCalcFn = window.BattleCalc || cheats?.BattleCalc;
+                if (typeof BattleCalcFn !== 'function') {
+                    throw new Error('ToE BattleCalc is unavailable');
+                }
+                calc = await new Promise((resolve, reject) => {
+                    const timer = setTimeout(() => reject(new Error('ToE BattleCalc timed out')), 120000);
+                    try {
+                        BattleCalcFn(battleForCalc, battleConfig, (res) => {
+                            clearTimeout(timer);
+                            resolve(res);
+                        });
+                    } catch (err) {
+                        clearTimeout(timer);
+                        reject(err);
+                    }
                 });
             }
             if (!calc?.result || !Array.isArray(calc?.progress)) {
                 throw new Error('ToE BattleCalc did not return a result');
             }
-            const progress = calc.progress.slice();
-            if (progress[0]) {
-                progress[0] = shapeToeProgressWave(progress[0], battleData, null);
-            }
-            const endIssues = toeDiagnoseEndProgress(progress[0], ultReseed);
-            if (endIssues.length) {
-                console.warn(`[${EXTENSION_NAME}] ToE ${modeLabel}: invalid end payload —`, endIssues.join('; '));
-                throw new Error(
-                    `ToE end payload invalid: ${endIssues[0]} (API path needs rs+proof on progress; see fixtures/titan-arena-ult-reseed-simple.json)`
-                );
-            }
-            if (progress[0]) {
-                console.log(`[${EXTENSION_NAME}] ToE ${modeLabel}: seed check ok`, {
-                    startSeed: progress[0].seed,
-                    rs: progress[0].rs?.length ?? 0,
-                    proof: !!progress[0].proof,
-                    v: progress[0].v,
-                    input: progress[0].attackers?.input,
-                });
-            }
+            console.log(`[${EXTENSION_NAME}] ToE ${modeLabel}: submitting verbatim auto-mode endBattle`, {
+                rivalId,
+                battleConfig,
+                win: calc.result?.win,
+                stars: calc.result?.stars,
+                v: calc.progress[0]?.v,
+                seed: calc.progress[0]?.seed,
+                rs: calc.progress[0]?.rs,
+                input: calc.progress[0]?.attackers?.input,
+            });
             const endArgs = {
+                progress: calc.progress,
                 result: calc.result,
-                progress,
-                rivalId: String(battleData.typeId ?? rivalId),
+                rivalId: battleData.typeId ?? rivalId,
             };
             window.AH_TOE_END_SUBMIT_PENDING = true;
             let endBody;
@@ -13565,7 +13749,19 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         ident: 'body',
                     }],
                 });
+                const rpcError = endResponse?.error || endResponse?.results?.[0]?.error || null;
+                if (rpcError) {
+                    console.warn(`[${EXTENSION_NAME}] ToE ${modeLabel}: titanArenaEndBattle RPC error`, rpcError);
+                    throw new Error(`titanArenaEndBattle failed: ${rpcError.name || JSON.stringify(rpcError)}`);
+                }
                 endBody = parseToeRpcResponse(endResponse, 'body');
+                if (endBody?.error) {
+                    console.warn(`[${EXTENSION_NAME}] ToE ${modeLabel}: titanArenaEndBattle server error`, endBody);
+                    throw new Error(
+                        `titanArenaEndBattle rejected: ${endBody.error}`
+                        + (endBody.serverVersion != null ? ` (serverVersion ${endBody.serverVersion}, sent v=${calc.progress[0]?.v})` : '')
+                    );
+                }
             } finally {
                 setTimeout(() => { window.AH_TOE_END_SUBMIT_PENDING = false; }, 15000);
             }
@@ -13589,14 +13785,18 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             return outcome;
         }
 
-        /** Send-only ToE (default): startBattle → battleSeed_next → endBattle (see attackTitanArenaSeedSubmit). */
+        /**
+         * Default ToE attack (Counter Suggest + Auto Daily): same shape as GW/CoW — Send RPC only, no gather popup.
+         * titanArenaStartBattle → BattleCalc / ult-reseed salvage → titanArenaEndBattle
+         */
         async function attackTitanArenaApiOnly(options = {}) {
-            console.log(`[${EXTENSION_NAME}] ToE API v${EXTENSION_VERSION} — start → battleSeed_next → end`, {
+            const delayMs = Number(options.reseedDelayMs) > 0 ? Number(options.reseedDelayMs) : 1000;
+            console.log(`[${EXTENSION_NAME}] ToE API v${EXTENSION_VERSION} — RPC start → BattleCalc → end`, {
                 rivalId: options.rivalId,
                 titans: options.titans,
-                gatherOpen: !!findOpenTitanGatherMediator(),
+                delayMs,
             });
-            return attackTitanArenaSeedSubmit(options, 'api');
+            return attackTitanArenaRpc(options, { delayMs, modeLabel: 'api' });
         }
 
         async function attackTitanArenaStaged(options = {}) {
@@ -13640,7 +13840,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             if (options.api === true || options.mode === 'api') {
                 return attackTitanArenaApiOnly(options);
             }
-            // Default: API-only (Auto Daily). No in-client fight / AUTO button.
+            // Default: RPC API (Auto Daily / Counter Suggest). In-client fight only when mode=live|fast|realtime.
             return attackTitanArenaApiOnly(options);
         }
 
@@ -13927,31 +14127,12 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
 
             try {
                 const rivalId = String(enemy.userId);
-                let gatherMediator = findOpenTitanGatherMediator();
-                if (!toeGatherMatchesRival(gatherMediator, rivalId)) {
-                    throw new Error(
-                        'Open this ToE rival on the map (rival popup), leave it open behind Counter Suggest, then Attack here',
-                    );
-                }
-                if (!isToeAttackTeamGatherMediator(gatherMediator)) {
-                    console.log(
-                        `[${EXTENSION_NAME}] ToE rival popup open — opening team picker (or using resolved fight)`,
-                        { mediator: classNameOf(gatherMediator) || gatherMediator?.__class__?.j },
-                    );
-                    const opened = await ensureToeAttackTeamGatherOpen(gatherMediator, 5000);
-                    gatherMediator = findOpenTitanGatherMediator();
-                    if (!opened) {
-                        console.warn(
-                            `[${EXTENSION_NAME}] ToE team picker not open — client fight will use arena model (rival popup is ok)`,
-                        );
-                    }
-                }
-                const viaGather = toeUseGatherClientFight(gatherMediator, rivalId);
                 console.log(
-                    `[${EXTENSION_NAME}] ToE attack v${EXTENSION_VERSION} (${viaGather ? 'gather popup' : 'resolved client'} + API start)`,
+                    `[${EXTENSION_NAME}] ToE attack v${EXTENSION_VERSION} — RPC (GW/CoW-style, no team picker required)`,
+                    { rivalId, titans },
                 );
                 const outcome = await attackTitanArena({
-                    rivalId: String(enemy.userId),
+                    rivalId,
                     titans,
                     mode: 'api',
                 });
