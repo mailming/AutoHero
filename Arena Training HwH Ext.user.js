@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.35.7
+// @version      1.37.1
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.35.7';
+    const EXTENSION_VERSION = '1.37.1';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -141,12 +141,13 @@
      * onBeginWait(busyLabel) runs once per wait session (log / progress).
      */
     async function delayWhileHigherPriorityBusy({
+        checkBusy = shouldDeferToHigherPriorityWork,
         shouldCancel = () => false,
         onBeginWait = null,
         scheduleSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     } = {}) {
         let announced = false;
-        while (shouldDeferToHigherPriorityWork()) {
+        while (checkBusy()) {
             if (shouldCancel()) {
                 return false;
             }
@@ -278,6 +279,7 @@
 
     async function waitForHigherPriorityIdle(HWHFuncs, waitToken) {
         const ok = await delayWhileHigherPriorityBusy({
+            checkBusy: isHigherPriorityBusy,
             shouldCancel: () => waitToken !== autoStartWaitToken || !isAutoStartEnabled(HWHFuncs),
             onBeginWait: (busyLabel) => {
                 console.log(`[Arena Training] Waiting for ${busyLabel} to finish before auto-start`);
@@ -333,6 +335,7 @@
                 }
                 if (isHigherPriorityBusy()) {
                     console.log('[Arena Training] Higher-priority work restarted; waiting again');
+                    await new Promise((resolve) => setTimeout(resolve, 2000));
                     continue;
                 }
 
@@ -398,7 +401,7 @@
         DEFAULT_SIMULATIONS: 10,
         DEFAULT_MAX_COMBOS: 40,
         /** Cap C(heroPool,5)×pets when searchUntilTarget would otherwise be unbounded. */
-        DEFAULT_MAX_GENERATED_COMBOS: 400,
+        DEFAULT_MAX_GENERATED_COMBOS: Infinity,
         DEFAULT_POOL_SIZE: 12,
         DEFAULT_TARGET_WIN_RATE: 90,
         DEFAULT_USER_TEAM_TARGET_WIN_RATE: 70,
@@ -1437,7 +1440,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         return args;
     }
 
+    let _cachedBattleConfigGetters = null;
     function getBattleConfigStorageGetters() {
+        if (_cachedBattleConfigGetters) return _cachedBattleConfigGetters;
         try {
             const root = window.$haxe;
             if (!root || typeof root !== 'object') return null;
@@ -1446,7 +1451,8 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             );
             const props = cls?.prototype?.__properties__;
             if (!props || typeof props !== 'object') return null;
-            return new Set(Object.values(props));
+            _cachedBattleConfigGetters = new Set(Object.values(props));
+            return _cachedBattleConfigGetters;
         } catch {
             return null;
         }
@@ -3865,7 +3871,185 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         return true;
                     };
 
+                    const extractTeamFromArenaLogMap = (unitMap) => {
+                        const heroes = [];
+                        const favor = {};
+                        let pet = 0;
+                        if (!unitMap || typeof unitMap !== 'object') return { heroes, pet, favor };
+                        for (const [key, unit] of Object.entries(unitMap)) {
+                            const id = Number(unit?.id ?? key);
+                            if (!Number.isFinite(id) || id <= 0) continue;
+                            if (unit?.type === 'pet' || id >= 6000) {
+                                if (!pet) pet = id;
+                                continue;
+                            }
+                            heroes.push(id);
+                            const fp = Number(unit?.favorPetId ?? unit?.favorPet ?? 0);
+                            if (Number.isFinite(fp) && fp >= 6000) {
+                                favor[id] = fp;
+                            }
+                        }
+                        return { heroes: heroes.slice(0, 5), pet, favor };
+                    };
+
+                    const checkSimLabHasMatchup = async (defComboKey, testerUserId, myHeroIds, myPet, myBanner, defBanner) => {
+                        try {
+                            const params = new URLSearchParams({
+                                comboKey: defComboKey,
+                                maxAgeDays: '30',
+                                limit: '50',
+                            });
+                            if (testerUserId) params.set('testerUserId', String(testerUserId));
+                            const res = await fetch(`${BRIDGE_URL}/training/simlab?${params}`);
+                            if (!res.ok) return false;
+                            const data = await res.json();
+                            if (!data?.ok) return false;
+                            const list = Array.isArray(data.options) && data.options.length
+                                ? data.options
+                                : (data.best ? [data.best] : []);
+                            const wantAtkSet = myHeroIds.map(Number).sort((a, b) => a - b).join(',');
+                            for (const opt of list) {
+                                const optHeroes = (opt?.myHeroIds || opt?.heroes || []).map(Number).filter((id) => id > 0 && id < 6000);
+                                if (optHeroes.length !== 5) continue;
+                                if (optHeroes.sort((a, b) => a - b).join(',') !== wantAtkSet) continue;
+                                const optPet = Number(opt?.myPet ?? opt?.pet ?? 0);
+                                if (optPet !== Number(myPet)) continue;
+                                const optAtkBanner = Number(opt?.myBanner ?? opt?.banner ?? 0);
+                                if (Number(myBanner) > 0 && optAtkBanner > 0 && optAtkBanner !== Number(myBanner)) continue;
+                                const optDefBanner = Number(opt?.opponentBanner ?? 0);
+                                if (Number(defBanner) > 0 && optDefBanner > 0 && optDefBanner !== Number(defBanner)) continue;
+                                return true;
+                            }
+                            return false;
+                        } catch (error) {
+                            console.warn('[Arena Training] Arena log SimLab lookup failed:', error);
+                            return false;
+                        }
+                    };
+
+                    const runArenaLogLossSimLabPhase = async () => {
+                        if (typeof window.AHSimLab?.runForDefender !== 'function') return;
+                        try {
+                            status.message = 'Arena log: checking recent losses for SimLab…';
+                            HWHFuncs.setProgress('Arena Training: checking Arena log losses…', true);
+                            const myUserId = await resolveCurrentTesterUserId();
+                            if (!myUserId) return;
+
+                            const logResp = await Send({
+                                calls: [{
+                                    name: 'battleGetByType',
+                                    args: { type: 'arena', limit: 20, offset: 0 },
+                                    ident: 'body',
+                                }],
+                            });
+                            const logBody = logResp?.results?.[0]?.result?.response;
+                            const battles = Array.isArray(logBody?.battles) ? logBody.battles : [];
+                            const users = (logBody?.users && typeof logBody.users === 'object') ? logBody.users : {};
+                            const myIdStr = String(myUserId);
+
+                            const seenKeys = new Set();
+                            const lossEntries = [];
+                            for (const battle of battles) {
+                                if (!battle || typeof battle !== 'object') continue;
+                                if (String(battle.userId) !== myIdStr) continue;
+                                if (String(battle.typeId) === myIdStr) continue;
+                                if (battle.result?.win !== false) continue;
+
+                                const atk = extractTeamFromArenaLogMap(battle.attackers);
+                                const defWave = Array.isArray(battle.defenders) ? battle.defenders[0] : battle.defenders;
+                                const def = extractTeamFromArenaLogMap(defWave);
+                                if (atk.heroes.length !== 5 || !atk.pet || def.heroes.length !== 5) continue;
+
+                                const atkBanner = Number(battle.effects?.attackersBanner?.id) || 0;
+                                const defBanner = Number(battle.effects?.defendersBanner?.id) || 0;
+                                const defBannerStones = (battle.effects?.defendersBanner?.slots && typeof battle.effects.defendersBanner.slots === 'object')
+                                    ? battle.effects.defendersBanner.slots
+                                    : {};
+                                const defComboKey = buildComboKey(def.heroes, def.pet, defBanner);
+                                const dedupeKey = `${defComboKey}::${atk.heroes.slice().sort((a, b) => a - b).join(',')}|${atk.pet}|${atkBanner}`;
+                                if (seenKeys.has(dedupeKey)) continue;
+                                seenKeys.add(dedupeKey);
+
+                                lossEntries.push({
+                                    defenderUserId: String(battle.typeId),
+                                    defenderName: users[String(battle.typeId)]?.name || null,
+                                    defHeroes: def.heroes,
+                                    defPet: def.pet,
+                                    defFavor: def.favor,
+                                    defBanner,
+                                    defBannerStones,
+                                    defComboKey,
+                                    myHeroIds: atk.heroes,
+                                    myPet: atk.pet,
+                                    myBanner: atkBanner,
+                                });
+                            }
+
+                            if (!lossEntries.length) {
+                                console.log('[Arena Training] Arena log: no new attack losses to SimLab');
+                                return;
+                            }
+                            console.log(`[Arena Training] Arena log: found ${lossEntries.length} unique attack loss(es) — checking SimLab`);
+
+                            for (let i = 0; i < lossEntries.length; i++) {
+                                if (!loopRunning || stopRequested) break;
+                                await waitWhilePaused();
+                                if (!loopRunning || stopRequested) break;
+
+                                const entry = lossEntries[i];
+                                const exists = await checkSimLabHasMatchup(
+                                    entry.defComboKey,
+                                    myUserId,
+                                    entry.myHeroIds,
+                                    entry.myPet,
+                                    entry.myBanner,
+                                    entry.defBanner,
+                                );
+                                if (exists) {
+                                    console.log(
+                                        `[Arena Training] Arena log loss ${i + 1}/${lossEntries.length} already in SimLab — skipping (${entry.defenderName || entry.defenderUserId})`
+                                    );
+                                    continue;
+                                }
+
+                                const defShort = formatLineupShort(entry.defHeroes, entry.defPet, heroName);
+                                status.message = `Arena log SimLab ${i + 1}/${lossEntries.length} vs ${entry.defenderName || entry.defenderUserId} (${defShort})`;
+                                HWHFuncs.setProgress(`Arena Training: ${status.message}`, true);
+                                console.log(`[Arena Training] Running SimLab for Arena log loss ${i + 1}/${lossEntries.length}:`, {
+                                    defender: entry.defenderName || entry.defenderUserId,
+                                    defHeroes: entry.defHeroes,
+                                    defPet: entry.defPet,
+                                    defBanner: entry.defBanner,
+                                    myHeroIds: entry.myHeroIds,
+                                    myPet: entry.myPet,
+                                    myBanner: entry.myBanner,
+                                });
+                                try {
+                                    await window.AHSimLab.runForDefender({
+                                        userId: entry.defenderUserId,
+                                        heroes: entry.defHeroes,
+                                        pet: entry.defPet,
+                                        banner: entry.defBanner || 1,
+                                        favor: entry.defFavor,
+                                        bannerStones: entry.defBannerStones,
+                                        name: entry.defenderName,
+                                        myHeroIds: entry.myHeroIds,
+                                        myPet: entry.myPet,
+                                        reason: 'arena-log-loss',
+                                        source: 'arena-log-loss',
+                                    });
+                                } catch (simErr) {
+                                    console.warn(`[Arena Training] Arena log SimLab ${i + 1}/${lossEntries.length} failed:`, simErr);
+                                }
+                            }
+                        } catch (error) {
+                            console.warn('[Arena Training] Arena log loss SimLab phase failed:', error);
+                        }
+                    };
+
                     try {
+                        await runArenaLogLossSimLabPhase();
+
                         while (loopRunning && !stopRequested) {
                             await waitWhilePaused();
                             if (!loopRunning || stopRequested) break;
@@ -3952,25 +4136,44 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     });
                 }
 
-                const opponents = await this.getOpponents(false, options);
-                const opponentRaw = resolveOpponentRaw(opponents, options);
-                const opponentMeta = opponents.find((o) => o.raw === opponentRaw)
-                    || opponents[options.opponentIndex ?? 0]
-                    || (() => {
-                        const team = extractOpponentConfig(opponentRaw);
-                        return {
-                            index: options.opponentIndex ?? 0,
-                            userId: opponentRaw?.userId,
-                            name: opponentRaw?.user?.name,
-                            place: opponentRaw?.place,
-                            power: opponentRaw?.power,
-                            heroes: team.heroes,
-                            pet: team.pet,
-                            banner: team.banner,
-                            source: opponentRaw?.source || options.opponentSource,
-                            raw: opponentRaw,
-                        };
-                    })();
+                let opponentRaw;
+                let opponentMeta;
+                if (options.opponentOverride) {
+                    opponentRaw = options.opponentOverride;
+                    const team = extractOpponentConfig(opponentRaw);
+                    opponentMeta = {
+                        index: options.opponentIndex ?? 0,
+                        userId: opponentRaw.userId,
+                        name: opponentRaw.user?.name || opponentRaw.name || String(opponentRaw.userId ?? ''),
+                        place: opponentRaw.place ?? null,
+                        power: opponentRaw.power ?? null,
+                        heroes: team.heroes,
+                        pet: team.pet,
+                        banner: team.banner,
+                        source: opponentRaw.source || options.opponentSource || 'override',
+                        raw: opponentRaw,
+                    };
+                } else {
+                    const opponents = await this.getOpponents(false, options);
+                    opponentRaw = resolveOpponentRaw(opponents, options);
+                    opponentMeta = opponents.find((o) => o.raw === opponentRaw)
+                        || opponents[options.opponentIndex ?? 0]
+                        || (() => {
+                            const team = extractOpponentConfig(opponentRaw);
+                            return {
+                                index: options.opponentIndex ?? 0,
+                                userId: opponentRaw?.userId,
+                                name: opponentRaw?.user?.name,
+                                place: opponentRaw?.place,
+                                power: opponentRaw?.power,
+                                heroes: team.heroes,
+                                pet: team.pet,
+                                banner: team.banner,
+                                source: opponentRaw?.source || options.opponentSource,
+                                raw: opponentRaw,
+                            };
+                        })();
+                }
 
                 return this.runCounterPairWorkflow(
                     opponentMeta,
@@ -4223,12 +4426,15 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                                 const runGeneratedPhase = async (phaseNumber) => {
                                     const maxCombinations = options.maxCombinations || CONSTANTS.DEFAULT_MAX_COMBOS;
                                     const generatedCap = searchUntilTarget
-                                        ? (options.maxGeneratedCombos || CONSTANTS.DEFAULT_MAX_GENERATED_COMBOS)
+                                        ? (options.maxGeneratedCombos ?? CONSTANTS.DEFAULT_MAX_GENERATED_COMBOS)
                                         : maxCombinations;
-                                    const generatedCandidates = buildGeneratedCandidates(plan, {
+                                    const rawGenerated = buildGeneratedCandidates(plan, {
                                         maxHeroCombos: generatedCap,
                                         excludeKeys: testedKeys,
-                                    }).slice(0, generatedCap);
+                                    });
+                                    const generatedCandidates = Number.isFinite(generatedCap)
+                                        ? rawGenerated.slice(0, generatedCap)
+                                        : rawGenerated;
 
                                     if (generatedCandidates.length > 0) {
                                         plannedGenerated = generatedCandidates.length;
@@ -10327,1005 +10533,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             };
         }
 
-        function normalizeUint32Seed(value) {
-            const seed = Number(value);
-            if (!Number.isFinite(seed)) return null;
-            return seed < 0 ? seed + 4294967296 : seed;
-        }
+        // --- Titan Arena (ToE): headless RPC + native live ult-reseed Auto mode ---
 
-        const TOE_ATTACKER_INPUT = ['auto', 0, 0, 'auto', 0, 0];
-
-        function toeProgressVersion(battle, wave) {
-            if (wave?.v != null) return wave.v;
-            try {
-                const typeKey = String(battle?.type || 'titan_arena');
-                const cfg = lib?.data?.battleConfig?.[typeKey]?.config
-                    || (typeof lib?.getData === 'function' ? lib.getData('battleConfig')?.[typeKey]?.config : null);
-                const fromLib = cfg?.battleVersion ?? cfg?.version;
-                if (fromLib != null) return Number(fromLib);
-            } catch (_) { /* ignore */ }
-            return 305;
-        }
-
-        function absorbToeReseed(session, resp) {
-            if (!resp) return;
-            const seed = normalizeUint32Seed(resp.seed);
-            if (seed != null && !session.rs.includes(seed)) session.rs.push(seed);
-            if (resp.issueProof) {
-                const nextIndex = Number(resp.issueProof.reseedIndex);
-                const prevIndex = Number(session.proof?.reseedIndex);
-                if (!session.proof || !Number.isFinite(prevIndex) || !Number.isFinite(nextIndex) || nextIndex >= prevIndex) {
-                    session.proof = structuredClone(resp.issueProof);
-                    if (session.proof.rejectedCount == null) session.proof.rejectedCount = 0;
-                }
-            }
-            session.sawReseed = true;
-        }
-
-        function installToeSeedCapture(session) {
-            const originalSend = XMLHttpRequest.prototype.send;
-            function ahToeReseedXhrSend(body) {
-                let saw = false;
-                try {
-                    const text = typeof body === 'string' ? body : null;
-                    const parsed = text ? JSON.parse(text) : null;
-                    saw = (parsed?.calls || []).some((call) => call?.name === 'battleSeed_next');
-                } catch (_) { /* ignore */ }
-                if (saw) {
-                    session.sawReseed = true;
-                    const xhr = this;
-                    const previous = xhr.onreadystatechange;
-                    xhr.onreadystatechange = function ahToeReseedStateChange() {
-                        if (xhr.readyState === 4) {
-                            try {
-                                let response = xhr.response;
-                                if (typeof response === 'string') response = JSON.parse(response);
-                                for (const row of response?.results || []) {
-                                    absorbToeReseed(session, row?.result?.response);
-                                }
-                            } catch (error) {
-                                console.warn(`[${EXTENSION_NAME}] ToE reseed capture failed:`, error);
-                            }
-                        }
-                        if (typeof previous === 'function') return previous.apply(this, arguments);
-                    };
-                }
-                return originalSend.apply(this, arguments);
-            }
-            XMLHttpRequest.prototype.send = ahToeReseedXhrSend;
-            return () => {
-                if (XMLHttpRequest.prototype.send === ahToeReseedXhrSend) {
-                    XMLHttpRequest.prototype.send = originalSend;
-                }
-            };
-        }
-
-        let toeBattleSeedSendDepth = 0;
-        let toeBattleSeedSendOriginal = null;
-        const toeBattleSeedCaptureSessions = new Set();
-
-        function absorbToeBattleSeedApiResult(session, apiResult) {
-            if (!session || !apiResult?.results) return;
-            for (const row of apiResult.results) {
-                const resp = row?.result?.response;
-                if (!resp) continue;
-                if (!resp.issueProof && resp.seed == null) continue;
-                const seed = normalizeUint32Seed(resp.seed);
-                if (seed != null) {
-                    session.rs.push(seed);
-                }
-                if (resp.issueProof) {
-                    session.lastProof = structuredClone(resp.issueProof);
-                    session.proof = session.lastProof;
-                    session.sawReseed = true;
-                }
-            }
-        }
-
-        function installBattleSeedCapture(session) {
-            const unsubs = [];
-            toeBattleSeedCaptureSessions.add(session);
-            unsubs.push(() => toeBattleSeedCaptureSessions.delete(session));
-
-            const Events = window.HWHFuncs?.Events || window.Events || null;
-            if (Events?.on) {
-                const onSend = async (_xhr, call) => {
-                    if (call?.name === 'battleSeed_next') session.sawReseed = true;
-                };
-                const onResponse = async (_xhr, call) => {
-                    if (call?.name !== 'battleSeed_next') return;
-                    const resp = call.result?.response;
-                    if (!resp) return;
-                    absorbToeBattleSeedApiResult(session, { results: [{ result: { response: resp } }] });
-                    if (toeLiveReseedReady(session)) {
-                        try { window.__ahToeNotifyLiveReseed?.(); } catch (_) { /* ignore */ }
-                    }
-                };
-                Events.on('checkChangeSend', onSend);
-                Events.on('checkChangeResponse', onResponse);
-                unsubs.push(() => {
-                    Events.off('checkChangeSend', onSend);
-                    Events.off('checkChangeResponse', onResponse);
-                });
-            }
-
-            const SendFn = typeof window.Send === 'function' ? window.Send : (typeof Send === 'function' ? Send : null);
-            if (SendFn) {
-                if (toeBattleSeedSendDepth === 0) {
-                    toeBattleSeedSendOriginal = SendFn;
-                    window.Send = async function toeBattleSeedSendWrap(json, pr) {
-                        let sawBattleSeedNext = false;
-                        try {
-                            const body = typeof json === 'string' ? JSON.parse(json) : json;
-                            const calls = body?.calls;
-                            if (Array.isArray(calls)) {
-                                for (const call of calls) {
-                                    if (call?.name === 'battleSeed_next') {
-                                        sawBattleSeedNext = true;
-                                        for (const s of toeBattleSeedCaptureSessions) s.sawReseed = true;
-                                    }
-                                }
-                            }
-                        } catch (_) { /* ignore */ }
-                        const result = await toeBattleSeedSendOriginal.call(this, json, pr);
-                        if (sawBattleSeedNext || [...toeBattleSeedCaptureSessions].some((s) => s.sawReseed)) {
-                            for (const s of toeBattleSeedCaptureSessions) {
-                                absorbToeBattleSeedApiResult(s, result);
-                                if (toeLiveReseedReady(s)) {
-                                    try { window.__ahToeNotifyLiveReseed?.(); } catch (_) { /* ignore */ }
-                                }
-                            }
-                        }
-                        return result;
-                    };
-                }
-                toeBattleSeedSendDepth += 1;
-                unsubs.push(() => {
-                    toeBattleSeedSendDepth = Math.max(0, toeBattleSeedSendDepth - 1);
-                    if (toeBattleSeedSendDepth === 0 && toeBattleSeedSendOriginal) {
-                        window.Send = toeBattleSeedSendOriginal;
-                        toeBattleSeedSendOriginal = null;
-                    }
-                });
-            }
-
-            return () => unsubs.forEach((fn) => fn());
-        }
-
-        function shapeToeProgressWave(wave, battle, session) {
-            const shaped = { ...wave };
-            const startSeed = normalizeUint32Seed(battle?.seed ?? shaped.seed);
-            if (startSeed != null) shaped.seed = startSeed;
-            shaped.v = toeProgressVersion(battle, shaped);
-            shaped.b = shaped.b ?? 0;
-            const calcRs = Array.isArray(shaped.rs) ? shaped.rs.map((seed) => normalizeUint32Seed(seed) ?? seed) : [];
-            const sessionRs = session?.rs?.map((seed) => normalizeUint32Seed(seed) ?? seed) ?? [];
-            const rs = calcRs.length ? calcRs : sessionRs;
-            if (rs.length) shaped.rs = rs;
-            const proof = shaped.proof || session?.lastProof || session?.proof;
-            if (proof) {
-                shaped.proof = structuredClone(proof);
-                if (shaped.proof.rejectedCount == null) shaped.proof.rejectedCount = 0;
-            }
-            const atk = shaped.attackers && typeof shaped.attackers === 'object' ? { ...shaped.attackers } : {};
-            // Reference: fixtures/titan-arena-live-auto-v305.json — submit must use full auto input.
-            atk.input = [...TOE_ATTACKER_INPUT];
-            atk.heroes = atk.heroes && typeof atk.heroes === 'object' && !Array.isArray(atk.heroes) ? atk.heroes : {};
-            shaped.attackers = atk;
-            const def = shaped.defenders && typeof shaped.defenders === 'object' ? { ...shaped.defenders } : {};
-            def.input = Array.isArray(def.input) ? def.input : [];
-            const defHeroes = def.heroes;
-            const defEmpty = defHeroes == null
-                || (Array.isArray(defHeroes) && defHeroes.length === 0)
-                || (typeof defHeroes === 'object' && !Array.isArray(defHeroes) && Object.keys(defHeroes).length === 0);
-            def.heroes = defEmpty ? {} : defHeroes;
-            shaped.defenders = def;
-            return {
-                v: shaped.v,
-                b: shaped.b,
-                seed: shaped.seed,
-                attackers: { input: shaped.attackers.input, heroes: shaped.attackers.heroes },
-                defenders: { input: shaped.defenders.input, heroes: shaped.defenders.heroes },
-                ...(shaped.rs?.length ? { rs: shaped.rs } : {}),
-                ...(shaped.proof ? { proof: shaped.proof } : {}),
-            };
-        }
-
-        /** Map titanArenaStartBattle payload to a valid BattleConfigStorage key (verified against runtime __properties__). */
-        function resolveToeBattleConfigKey(battleData) {
-            const hint = battleData?.effects?.battleConfig ?? battleData?.type ?? 'titan_arena';
-            return getTitanBattleType(hint);
-        }
-
-        async function calcTitanArenaBattle(battle) {
-            const battleType = resolveToeBattleConfigKey(battle);
-            const needsProof = !!battle?.effects?.ultReseed;
-            const session = { rs: [], lastProof: null, proof: null, sawReseed: false };
-            const uninstall = needsProof ? installBattleSeedCapture(session) : () => {};
-            try {
-                let calc = null;
-                if (typeof window.Calc === 'function') {
-                    try {
-                        calc = await new Promise((resolve, reject) => {
-                            const timer = setTimeout(() => reject(new Error('Calc timed out')), 120000);
-                            window.Calc(structuredClone(battle))
-                                .then((result) => {
-                                    clearTimeout(timer);
-                                    resolve(result);
-                                })
-                                .catch((error) => {
-                                    clearTimeout(timer);
-                                    reject(error);
-                                });
-                        });
-                    } catch (error) {
-                        console.warn(
-                            `[${EXTENSION_NAME}] ToE window.Calc failed — BattleCalc(${battleType})`,
-                            error?.message || error,
-                        );
-                        calc = null;
-                    }
-                }
-                if (!calc?.result || !Array.isArray(calc?.progress)) {
-                    const calcFn = window.BattleCalc || cheats.BattleCalc;
-                    calc = await new Promise((resolve, reject) => {
-                        const timer = setTimeout(() => reject(new Error('BattleCalc timed out')), 120000);
-                        try {
-                            calcFn(battle, battleType, (result) => {
-                                clearTimeout(timer);
-                                resolve(result);
-                            });
-                        } catch (error) {
-                            clearTimeout(timer);
-                            reject(error);
-                        }
-                    });
-                }
-                const progress = Array.isArray(calc?.progress) ? calc.progress.slice() : [];
-                if (progress[0]) progress[0] = shapeToeProgressWave(progress[0], battle, session);
-                const wave = progress[0];
-                if (needsProof && !(wave?.rs?.length && wave?.proof)) {
-                    throw new Error(
-                        session.sawReseed
-                            ? 'ToE reseed was seen but the server proof is incomplete, so the fight was not submitted'
-                            : 'ToE BattleCalc did not collect the server reseed proof, so the fight was not submitted'
-                    );
-                }
-                return { ...calc, progress };
-            } finally {
-                uninstall();
-            }
-        }
-
-        function readToeEndRecord(response) {
-            const body = response?.results?.[0]?.result?.response ?? response?.results?.[0]?.result ?? null;
-            if (!body || typeof body !== 'object') return null;
-            const score = body.attackScoreEarned ?? body.attackScore ?? body.scoreEarned ?? null;
-            if (score == null && !body.replay && !body.reward) return null;
-            return { body, score };
-        }
-
-        function findPrototypeMethod(obj, predicate) {
-            let proto = obj?.__class__?.prototype ?? obj;
-            const seen = new Set();
-            while (proto && !seen.has(proto)) {
-                seen.add(proto);
-                for (const key of Object.getOwnPropertyNames(proto)) {
-                    const fn = proto[key];
-                    if (typeof fn !== 'function') continue;
-                    if (predicate(key, fn)) return fn;
-                }
-                proto = Object.getPrototypeOf(proto);
-            }
-            return null;
-        }
-
-        function findPrototypeMethodWithKey(obj, predicate) {
-            let proto = obj?.__class__?.prototype ?? obj;
-            const seen = new Set();
-            while (proto && !seen.has(proto)) {
-                seen.add(proto);
-                for (const key of Object.getOwnPropertyNames(proto)) {
-                    const fn = proto[key];
-                    if (typeof fn !== 'function') continue;
-                    if (predicate(key, fn)) return { key, fn, proto };
-                }
-                proto = Object.getPrototypeOf(proto);
-            }
-            return null;
-        }
-
-        /** TitanArenaBattleSequence end-command handler (was Cib; 2233568+ builds use ejb). */
-        function resolveToeFinishHandler(Sequence) {
-            const proto = Sequence?.prototype;
-            if (!proto) return null;
-            if (typeof proto.Cib === 'function') {
-                return { key: 'Cib', fn: proto.Cib, proto };
-            }
-            if (typeof proto.ejb === 'function') {
-                return { key: 'ejb', fn: proto.ejb, proto };
-            }
-            const match = findPrototypeMethodWithKey(proto, (_key, fn) => {
-                if (fn.length !== 1) return false;
-                const src = Function.prototype.toString.call(fn);
-                if (src.includes('.YI()') && (src.includes('.fl.YRn') || src.includes('this.mth='))) {
-                    return true;
-                }
-                return src.includes('this.mth=') && src.includes('.YI()') && src.includes('.jai(');
-            });
-            return match ? { key: match.key, fn: match.fn, proto: match.proto } : null;
-        }
-
-        function resolveRpcCallName(call, callsIdent) {
-            if (call?.name) return call.name;
-            const ident = call?.ident;
-            if (!ident || !callsIdent || typeof callsIdent !== 'object') return null;
-            for (const name of Object.keys(callsIdent)) {
-                if (callsIdent[name] === ident) return name;
-            }
-            return null;
-        }
-
-        function isBattleSeedRpcCall(call, callsIdent) {
-            if (!call) return false;
-            if (call.name === 'battleSeed_next') return true;
-            return !!(callsIdent && call.ident != null && callsIdent.battleSeed_next === call.ident);
-        }
-
-        function toeLiveReseedReady(session) {
-            if (!session?.ultReseed) return true;
-            return session.rs.length >= 1 && !!(session.proof || session.lastProof);
-        }
-
-        /** Ult-reseed: hold end until battleSeed_next proof exists (see api-monitor bad auto ends). */
-        function shouldHoldToeEndForReseedPace() {
-            const session = window.__ahToeLiveReseedSession;
-            if (!session?.ultReseed || toeLiveReseedReady(session)) return false;
-            // API seed path still advances the sim; only block the end RPC until rs+proof land.
-            return true;
-        }
-
-        /** Compare to fixtures/titan-arena-live-auto-v305.json (good) vs titan-arena-auto-bad-end-no-reseed.json (bad). */
-        function toeDiagnoseEndProgress(wave, ultReseed) {
-            const issues = [];
-            if (!wave || typeof wave !== 'object') {
-                issues.push('progress[0] missing');
-                return issues;
-            }
-            const input = wave.attackers?.input;
-            const want = TOE_ATTACKER_INPUT;
-            if (!Array.isArray(input) || input.length !== want.length
-                || input[0] !== want[0] || input[3] !== want[3]) {
-                issues.push(`attackers.input must be ${JSON.stringify(want)}, got ${JSON.stringify(input)}`);
-            }
-            if (ultReseed) {
-                if (!Array.isArray(wave.rs) || !wave.rs.length) {
-                    issues.push('progress.rs empty — no battleSeed_next ran before end');
-                }
-                if (!wave.proof || typeof wave.proof !== 'object') {
-                    issues.push('progress.proof missing — need issueProof from battleSeed_next');
-                }
-            }
-            return issues;
-        }
-
-        function normalizeToeEndCallArgs(call) {
-            const wave = call?.args?.progress?.[0];
-            if (!wave || typeof wave !== 'object') return false;
-            wave.attackers = wave.attackers && typeof wave.attackers === 'object' ? wave.attackers : {};
-            wave.attackers.input = [...TOE_ATTACKER_INPUT];
-            if (!wave.attackers.heroes || typeof wave.attackers.heroes !== 'object' || Array.isArray(wave.attackers.heroes)) {
-                wave.attackers.heroes = {};
-            }
-            wave.defenders = wave.defenders && typeof wave.defenders === 'object' ? wave.defenders : {};
-            if (!Array.isArray(wave.defenders.input)) wave.defenders.input = [];
-            const session = window.__ahToeLiveReseedSession;
-            if (session?.rs?.length && (session.proof || session.lastProof)) {
-                wave.rs = session.rs.map((seed) => normalizeUint32Seed(seed) ?? seed);
-                wave.proof = structuredClone(session.proof || session.lastProof);
-                if (wave.proof.rejectedCount == null) wave.proof.rejectedCount = 0;
-            }
-            wave.v = wave.v ?? toeProgressVersion(null, wave);
-            return true;
-        }
-
-        function resolveLiveToeBattleUi(thread) {
-            if (!thread) return null;
-            const uiGetter = findPrototypeMethod(thread, (_key, fn) => {
-                if (fn.length !== 0) return false;
-                try {
-                    const result = fn.call(thread);
-                    if (!result || typeof result !== 'object') return false;
-                    if (result.Sr || result.hza) return true;
-                    const cn = classNameOf(result);
-                    return !!(cn && /battle|fight|ui|view|control/i.test(cn));
-                } catch (_) {
-                    return false;
-                }
-            });
-            if (uiGetter) {
-                try {
-                    return uiGetter.call(thread);
-                } catch (_) { /* ignore */ }
-            }
-            if (thread.D2 && typeof thread.D2 === 'object') return thread.D2;
-            const wave = findLiveToeBattleWave(thread);
-            if (wave?.D2 && typeof wave.D2 === 'object') return wave.D2;
-            return null;
-        }
-
-        function enableAutoOnUiTree(root, depth = 0, seen = new Set()) {
-            if (!root || depth > 10 || typeof root !== 'object' || seen.has(root)) return false;
-            seen.add(root);
-            let enabled = false;
-            const toggle = (obj, method) => {
-                if (!obj || typeof obj[method] !== 'function') return;
-                try {
-                    obj[method](true);
-                    enabled = true;
-                } catch (_) { /* ignore */ }
-            };
-            toggle(root, 'C$');
-            if (root.Sr?.hza) toggle(root.Sr.hza, 'C$');
-            if (root.hza) toggle(root.hza, 'C$');
-            forEachObjectValue(root, (child) => {
-                if (child && typeof child === 'object' && enableAutoOnUiTree(child, depth + 1, seen)) {
-                    enabled = true;
-                }
-            });
-            return enabled;
-        }
-
-        function dispatchBattleAutoHotkey() {
-            const init = { key: 'F5', code: 'F5', keyCode: 116, which: 116, bubbles: true, cancelable: true };
-            try {
-                window.dispatchEvent(new KeyboardEvent('keydown', init));
-                window.dispatchEvent(new KeyboardEvent('keyup', init));
-                document.dispatchEvent(new KeyboardEvent('keydown', init));
-                document.dispatchEvent(new KeyboardEvent('keyup', init));
-                return true;
-            } catch (_) {
-                return false;
-            }
-        }
-
-        function clickBattleAutoDom() {
-            const roots = [document.querySelector('#game'), document.querySelector('canvas')?.parentElement].filter(Boolean);
-            for (const root of roots) {
-                const nodes = root.querySelectorAll('button, [role="button"], div, span, a');
-                for (const el of nodes) {
-                    if (el.closest?.('.scriptMenu, .scriptMenu_div, [class*="scriptMenu"]')) continue;
-                    const label = [
-                        el.textContent,
-                        el.getAttribute('aria-label'),
-                        el.getAttribute('title'),
-                        el.className,
-                    ].filter(Boolean).join(' ').toLowerCase();
-                    if (!label || label.length > 80) continue;
-                    if (/daily|hero|heroes|fix|train|loop|start|counter|toe|dungeon|script/.test(label)) continue;
-                    if ((/\bauto\b/.test(label) || /\bавто\b/.test(label))) {
-                        try {
-                            el.click();
-                            return true;
-                        } catch (_) { /* ignore */ }
-                    }
-                }
-            }
-            return false;
-        }
-
-        /** Turn on in-battle AUTO (fixture: attackers.input auto on end). F5/DOM once per fight — not every drive tick. */
-        function enableLiveToeBattleAuto(thread, options = {}) {
-            const quiet = options.quiet === true;
-            const tried = [];
-            thread = primaryToeBattleThread(thread);
-            if (!thread) return { ok: false, tried };
-            thread.MGd = true;
-            tried.push('MGd');
-            let ok = false;
-            try {
-                const legacyUi = typeof thread.Cu === 'function' ? thread.Cu() : null;
-                if (legacyUi && enableAutoOnUiTree(legacyUi)) {
-                    tried.push('Cu-ui');
-                    ok = true;
-                }
-                const ui = resolveLiveToeBattleUi(thread);
-                if (ui && enableAutoOnUiTree(ui)) {
-                    tried.push('ui-tree');
-                    ok = true;
-                }
-                const wave = findLiveToeBattleWave(thread);
-                if (wave) {
-                    wave.MGd = true;
-                }
-            } catch (error) {
-                tried.push(`ui-err:${error?.message || error}`);
-            }
-            const battleUiReady = toeBattleUiReadyForAuto(thread);
-            if (battleUiReady && !window.__ahToeBattleAutoHotkeyUsed) {
-                window.__ahToeBattleAutoHotkeyUsed = true;
-                if (dispatchBattleAutoHotkey()) {
-                    tried.push('F5');
-                    ok = true;
-                }
-                if (clickBattleAutoDom()) {
-                    tried.push('dom');
-                    ok = true;
-                }
-            } else if (!battleUiReady) {
-                tried.push('ui-not-ready');
-            }
-            if (!quiet) {
-                if (ok && !window.__ahToeBattleAutoLogShown) {
-                    window.__ahToeBattleAutoLogShown = true;
-                    console.log(`[${EXTENSION_NAME}] ToE battle AUTO enabled (${tried.join(', ')})`);
-                } else if (!ok && !window.__ahToeBattleAutoWarnShown) {
-                    window.__ahToeBattleAutoWarnShown = true;
-                    console.warn(`[${EXTENSION_NAME}] ToE could not confirm battle AUTO (tried: ${tried.join(', ')})`);
-                }
-            }
-            return { ok, tried };
-        }
-
-        window.__ahToeEnableLiveBattleAuto = () => enableLiveToeBattleAuto(
-            findActiveToeBattleThread() || window.__ahToeLiveThread,
-        );
-
-        function submitLiveToeEndBattle(thread) {
-            const sequence = window.__ahToeLiveSequence;
-            const battleThread = primaryToeBattleThread(thread || window.__ahToeLiveThread);
-            if (!window.AH_TOE_LIVE_BATTLE || !sequence || typeof sequence.Fkn !== 'function') return false;
-            if (battleThread?.__ahToeFknCalled) return false;
-            if (!toeLiveReseedReady(window.__ahToeLiveReseedSession)) return false;
-            enableLiveToeBattleAuto(battleThread, { quiet: true });
-            console.log(`[${EXTENSION_NAME}] ToE AUTO on — submitting titanArenaEndBattle`);
-            try {
-                if (battleThread) battleThread.__ahToeFinished = true;
-                window.AH_TOE_END_SUBMIT_PENDING = true;
-                if (typeof toeEndSentHook === 'function') toeEndSentHook();
-                sequence.Fkn(battleThread);
-                return true;
-            } catch (error) {
-                console.warn(`[${EXTENSION_NAME}] ToE submit after AUTO failed:`, error);
-                return false;
-            }
-        }
-
-        function runToeSubmitAutoFinishLoop(attempt = 0) {
-            const fast = !!window.__ahToeSeedSubmitFast;
-            const maxAttempts = fast ? 16 : 180;
-            if (!window.AH_TOE_LIVE_BATTLE || attempt > maxAttempts) return;
-            const session = window.__ahToeLiveReseedSession;
-            if (!toeLiveReseedReady(session)) return;
-            const thread = findActiveToeBattleThread();
-            enableLiveToeBattleAuto(thread, { quiet: true });
-            const wave = thread ? findLiveToeBattleWave(thread) : null;
-            try {
-                if (wave) {
-                    if (typeof wave.oBe === 'function') wave.oBe();
-                    else if (typeof wave.EAe === 'function') wave.EAe();
-                } else if (thread?.wd && typeof thread.UPk === 'function' && !thread.Bpb && attempt >= 4) {
-                    thread.UPk();
-                }
-            } catch (_) { /* ignore */ }
-            const submitAt = fast ? 6 : 40;
-            if (thread?.__ahToeFinished || attempt >= submitAt) {
-                submitLiveToeEndBattle(thread);
-                return;
-            }
-            setTimeout(() => runToeSubmitAutoFinishLoop(attempt + 1), fast ? 150 : 250);
-        }
-
-        function onToeLiveReseedCaptured(session) {
-            if (!session || !toeLiveReseedReady(session)) return;
-            if (!window.AH_TOE_LIVE_BATTLE) return;
-            window.__ahToeLivePaceUntil = 0;
-            if (window.__ahToeSubmitAutoFinishStarted) return;
-            window.__ahToeSubmitAutoFinishStarted = true;
-            const thread = findActiveToeBattleThread();
-            const autoOn = enableLiveToeBattleAuto(thread, { quiet: false });
-            console.log(
-                `[${EXTENSION_NAME}] ToE reseed proof ok (${session.rs.length} seed(s)) — AUTO ${autoOn.ok ? 'on' : 'failed'}, skip + submit`,
-                autoOn.tried,
-            );
-            if (thread) thread.__ahToeFinished = false;
-            runToeSubmitAutoFinishLoop(0);
-        }
-
-        function rescheduleToeLiveAfterBlockedEnd() {
-            const thread = findActiveToeBattleThread();
-            if (thread) {
-                thread.__ahToeFinished = false;
-                thread.__ahToeFknCalled = false;
-                thread.__ahToeDriveActive = false;
-            }
-            const sequence = window.__ahToeLiveSequence;
-            if (sequence) {
-                sequence.__ahToeCibRan = false;
-            }
-            scheduleKickLiveToeDrive();
-        }
-
-        function toeEndMustWaitForReseedProof(call) {
-            const session = window.__ahToeLiveReseedSession;
-            if (!session?.ultReseed) return false;
-            normalizeToeEndCallArgs(call);
-            const wave = call?.args?.progress?.[0];
-            return !(wave?.rs?.length && wave?.proof);
-        }
-
-        function isToeEndBattleSend(call, callsIdent) {
-            if (!call) return false;
-            if (call.name === 'titanArenaEndBattle') return true;
-            if (resolveRpcCallName(call, callsIdent) === 'titanArenaEndBattle') return true;
-            const ident = call.ident != null ? String(call.ident) : '';
-            return !!(ident && ident.includes('body')
-                && call.args?.rivalId != null
-                && Array.isArray(call.args?.progress));
-        }
-
-        function isToeEndBattleResponse(call, callsIdent) {
-            if (isToeEndBattleSend(call, callsIdent)) return true;
-            const body = call?.result?.response;
-            if (!body || typeof body !== 'object') return false;
-            return body.attackScore != null
-                || body.attackScoreEarned != null
-                || (body.scoreEarned != null && body.rivalTeam != null);
-        }
-
-        function toeOutcomeFromResponseBody(response, call) {
-            return toeOutcomeFromResponse(call || { args: {} }, response);
-        }
-
-        function resetToeLiveReseedSession() {
-            window.__ahToeLiveReseedSession = {
-                rs: [],
-                proof: null,
-                lastProof: null,
-                ultReseed: false,
-                sawReseed: false,
-            };
-            return window.__ahToeLiveReseedSession;
-        }
-
-        let toeLiveReseedXhrDepth = 0;
-        let toeLiveReseedXhrOriginal = null;
-
-        function installToeLiveReseedWatch() {
-            const Events = window.HWHFuncs?.Events;
-            if (!Events?.on || Events.__ahToeLiveReseedWatch) return;
-            Events.on('checkChangeResponse', (_xhr, call, callsIdent) => {
-                if (!window.AH_TOE_LIVE_BATTLE) return;
-                const session = window.__ahToeLiveReseedSession;
-                if (!session) return;
-                const rpcName = resolveRpcCallName(call, callsIdent);
-                if (rpcName === 'titanArenaStartBattle') {
-                    const battle = call.result?.response?.battle;
-                    if (battle && typeof battle === 'object') session.startBattle = battle;
-                    if (battle?.effects?.ultReseed) {
-                        session.ultReseed = true;
-                        console.log(`[${EXTENSION_NAME}] ToE ult-reseed — real-time auto until battleSeed_next, then skip + submit`);
-                    }
-                    return;
-                }
-                if (!isBattleSeedRpcCall(call, callsIdent)) return;
-                const resp = call.result?.response;
-                if (!resp) return;
-                absorbToeBattleSeedApiResult(session, { results: [{ result: { response: resp } }] });
-                onToeLiveReseedCaptured(session);
-            });
-            Events.on('checkChangeSend', (_xhr, call) => {
-                if (!window.AH_TOE_LIVE_BATTLE || call?.name !== 'battleSeed_next') return;
-                const session = window.__ahToeLiveReseedSession;
-                if (session) session.sawReseed = true;
-            });
-            if (toeLiveReseedXhrDepth === 0) {
-                toeLiveReseedXhrOriginal = XMLHttpRequest.prototype.send;
-                XMLHttpRequest.prototype.send = function ahToeLiveReseedXhrSend(body) {
-                    let saw = false;
-                    try {
-                        const text = typeof body === 'string' ? body : null;
-                        const parsed = text ? JSON.parse(text) : null;
-                        saw = (parsed?.calls || []).some((call) => call?.name === 'battleSeed_next');
-                    } catch (_) { /* ignore */ }
-                    if (saw && window.AH_TOE_LIVE_BATTLE) {
-                        const session = window.__ahToeLiveReseedSession;
-                        if (session) session.sawReseed = true;
-                        const xhr = this;
-                        xhr.addEventListener('load', () => {
-                            if (xhr.readyState !== 4 || xhr.status !== 200 || !session) return;
-                            try {
-                                let raw = xhr.response;
-                                if (raw == null && xhr.responseText) raw = xhr.responseText;
-                                if (typeof raw === 'string') raw = JSON.parse(raw);
-                                absorbToeBattleSeedApiResult(session, raw);
-                                onToeLiveReseedCaptured(session);
-                            } catch (_) { /* ignore */ }
-                        }, { once: true });
-                    }
-                    return toeLiveReseedXhrOriginal.apply(this, arguments);
-                };
-            }
-            toeLiveReseedXhrDepth += 1;
-            Events.__ahToeLiveReseedWatch = true;
-        }
-
-        function invokeToeFinishHandler(sequence, command) {
-            const Sequence = findClass('game.mechanics.titan_arena.model.TitanArenaBattleSequence');
-            const handler = resolveToeFinishHandler(Sequence);
-            if (!handler?.fn || !sequence) return false;
-            handler.fn.call(sequence, command);
-            return true;
-        }
-
-        function toeTeamIdsMatch(want, got, strictOrder) {
-            if (!Array.isArray(want) || !Array.isArray(got) || want.length !== 5 || got.length !== 5) return false;
-            if (strictOrder) return want.every((id, i) => id === got[i]);
-            const set = new Set(got.map(Number));
-            return want.every((id) => set.has(Number(id)));
-        }
-
-        function collectTitanUnitsFromGraph(root, titanIds) {
-            const roots = uniqueRefs([
-                root,
-                gameModelInstance()?.player,
-                typeof findPlayerTitanData === 'function' ? findPlayerTitanData() : null,
-            ].filter(Boolean));
-            const units = [];
-            for (const id of titanIds) {
-                let hit = null;
-                const walk = (node, depth, seen) => {
-                    if (hit || !node || typeof node !== 'object' || depth > 14 || seen.has(node)) return;
-                    seen.add(node);
-                    let nid = null;
-                    try {
-                        nid = Number(
-                            node.id ?? node._id
-                            ?? (typeof node.G === 'function' ? node.G() : null)
-                            ?? titanIdFromEntry(node),
-                        );
-                    } catch (_) { /* ignore */ }
-                    const cn = node.__class__?.j || '';
-                    if (nid === Number(id) && (isTitanUnitId(nid) || /Titan/i.test(cn))) {
-                        hit = node;
-                        return;
-                    }
-                    forEachObjectValue(node, (child) => walk(child, depth + 1, seen));
-                };
-                for (const start of roots) {
-                    walk(start, 0, new Set());
-                    if (hit) break;
-                }
-                if (!hit) return null;
-                units.push(hit);
-            }
-            return units.length === 5 ? units : null;
-        }
-
-        function isBattleTeamSlotEntry(entry) {
-            if (entry == null || typeof entry !== 'object') return false;
-            if (typeof entry === 'number' || typeof entry === 'string') return false;
-            const cn = entry.__class__?.j || '';
-            if (cn && /Titan|Hero|Unit|Battle|Army/i.test(cn)) return true;
-            if (typeof entry.G === 'function') {
-                try {
-                    const id = Number(entry.G());
-                    if (isTitanUnitId(id)) return true;
-                } catch (_) { /* ignore */ }
-            }
-            if (!cn && entry.id != null && Object.keys(entry).length <= 3) return false;
-            try {
-                const tid = titanIdFromEntry(entry);
-                return isTitanUnitId(tid) && !!cn;
-            } catch (_) {
-                return false;
-            }
-        }
-
-        function battleTeamSlotsAreRuntimeSafe(team) {
-            const units = unitsArrayFromBattleTeam(team);
-            if (units.length < 5) return false;
-            return units.slice(0, 5).every(isBattleTeamSlotEntry);
-        }
-
-        function toeTeamApplyLooksValid(team, ids) {
-            const got = toeTeamTitanIds(team);
-            return got.length === 5
-                && toeTeamIdsMatch(ids, got, false)
-                && battleTeamSlotsAreRuntimeSafe(team);
-        }
-
-        function snapshotToeTeamSlots(team) {
-            const snap = {};
-            for (const key of ['yC', 'tC', 'nC']) {
-                if (Array.isArray(team?.[key])) snap[key] = team[key].slice();
-            }
-            return snap;
-        }
-
-        function restoreToeTeamSlots(team, snap) {
-            if (!team || !snap) return;
-            for (const key of ['yC', 'tC', 'nC']) {
-                if (Array.isArray(snap[key])) team[key] = snap[key].slice();
-            }
-        }
-
-        function applyTitansAsRosterUnits(team, player, ids) {
-            const units = collectTitanUnitsFromGraph(player, ids);
-            if (!units) return false;
-            for (const key of ['yC', 'tC', 'nC']) {
-                if (!Array.isArray(team[key])) continue;
-                team[key].length = 0;
-                for (const unit of units) team[key].push(unit);
-                if (toeTeamApplyLooksValid(team, ids)) return true;
-                team[key].length = 0;
-            }
-            return false;
-        }
-
-        function applyTitansFromPlayerRoster(team, player, ids) {
-            return applyTitansAsRosterUnits(team, player, ids);
-        }
-
-        function applyTitansLooseProto(team, player, ids) {
-            let proto = team?.__class__?.prototype;
-            const seenProtos = new Set();
-            const TeamCtor = team?.__class__;
-            const payloads = [ids];
-            while (proto && !seenProtos.has(proto)) {
-                seenProtos.add(proto);
-                for (const key of Object.getOwnPropertyNames(proto)) {
-                    const fn = proto[key];
-                    if (typeof fn !== 'function' || fn.length !== 2) continue;
-                    const src = Function.prototype.toString.call(fn);
-                    if (!/titan|Titan/.test(src)) continue;
-                    for (const payload of payloads) {
-                        const attemptTeam = typeof TeamCtor === 'function' ? new TeamCtor() : team;
-                        try {
-                            fn.call(attemptTeam, player, payload);
-                            if (toeTeamApplyLooksValid(attemptTeam, ids)) {
-                                fn.call(team, player, payload);
-                                return toeTeamApplyLooksValid(team, ids);
-                            }
-                        } catch (_) { /* try next */ }
-                    }
-                }
-                proto = Object.getPrototypeOf(proto);
-            }
-            return false;
-        }
-
-        /**
-         * Apply Counter Suggest combo to gather BattleTeam, or keep UI lineup when apply hooks fail.
-         * @returns {number[]} applied titan ids (order from team slots)
-         */
-        function ensureToeGatherTeamTitans(team, player, titans, opts = {}) {
-            const ids = (Array.isArray(titans) ? titans : [])
-                .map(Number)
-                .filter((id) => id >= TITAN_ID_MIN)
-                .slice(0, 5);
-            if (ids.length !== 5) throw new Error('ToE attack needs 5 titans');
-            const current = toeTeamTitanIds(team);
-            if (current.length === 5 && battleTeamSlotsAreRuntimeSafe(team)) {
-                if (toeTeamIdsMatch(ids, current, false)) return current;
-                if (opts.allowGatherLineupFallback) {
-                    console.warn(
-                        `[${EXTENSION_NAME}] ToE using team picker lineup (${current.join(', ')}) — combo was (${ids.join(', ')})`,
-                    );
-                    return current;
-                }
-            }
-            const snap = snapshotToeTeamSlots(team);
-            let applyError = null;
-            try {
-                applyTitansToBattleTeam(team, player, ids);
-                if (toeTeamApplyLooksValid(team, ids)) return toeTeamTitanIds(team);
-                applyError = new Error('Combo apply did not produce runtime-safe titan units');
-            } catch (error) {
-                applyError = error;
-            }
-            restoreToeTeamSlots(team, snap);
-            if (battleTeamSlotsAreRuntimeSafe(team)) {
-                const onTeam = toeTeamTitanIds(team);
-                if (onTeam.length === 5 && opts.allowGatherLineupFallback) {
-                    console.warn(
-                        `[${EXTENSION_NAME}] ToE could not apply combo — using safe gather team (${onTeam.join(', ')})`,
-                        applyError?.message || applyError,
-                    );
-                    return onTeam;
-                }
-            }
-            throw applyError || new Error('Could not apply the titan combo');
-        }
-
-        /** Apply five titan ids to a BattleTeam for live ToE (handles old/new HW minified builds). */
-        function applyTitansToBattleTeam(team, player, titans) {
-            const ids = (Array.isArray(titans) ? titans : [])
-                .map(Number)
-                .filter((id) => id >= TITAN_ID_MIN)
-                .slice(0, 5);
-            if (ids.length !== 5) {
-                throw new Error('ToE attack needs 5 titans');
-            }
-            const already = toeTeamTitanIds(team);
-            if (already.length === 5 && toeTeamApplyLooksValid(team, ids)) {
-                return ids;
-            }
-            const legacyApply = findPrototypeMethod(team, (_key, fn) => {
-                const src = Function.prototype.toString.call(fn);
-                return src.includes('this.tC') && src.includes('.Td.ib');
-            });
-            if (typeof legacyApply === 'function') {
-                try {
-                    legacyApply.call(team, player, ids);
-                    if (toeTeamApplyLooksValid(team, ids)) return ids;
-                } catch (error) {
-                    console.warn(`[${EXTENSION_NAME}] legacy BattleTeam apply failed:`, error?.message || error);
-                }
-            }
-            const applyCandidates = [];
-            let proto = team?.__class__?.prototype;
-            const seenProtos = new Set();
-            while (proto && !seenProtos.has(proto)) {
-                seenProtos.add(proto);
-                for (const key of Object.getOwnPropertyNames(proto)) {
-                    const fn = proto[key];
-                    if (typeof fn !== 'function' || fn.length !== 2) continue;
-                    const src = Function.prototype.toString.call(fn);
-                    const looksLikeTitanFill = (src.includes('this.yC') && /titan/i.test(src))
-                        || (src.includes('this.yC.length=0') && src.includes('"titan"==n'));
-                    if (!looksLikeTitanFill) continue;
-                    const usesIdObjects = src.includes('r.u(e,"id")') || src.includes('r.u(e,\n"id")')
-                        || /\.id\b/.test(src);
-                    const usesUnitIdList = src.includes('b instanceof Array')
-                        && (src.includes('Eg()') || src.includes('Jm(e)'))
-                        && !usesIdObjects;
-                    if (usesUnitIdList) {
-                        applyCandidates.unshift({ fn, mode: 'ids' });
-                    } else if (usesIdObjects) {
-                        applyCandidates.push({ fn, mode: 'id-objects' });
-                    } else {
-                        applyCandidates.push({ fn, mode: 'ids' });
-                    }
-                }
-                proto = Object.getPrototypeOf(proto);
-            }
-            const TeamCtor = team?.__class__;
-            for (const candidate of applyCandidates) {
-                const attemptTeam = typeof TeamCtor === 'function' ? new TeamCtor() : team;
-                const payload = candidate.mode === 'id-objects' ? ids.map((id) => ({ id })) : ids;
-                try {
-                    candidate.fn.call(attemptTeam, player, payload);
-                    if (!toeTeamApplyLooksValid(attemptTeam, ids)) continue;
-                    candidate.fn.call(team, player, payload);
-                    if (toeTeamApplyLooksValid(team, ids)) return ids;
-                } catch (error) {
-                    console.warn(`[${EXTENSION_NAME}] BattleTeam apply candidate failed:`, error?.message || error);
-                }
-            }
-            if (applyTitansFromPlayerRoster(team, player, ids)) return ids;
-            if (applyTitansLooseProto(team, player, ids)) return ids;
-            const mediator = findOpenTitanGatherMediator();
-            const gatherTeam = mediator ? resolveToeGatherAttackTeam(mediator) : null;
-            if (gatherTeam && gatherTeam !== team) {
-                try {
-                    applyTitansToBattleTeam(gatherTeam, player, titans);
-                    for (const key of ['yC', 'tC', 'nC']) {
-                        if (!Array.isArray(gatherTeam[key]) || gatherTeam[key].length < 5) continue;
-                        if (!Array.isArray(team[key])) team[key] = [];
-                        team[key].length = 0;
-                        for (const entry of gatherTeam[key]) team[key].push(entry);
-                        if (toeTeamApplyLooksValid(team, ids)) return ids;
-                    }
-                } catch (_) { /* fall through */ }
-            }
-            throw new Error('Could not apply the titan combo');
-        }
-
-        const TOE_ENEMY_CLASS = 'game.mechanics.titan_arena.model.PlayerTitanArenaEnemy';
-        const TOE_ARENA_DATA_CLASS = 'game.mechanics.titan_arena.model.PlayerTitanArenaData';
-
-        const TOE_GATHER_MEDIATOR_PATTERN = /TitanArenaAttackTeamGatherPopupMediator|TitanArenaEnemyPopupMediator/i;
+        const TOE_GATHER_MEDIATOR_PATTERN = /TitanArenaAttackTeamGatherPopupMediator|ArenaAttackTeamGatherPopupWithEnemyTeamMediator/i;
 
         function findOpenTitanGatherMediator() {
             const popupClasses = [
@@ -11360,1467 +10570,15 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             return null;
         }
 
-        const TOE_LIVE_BATTLE_THREAD_CLASSES = [
-            'game.battle.controller.thread.TitanArenaBattleThread',
-            'game.battle.controller.thread.BattleThread',
-        ];
-
-        function isToeBattleThreadObject(obj) {
-            if (!obj || typeof obj !== 'object') return false;
-            const cn = classNameOf(obj);
-            return TOE_LIVE_BATTLE_THREAD_CLASSES.includes(cn) || /BattleThread$/i.test(cn || '');
-        }
-
-        function isToeBattleScreenOpen() {
-            const classes = [
-                'game.mediator.gui.popup.battle.GameBattleView',
-                'game.mediator.gui.popup.battle.BattleViewScreen',
-            ];
-            return classes.some((name) => getOpenPopupsByClass(name).length > 0);
-        }
-
-        function isToeBattleViewOpen() {
-            return isToeBattleScreenOpen()
-                || getOpenPopupsByClass('game.view.popup.battle.BattlePreloaderPopup').length > 0;
-        }
-
-        function isToeBattleLoadingForToe() {
-            return getOpenPopupsByClass('game.view.popup.battle.BattlePreloaderPopup').length > 0
-                && !isToeBattleScreenOpen();
-        }
-
-        function toeUltReseedFightStillActive(thread) {
-            if (isToeBattleLoadingForToe()) return true;
-            if (isToeBattleScreenOpen()) return true;
-            const wave = thread ? findLiveToeBattleWave(thread) : null;
-            return !!wave || (thread && toeThreadReadiness(thread) >= 3);
-        }
-
-        function rememberToeRunnableThread(thread) {
-            if (!thread || toeThreadReadiness(thread) < 6) return;
-            const prev = window.__ahToeRunnableThread;
-            if (!prev || toeThreadReadiness(thread) >= toeThreadReadiness(prev)) {
-                window.__ahToeRunnableThread = thread;
-            }
-        }
-
-        function toeBattleUiReadyForAuto(thread) {
-            const active = thread || window.__ahToeRunnableThread;
-            if (!active) return false;
-            if (toeThreadReadiness(active) >= 6) return true;
-            return isToeBattleScreenOpen() && !!findLiveToeBattleWave(active);
-        }
-
-        function isLikelyBattleTeam(obj) {
-            if (!obj || typeof obj !== 'object') return false;
-            if (classNameOf(obj) === BATTLE_TEAM_CLASS) return true;
-            if (Array.isArray(obj.yC) || Array.isArray(obj.tC) || Array.isArray(obj.nC)) return true;
-            try {
-                if (Number.isFinite(Number(callSemantic(obj, 'get_length')))) return true;
-            } catch (_) { /* ignore */ }
-            return teamUnitIds(obj).length > 0;
-        }
-
-        function resolveBattleThreadFromViewGetter() {
-            const specs = [
-                'game.mediator.gui.popup.battle.GameBattleView',
-                'game.mediator.gui.popup.battle.BattleViewScreen',
-            ];
-            for (const viewClass of specs) {
-                const Cls = findClass(viewClass);
-                if (!Cls?.prototype) continue;
-                const getThread = findPrototypeMethod(Cls.prototype, (key, fn) => {
-                    if (fn.length !== 0) return false;
-                    const src = Function.prototype.toString.call(fn);
-                    return /get_thread|getThread|_thread/i.test(key) || (
-                        /thread/i.test(src) && src.includes('return') && src.length < 200
-                    );
-                });
-                for (const popup of getOpenPopupsByClass(viewClass)) {
-                    const mediator = getMediatorFromPopup(popup, viewClass, /GameBattleView|BattleViewScreen/);
-                    const hosts = [mediator, popup].filter(Boolean);
-                    for (const host of hosts) {
-                        if (getThread) {
-                            try {
-                                const thread = getThread.call(host);
-                                if (isToeBattleThreadObject(thread) || (thread && typeof thread.UPk === 'function')) {
-                                    return thread;
-                                }
-                            } catch (_) { /* ignore */ }
-                        }
-                        for (const value of safeObjectValues(host)) {
-                            if (isToeBattleThreadObject(value)) return value;
-                        }
-                    }
-                }
-            }
-            return null;
-        }
-
-        function toeRivalIdFromEnemy(enemy) {
-            if (!enemy || typeof enemy !== 'object') return '';
-            try {
-                const raw = callSemantic(enemy, 'get_rawData') || enemy.rawData || {};
-                const gid = typeof enemy.G === 'function' ? String(enemy.G()) : '';
-                const rawId = raw.userId != null ? String(raw.userId) : '';
-                return gid || rawId || '';
-            } catch (_) {
-                return '';
-            }
-        }
-
-        function toeGatherMatchesRival(mediator, rivalId) {
-            if (!mediator) return false;
-            const wanted = String(rivalId);
-            const enemy = resolveToeGatherEnemy(mediator);
-            if (!enemy) return false;
-            return toeRivalIdFromEnemy(enemy) === wanted;
-        }
-
-        function isToeAttackTeamGatherMediator(mediator) {
-            if (!mediator) return false;
-            const cn = classNameOf(mediator) || mediator?.__class__?.j || '';
-            if (/TitanArenaAttackTeamGatherPopupMediator|AttackTeamGatherPopupMediator/i.test(cn)) {
-                return true;
-            }
-            const toeEnemy = resolveToeGatherEnemy(mediator);
-            if (!toeEnemy) return false;
-            if (/ArenaAttackTeamGatherPopupMediator|TeamGatherPopupMediator/i.test(cn)) return true;
-            return /StateBasedTeamGather|TitanArena.*TeamGather/i.test(cn);
-        }
-
-        function invokeToeEnemyPopupAttackAction(mediator) {
-            if (!mediator) return false;
-            const semantics = [
-                'on_attack',
-                'attack',
-                'startAttack',
-                'onAttack',
-                'openAttackTeam',
-                'showAttackTeamGather',
-                'openTeamGather',
-                'on_fight',
-                'fight',
-            ];
-            for (const semantic of semantics) {
-                try {
-                    const fn = callSemantic(mediator, semantic);
-                    if (typeof fn === 'function') {
-                        fn.call(mediator);
-                        return true;
-                    }
-                } catch (_) { /* ignore */ }
-            }
-            if (typeof mediator.$me === 'function') {
-                try {
-                    mediator.$me();
-                    return true;
-                } catch (_) { /* ignore */ }
-            }
-            const proto = mediator?.__class__?.prototype;
-            if (proto) {
-                for (const key of Object.getOwnPropertyNames(proto)) {
-                    const fn = proto[key];
-                    if (typeof fn !== 'function' || fn.length > 2) continue;
-                    const src = Function.prototype.toString.call(fn);
-                    if (!/AttackTeamGather|team_gather|TeamGatherPopup/i.test(src)) continue;
-                    try {
-                        fn.call(mediator);
-                        return true;
-                    } catch (_) { /* ignore */ }
-                }
-            }
-            const host = findPopupHostingMediator(mediator);
-            if (host?.querySelector) {
-                const buttons = host.querySelectorAll('button, [role="button"], .Button');
-                for (const btn of buttons) {
-                    const label = (btn.textContent || '').trim().toLowerCase();
-                    if (label === 'attack' || label.includes('attack')) {
-                        btn.click();
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
-
-        async function ensureToeAttackTeamGatherOpen(mediator, maxMs = 5000) {
-            if (isToeAttackTeamGatherMediator(findOpenTitanGatherMediator())) return true;
-            invokeToeEnemyPopupAttackAction(mediator);
-            const deadline = Date.now() + maxMs;
-            while (Date.now() < deadline) {
-                await new Promise((resolve) => setTimeout(resolve, 150));
-                const current = findOpenTitanGatherMediator();
-                if (isToeAttackTeamGatherMediator(current)) return true;
-            }
-            return isToeAttackTeamGatherMediator(findOpenTitanGatherMediator());
-        }
-
-        function toeUseGatherClientFight(mediator, rivalId) {
-            if (!mediator || !toeGatherMatchesRival(mediator, rivalId)) return false;
-            return isToeAttackTeamGatherMediator(mediator);
-        }
-
-        function clickToeGatherFightButton(mediator) {
-            const roots = uniqueRefs([
-                findPopupHostingMediator(mediator),
-                document.querySelector('.PopUp_Container'),
-            ].filter(Boolean));
-            for (const root of roots) {
-                if (!root || typeof root.querySelectorAll !== 'function') continue;
-                for (const el of root.querySelectorAll('button, [role="button"], .Button, .button')) {
-                    const label = (el.textContent || el.getAttribute('aria-label') || '').trim().toLowerCase();
-                    if (label === 'fight' || label === 'attack' || /^fight\b/.test(label) || /^attack\b/.test(label)) {
-                        el.click();
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
-
-        /**
-         * Start ToE using the gather popup's own fight handler (game-built team), not arena.startBattle(enemy, team).
-         */
-        function startToeBattleFromGatherMediator(mediator, arena) {
-            if (!mediator) return false;
-            const Sequence = findClass('game.mechanics.titan_arena.model.TitanArenaBattleSequence');
-            const seqName = Sequence?.name || 'TitanArenaBattleSequence';
-            let proto = mediator?.__class__?.prototype;
-            const seenProtos = new Set();
-            while (proto && !seenProtos.has(proto)) {
-                seenProtos.add(proto);
-                for (const key of Object.getOwnPropertyNames(proto)) {
-                    const fn = proto[key];
-                    if (typeof fn !== 'function' || fn.length > 2) continue;
-                    const src = Function.prototype.toString.call(fn);
-                    const startsSequence = src.includes(seqName) && src.includes('.start()');
-                    const startsArenaBattle = /startBattle|knc/.test(src) && /enemy|team|attack/i.test(src);
-                    if (!startsSequence && !startsArenaBattle) continue;
-                    try {
-                        const result = fn.length === 0 ? fn.call(mediator) : fn.call(mediator, null);
-                        if (result != null) return result;
-                    } catch (error) {
-                        console.warn(`[${EXTENSION_NAME}] ToE gather starter ${key} failed:`, error?.message || error);
-                    }
-                }
-                proto = Object.getPrototypeOf(proto);
-            }
-            for (const semantic of ['on_fight', 'onFight', 'fight', 'startFight', 'on_attack', 'attack', 'startBattle']) {
-                try {
-                    const fn = callSemantic(mediator, semantic);
-                    if (typeof fn !== 'function') continue;
-                    const result = fn.call(mediator);
-                    if (result != null) return result;
-                } catch (_) { /* ignore */ }
-            }
-            if (isToeAttackTeamGatherMediator(mediator) && typeof mediator.$me === 'function') {
-                try {
-                    const result = mediator.$me();
-                    if (result != null) return result;
-                } catch (error) {
-                    console.warn(`[${EXTENSION_NAME}] ToE gather $me fight failed:`, error?.message || error);
-                }
-            }
-            if (clickToeGatherFightButton(mediator)) {
-                return true;
-            }
-            const enemy = resolveToeGatherEnemy(mediator);
-            let team = null;
-            try {
-                team = typeof mediator.mq === 'function' ? mediator.mq() : null;
-            } catch (_) { /* ignore */ }
-            if (!team) team = resolveToeGatherAttackTeam(mediator);
-            if (!enemy || !team || !battleTeamSlotsAreRuntimeSafe(team) || !arena) return false;
-            const startBattle = findPrototypeMethod(arena, (_key, fn) => {
-                const src = Function.prototype.toString.call(fn);
-                return src.includes(seqName) && src.includes('.start()');
-            });
-            if (typeof startBattle !== 'function') return false;
-            console.warn(`[${EXTENSION_NAME}] ToE gather Fight handlers missing — fallback arena.startBattle(mq team)`);
-            return startBattle.call(arena, enemy, team);
-        }
-
-        function waitForToeBattleRunnable(maxMs = 90000) {
-            return new Promise((resolve) => {
-                const deadline = Date.now() + maxMs;
-                const tick = () => {
-                    const viewThread = resolveBattleThreadFromViewGetter();
-                    tickAllLiveBattleWorlds();
-                    const thread = primaryToeBattleThread(viewThread || window.__ahToeLiveThread);
-                    const readiness = thread ? toeThreadReadiness(thread) : 0;
-                    const controllers = collectLiveBattleTickTargets().length;
-                    const screen = isToeBattleScreenOpen();
-                    const loading = isToeBattleLoadingForToe();
-                    if (thread && (readiness >= 6 || controllers > 0 || screen)) {
-                        rememberToeRunnableThread(thread);
-                        resolve({
-                            ok: true,
-                            reason: readiness >= 6 ? 'wd' : (controllers > 0 ? 'controllers' : 'screen'),
-                            thread,
-                            readiness,
-                            controllers,
-                            screen,
-                            loading,
-                        });
-                        return;
-                    }
-                    if (Date.now() >= deadline) {
-                        resolve({
-                            ok: false,
-                            thread,
-                            readiness,
-                            screen,
-                            preloader: loading,
-                            controllers,
-                        });
-                        return;
-                    }
-                    setTimeout(tick, 120);
-                };
-                tick();
-            });
-        }
-
-        function battleTeamSlotCount(team) {
-            if (!team || !isLikelyBattleTeam(team)) return 0;
-            try {
-                const len = Number(callSemantic(team, 'get_length'));
-                if (Number.isFinite(len)) return len;
-            } catch (_) { /* ignore */ }
-            return teamUnitIds(team).length;
-        }
-
-        function resolveToeGatherPlayer(mediator) {
-            if (mediator) {
-                if (mediator.player) return mediator.player;
-                for (const semantic of ['get_player', 'get_owner', 'get_user']) {
-                    try {
-                        const player = callSemantic(mediator, semantic);
-                        if (player) return player;
-                    } catch (_) { /* ignore */ }
-                }
-            }
-            const model = gameModelInstance();
-            if (model?.player) return model.player;
-            return findPlayerTitanArena(model)?.player || null;
-        }
-
-        function resolveToeGatherArena(mediator, player) {
-            const owner = player || resolveToeGatherPlayer(mediator);
-            if (owner) {
-                if (owner.dl && classNameOf(owner.dl) === TOE_ARENA_DATA_CLASS) return owner.dl;
-                for (const value of safeObjectValues(owner)) {
-                    if (value?.__class__?.j === TOE_ARENA_DATA_CLASS) return value;
-                }
-            }
-            const loaded = findPlayerTitanArena(gameModelInstance());
-            return loaded?.arena || null;
-        }
-
-        function isToeArenaEnemyObject(value) {
-            if (!value || typeof value !== 'object') return false;
-            if (classNameOf(value) === TOE_ENEMY_CLASS) return true;
-            return extractTitansFromTitanArenaEnemy(value).length === 5;
-        }
-
         function resolveToeGatherEnemy(mediator) {
+            const isEnemy = (obj) => obj && typeof obj === 'object'
+                && obj.__class__?.j === 'game.mechanics.titan_arena.model.PlayerTitanArenaEnemy';
             const fromGather = resolveGatherEnemyObject(mediator);
-            if (isToeArenaEnemyObject(fromGather)) return fromGather;
-            let found = null;
-            forEachObjectValue(mediator, (value) => {
-                if (!found && isToeArenaEnemyObject(value)) found = value;
-            });
-            return found || fromGather;
-        }
-
-        function findPopupHostingMediator(mediator) {
-            if (!mediator) return null;
-            const manager = getPopupManager();
-            if (!manager) return null;
-            for (const popup of uniqueRefs(safeObjectValues(manager).filter(Array.isArray).flat())) {
-                const seen = new Set();
-                let hit = false;
-                const walk = (obj, depth) => {
-                    if (hit || !obj || depth > 12 || typeof obj !== 'object' || seen.has(obj)) return;
-                    seen.add(obj);
-                    if (obj === mediator) {
-                        hit = true;
-                        return;
-                    }
-                    for (const value of safeObjectValues(obj)) walk(value, depth + 1);
-                };
-                walk(popup, 0);
-                if (hit) return popup;
+            if (isEnemy(fromGather)) return fromGather;
+            for (const value of safeObjectValues(mediator)) {
+                if (isEnemy(value)) return value;
             }
-            return null;
-        }
-
-        function resolveToeGatherAttackTeam(mediator) {
-            if (!mediator) return null;
-            if (typeof mediator.mq === 'function') {
-                try {
-                    const team = mediator.mq();
-                    if (isLikelyBattleTeam(team)) return team;
-                } catch (_) { /* ignore */ }
-            }
-            for (const key of Object.getOwnPropertyNames(mediator)) {
-                try {
-                    const value = mediator[key];
-                    if (isLikelyBattleTeam(value)) return value;
-                } catch (_) { /* ignore */ }
-            }
-            for (const semantic of [
-                'get_attackTeam',
-                'get_team',
-                'get_battleTeam',
-                'get_attackerTeam',
-                'get_ownTeam',
-            ]) {
-                try {
-                    const team = callSemantic(mediator, semantic);
-                    if (isLikelyBattleTeam(team)) return team;
-                } catch (_) { /* ignore */ }
-            }
-            const teams = [];
-            forEachObjectValue(mediator, (value) => {
-                if (isLikelyBattleTeam(value)) teams.push(value);
-            });
-            if (teams.length === 1) return teams[0];
-            if (teams.length > 1) {
-                const ranked = teams
-                    .map((t) => ({
-                        t,
-                        count: extractTitansFromBattleTeam(t).length,
-                        safe: battleTeamSlotsAreRuntimeSafe(t),
-                    }))
-                    .sort((a, b) => (Number(b.safe) - Number(a.safe)) || (b.count - a.count));
-                return ranked[0]?.t || teams[0];
-            }
-            const seen = new Set();
-            const queue = [mediator, findPopupHostingMediator(mediator)].filter(Boolean);
-            while (queue.length) {
-                const node = queue.shift();
-                if (!node || typeof node !== 'object' || seen.has(node)) continue;
-                seen.add(node);
-                if (isLikelyBattleTeam(node)) return node;
-                for (const value of safeObjectValues(node)) {
-                    if (value && typeof value === 'object') queue.push(value);
-                }
-                if (seen.size > 120) break;
-            }
-            const popup = findPopupHostingMediator(mediator);
-            if (popup) {
-                const seenPopup = new Set();
-                const queue2 = [popup];
-                while (queue2.length) {
-                    const node = queue2.shift();
-                    if (!node || typeof node !== 'object' || seenPopup.has(node)) continue;
-                    seenPopup.add(node);
-                    if (isLikelyBattleTeam(node)) return node;
-                    for (const value of safeObjectValues(node)) {
-                        if (value && typeof value === 'object') queue2.push(value);
-                    }
-                    if (seenPopup.size > 160) break;
-                }
-            }
-            return null;
-        }
-
-        function collectLiveBattleTickTargets() {
-            const targets = [];
-            const seen = new Set();
-            const consider = (obj) => {
-                if (!obj || typeof obj !== 'object' || seen.has(obj)) return;
-                seen.add(obj);
-                if (obj.wd && typeof obj.UPk === 'function' && !obj.Bpb) {
-                    targets.push(obj);
-                }
-            };
-            const walk = (root, depth) => {
-                if (!root || depth > 14 || typeof root !== 'object') return;
-                if (seen.has(root) && depth > 0) return;
-                consider(root);
-                for (const value of safeObjectValues(root)) {
-                    walk(value, depth + 1);
-                }
-            };
-            const roots = [
-                gameModelInstance(),
-                getPopupManager(),
-                window.__ahToeLiveSequence,
-                window.__ahToeLiveThread,
-            ].filter(Boolean);
-            for (const root of roots) walk(root, 0);
-            for (const viewClass of [
-                'game.mediator.gui.popup.battle.GameBattleView',
-                'game.mediator.gui.popup.battle.BattleViewScreen',
-            ]) {
-                for (const popup of getOpenPopupsByClass(viewClass)) walk(popup, 0);
-            }
-            return targets;
-        }
-
-        function tickAllLiveBattleWorlds() {
-            const targets = collectLiveBattleTickTargets();
-            let ticked = 0;
-            for (const target of targets) {
-                try {
-                    target.MGd = true;
-                    target.UPk();
-                    ticked += 1;
-                } catch (_) { /* ignore */ }
-            }
-            return { found: targets.length, ticked };
-        }
-
-        function nudgeAllLiveBattleWaves(noFastSkip) {
-            if (!noFastSkip) return 0;
-            let nudged = 0;
-            const seen = new Set();
-            const walk = (obj, depth) => {
-                if (!obj || depth > 14 || typeof obj !== 'object' || seen.has(obj)) return;
-                seen.add(obj);
-                if ((typeof obj.oBe === 'function' || typeof obj.EAe === 'function') && (obj.mc?.nd || obj.mc?.pd)) {
-                    if (nudgeToeBattleClock(obj, 1 / 60)) nudged += 1;
-                }
-                forEachObjectValue(obj, (child) => walk(child, depth + 1));
-            };
-            walk(gameModelInstance(), 0);
-            const manager = getPopupManager();
-            if (manager) walk(manager, 0);
-            return nudged;
-        }
-
-        function teamUnitIds(team) {
-            const extracted = extractTitansFromBattleTeam(team);
-            if (extracted.length >= 5) return extracted.slice(0, 5);
-            const units = callSemantic(team, 'get_units');
-            const list = Array.isArray(units)
-                ? units
-                : (Array.isArray(team?.yC) ? team.yC : (Array.isArray(team?.tC) ? team.tC : []));
-            const ids = [];
-            for (const unit of list) {
-                if (unit == null) continue;
-                if (typeof unit === 'number' || typeof unit === 'string') {
-                    const n = Number(unit);
-                    if (n >= TITAN_ID_MIN) ids.push(n);
-                    continue;
-                }
-                const fromEntry = titanIdFromEntry(unit);
-                if (fromEntry >= TITAN_ID_MIN) {
-                    ids.push(fromEntry);
-                    continue;
-                }
-                const n = Number(typeof unit?.G === 'function' ? unit.G() : (unit.id ?? unit._id));
-                if (n >= TITAN_ID_MIN) ids.push(n);
-            }
-            return ids.slice(0, 5);
-        }
-
-        function toeTeamTitanIds(team) {
-            const ids = teamUnitIds(team);
-            return ids.length === 5 ? ids : extractTitansFromBattleTeam(team).slice(0, 5);
-        }
-
-        function toeCommandHasResponse(command) {
-            try {
-                return command?.result?.Za?.() != null;
-            } catch (error) {
-                return false;
-            }
-        }
-
-        // Loss salvage listens on checkChangeSend and Events.emit waits for it.
-        // A losing first team then sits there for minutes, the submit timer fires,
-        // and the later winning retry is not held so it looks like only retries work.
-        function isToeLiveEndBypassActive() {
-            return !!(Number(window.AH_TOE_LIVE_BATTLE) > 0 || window.AH_TOE_END_SUBMIT_PENDING);
-        }
-
-        function installToeLiveSendBypass() {
-            const Events = window.HWHFuncs?.Events;
-            if (!Events || typeof Events.emit !== 'function') return;
-            if (Events.emit.__ahToeArenaLiveBypassOuter) return;
-            let original = Events.emit;
-            if (original.__ahToeArenaLiveInner) {
-                original = original.__ahToeArenaLiveInner;
-            }
-            const bound = original.bind(Events);
-            const wrapped = async function ahToeArenaLiveEmitOuter(event, ...args) {
-                const call = args[1];
-                const callsIdent = args[2];
-                if (event === 'checkChangeSend' && isToeEndBattleSend(call, callsIdent) && isToeLiveEndBypassActive()) {
-                    if (toeEndMustWaitForReseedProof(call)) {
-                        console.warn(`[${EXTENSION_NAME}] ToE end blocked — no battleSeed proof on progress (waiting for live reseed)`);
-                        rescheduleToeLiveAfterBlockedEnd();
-                        return true;
-                    }
-                    console.log(`[${EXTENSION_NAME}] live ToE end — sending without salvage`);
-                    try {
-                        toeEndSentHook?.();
-                    } catch (hookError) {
-                        console.warn(`[${EXTENSION_NAME}] toeEndSentHook failed:`, hookError);
-                    }
-                    return true;
-                }
-                return bound(event, ...args);
-            };
-            wrapped.__ahToeArenaLiveBypass = true;
-            wrapped.__ahToeArenaLiveBypassOuter = true;
-            wrapped.__ahToeArenaLiveInner = bound;
-            wrapped.__ahToeLiveBypass = true;
-            Events.emit = wrapped;
-        }
-
-        let toeEndXhrWatchDepth = 0;
-        let toeEndXhrWatchOriginal = null;
-
-        function installToeEndXhrWatch(onResponse) {
-            const originalSend = XMLHttpRequest.prototype.send;
-            if (toeEndXhrWatchDepth === 0) {
-                toeEndXhrWatchOriginal = originalSend;
-                XMLHttpRequest.prototype.send = function ahToeEndXhrSend(body) {
-                    let parsed = null;
-                    let sawEnd = false;
-                    let blockEnd = false;
-                    try {
-                        const text = typeof body === 'string' ? body : null;
-                        parsed = text ? JSON.parse(text) : null;
-                        for (const call of parsed?.calls || []) {
-                            if (!isToeEndBattleSend(call, null)) continue;
-                            sawEnd = true;
-                            if (window.AH_TOE_LIVE_BATTLE && toeEndMustWaitForReseedProof(call)) {
-                                blockEnd = true;
-                                break;
-                            }
-                            normalizeToeEndCallArgs(call);
-                        }
-                        if (!blockEnd && sawEnd && parsed) body = JSON.stringify(parsed);
-                    } catch (_) { /* ignore */ }
-                    if (blockEnd && window.AH_TOE_LIVE_BATTLE) {
-                        console.warn(`[${EXTENSION_NAME}] ToE end XHR blocked — waiting for battleSeed_next`);
-                        rescheduleToeLiveAfterBlockedEnd();
-                        return;
-                    }
-                    if (sawEnd && window.AH_TOE_LIVE_BATTLE) {
-                        const xhr = this;
-                        const absorb = () => {
-                            if (xhr.readyState !== 4 || xhr.status !== 200) return;
-                            try {
-                                let raw = xhr.response;
-                                if (raw == null && xhr.responseText) raw = xhr.responseText;
-                                if (typeof raw === 'string') raw = JSON.parse(raw);
-                                for (const row of raw?.results || []) {
-                                    const response = row?.result?.response;
-                                    if (!response || typeof response !== 'object') continue;
-                                    if (response.attackScore == null && response.attackScoreEarned == null && response.scoreEarned == null) {
-                                        continue;
-                                    }
-                                    if (typeof onResponse === 'function') {
-                                        onResponse(toeOutcomeFromResponseBody(response, null), row?.error || null);
-                                    }
-                                }
-                            } catch (error) {
-                                console.warn(`[${EXTENSION_NAME}] ToE end XHR capture failed:`, error);
-                            }
-                        };
-                        xhr.addEventListener('load', absorb, { once: true });
-                    }
-                    return toeEndXhrWatchOriginal.call(this, body);
-                };
-            }
-            toeEndXhrWatchDepth += 1;
-            return () => {
-                toeEndXhrWatchDepth = Math.max(0, toeEndXhrWatchDepth - 1);
-                if (toeEndXhrWatchDepth === 0 && toeEndXhrWatchOriginal) {
-                    XMLHttpRequest.prototype.send = toeEndXhrWatchOriginal;
-                    toeEndXhrWatchOriginal = null;
-                }
-            };
-        }
-
-        let toeEndSentHook = null;
-        let toeEndResponseHook = null;
-
-        function mergeToeOutcomes(primary, secondary) {
-            const a = primary && typeof primary === 'object' ? primary : null;
-            const b = secondary && typeof secondary === 'object' ? secondary : null;
-            if (!a && !b) {
-                return { ok: false, win: null, stars: null, attackScoreEarned: null, attackScore: null };
-            }
-            const pick = (left, right) => (left != null && left !== '' ? left : right ?? null);
-            const pickBool = (left, right) => (
-                typeof left === 'boolean' ? left : (typeof right === 'boolean' ? right : null)
-            );
-            return {
-                ok: !!(a?.ok || b?.ok),
-                win: pickBool(a?.win, b?.win),
-                stars: pick(a?.stars, b?.stars),
-                attackScoreEarned: pick(a?.attackScoreEarned, b?.attackScoreEarned),
-                attackScore: pick(a?.attackScore, b?.attackScore),
-            };
-        }
-
-        function toeOutcomeFromResponse(call, response) {
-            const body = response && typeof response === 'object' ? response : null;
-            const args = call?.args && typeof call.args === 'object' ? call.args : {};
-            const rivalId = args.rivalId ?? args.enemyId ?? args.userId ?? null;
-            const sent = args.result && typeof args.result === 'object' ? args.result : args;
-            const replayResult = body?.replay?.result ?? body?.result?.replay?.result;
-            const nested = rivalId != null
-                ? (body?.rivals?.[String(rivalId)] || body?.defenders?.[String(rivalId)] || null)
-                : null;
-            const win = typeof replayResult?.win === 'boolean'
-                ? replayResult.win
-                : (typeof sent?.win === 'boolean'
-                    ? sent.win
-                    : (typeof nested?.win === 'boolean' ? nested.win : null));
-            const attackScoreEarned = body?.attackScoreEarned
-                ?? nested?.attackScoreEarned
-                ?? sent?.attackScoreEarned
-                ?? null;
-            const attackScore = body?.attackScore
-                ?? body?.attackScoreEarned
-                ?? body?.scoreEarned
-                ?? nested?.attackScore
-                ?? nested?.attackScoreEarned
-                ?? sent?.attackScore
-                ?? sent?.attackScoreEarned
-                ?? sent?.scoreEarned
-                ?? null;
-            return {
-                ok: true,
-                win,
-                stars: replayResult?.stars ?? sent?.stars ?? nested?.stars ?? null,
-                attackScoreEarned,
-                attackScore,
-            };
-        }
-
-        function resetLiveToeThread(thread) {
-            if (!thread || typeof thread !== 'object') return;
-            thread.__ahToeFinished = false;
-            thread.__ahToeFknCalled = false;
-            thread.__ahToeDriveActive = false;
-        }
-
-        function toeThreadReadiness(thread) {
-            if (!thread || typeof thread !== 'object') return 0;
-            let score = 1;
-            if (thread.wd) score += 5;
-            if (typeof thread.UPk === 'function') score += 2;
-            if (findLiveToeBattleWave(thread)) score += 3;
-            if (thread.Bpb) score -= 4;
-            return score;
-        }
-
-        function collectToeBattleThreadCandidates() {
-            const hits = [];
-            const seenObj = new Set();
-            const walk = (obj, depth) => {
-                if (!obj || depth > 9 || typeof obj !== 'object' || seenObj.has(obj)) return;
-                seenObj.add(obj);
-                if (isToeBattleThreadObject(obj)) hits.push(obj);
-                for (const value of safeObjectValues(obj)) walk(value, depth + 1);
-            };
-            walk(gameModelInstance(), 0);
-            walk(window.__ahToeLiveSequence, 0);
-            if (window.__ahToeLiveThread && typeof window.__ahToeLiveThread === 'object') {
-                hits.push(window.__ahToeLiveThread);
-            }
-            const uniq = [];
-            const seen = new Set();
-            for (const t of hits) {
-                if (!t || seen.has(t)) continue;
-                seen.add(t);
-                uniq.push(t);
-            }
-            return uniq;
-        }
-
-        function findToeBattleTickTarget(thread) {
-            if (!thread || typeof thread !== 'object') return null;
-            if (thread.wd && typeof thread.UPk === 'function' && !thread.Bpb) return thread;
-            let target = null;
-            const seen = new Set();
-            const walk = (obj, depth) => {
-                if (target || !obj || depth > 10 || typeof obj !== 'object' || seen.has(obj)) return;
-                seen.add(obj);
-                if (obj.wd && typeof obj.UPk === 'function' && !obj.Bpb) {
-                    target = obj;
-                    return;
-                }
-                forEachObjectValue(obj, (child) => walk(child, depth + 1));
-            };
-            walk(thread, 0);
-            return target;
-        }
-
-        function walkForToeBattleThread(root, maxDepth = 9) {
-            let found = null;
-            const seen = new Set();
-            const walk = (obj, depth) => {
-                if (found || !obj || depth > maxDepth || typeof obj !== 'object' || seen.has(obj)) return;
-                seen.add(obj);
-                if (isToeBattleThreadObject(obj)) {
-                    found = obj;
-                    return;
-                }
-                for (const value of safeObjectValues(obj)) walk(value, depth + 1);
-            };
-            walk(root, 0);
-            return found;
-        }
-
-        function findToeBattleThreadFromOpenView() {
-            return resolveBattleThreadFromViewGetter() || (() => {
-                const viewClasses = [
-                    'game.mediator.gui.popup.battle.GameBattleView',
-                    'game.mediator.gui.popup.battle.BattleViewScreen',
-                ];
-                for (const viewClass of viewClasses) {
-                    for (const popup of getOpenPopupsByClass(viewClass)) {
-                        const hit = walkForToeBattleThread(popup, 8);
-                        if (hit) return hit;
-                    }
-                }
-                return null;
-            })();
-        }
-
-        function findToeBattleThreadOnSequence() {
-            return window.__ahToeLiveSequence
-                ? walkForToeBattleThread(window.__ahToeLiveSequence, 9)
-                : null;
-        }
-
-        function findActiveToeBattleThread() {
-            const candidates = [];
-            const add = (t) => { if (t && !candidates.includes(t)) candidates.push(t); };
-            add(window.__ahToeRunnableThread);
-            add(resolveBattleThreadFromViewGetter());
-            add(findToeBattleThreadFromOpenView());
-            add(findToeBattleThreadOnSequence());
-            add(window.__ahToeLiveThread);
-            if (isToeBattleScreenOpen()) {
-                for (const t of collectToeBattleThreadCandidates()) add(t);
-            }
-            if (!candidates.length) return null;
-            candidates.sort((a, b) => toeThreadReadiness(b) - toeThreadReadiness(a));
-            const best = candidates[0];
-            if (best) {
-                window.__ahToeLiveThread = best;
-                rememberToeRunnableThread(best);
-            }
-            return best;
-        }
-
-        function primaryToeBattleThread(fallback) {
-            const fbScore = fallback ? toeThreadReadiness(fallback) : 0;
-            const run = window.__ahToeRunnableThread;
-            const runScore = run ? toeThreadReadiness(run) : 0;
-            if (run && runScore >= 6 && runScore >= fbScore) return run;
-            if (fallback && fbScore >= 6) {
-                rememberToeRunnableThread(fallback);
-                return fallback;
-            }
-            const found = findActiveToeBattleThread();
-            if (found && toeThreadReadiness(found) >= fbScore) return found;
-            return fallback || found || run || null;
-        }
-
-        function resolveToeAttackTeamFromArenaModel(arena, player) {
-            if (!arena && !player) return null;
-            const roots = [arena, player].filter(Boolean);
-            let best = null;
-            let bestCount = 0;
-            const consider = (value) => {
-                if (!isLikelyBattleTeam(value)) return;
-                const count = extractTitansFromBattleTeam(value).length;
-                if (count > bestCount) {
-                    best = value;
-                    bestCount = count;
-                }
-            };
-            for (const root of roots) {
-                forEachObjectValue(root, consider);
-            }
-            return bestCount > 0 ? best : null;
-        }
-
-        function scheduleKickLiveToeDrive() {
-            if (!window.AH_TOE_LIVE_BATTLE) return;
-            const kick = (attempt) => {
-                if (!window.AH_TOE_LIVE_BATTLE || attempt > 150) return;
-                const thread = primaryToeBattleThread(window.__ahToeLiveThread);
-                const ready = thread && toeThreadReadiness(thread) >= 6;
-                if (thread && ready) {
-                    if (attempt >= 80 && !findLiveToeBattleWave(thread)) {
-                        console.warn(`[${EXTENSION_NAME}] ToE battle thread has no wave yet — ticking UPk until battleSeed_next`);
-                    }
-                    beginLiveToeBattleDrive(thread, null, null);
-                    if (toeBattleUiReadyForAuto(thread) && !window.__ahToeBattleAutoLogShown) {
-                        enableLiveToeBattleAuto(thread, { quiet: false });
-                    }
-                    return;
-                }
-                if (thread && !ready && attempt === 0) {
-                    beginLiveToeBattleDrive(thread, null, null);
-                }
-                if (thread && !ready) {
-                    setTimeout(() => kick(attempt + 1), 100);
-                    return;
-                }
-                if (attempt >= 140) {
-                    console.warn(`[${EXTENSION_NAME}] ToE battle thread not found after ${attempt * 100}ms — is Titan Arena loaded?`);
-                }
-                setTimeout(() => kick(attempt + 1), 100);
-            };
-            setTimeout(() => kick(0), 50);
-        }
-
-        async function waitForPriorLiveToe(maxWaitMs = 120000) {
-            const deadline = Date.now() + maxWaitMs;
-            while (Number(window.AH_TOE_LIVE_BATTLE) > 0 && Date.now() < deadline) {
-                await new Promise((resolve) => setTimeout(resolve, 250));
-            }
-            if (Number(window.AH_TOE_LIVE_BATTLE) > 0) {
-                console.warn(`[${EXTENSION_NAME}] clearing stale AH_TOE_LIVE_BATTLE counter`);
-                window.AH_TOE_LIVE_BATTLE = 0;
-            }
-        }
-
-        function installToeEndResponseWatch() {
-            const Events = window.HWHFuncs?.Events;
-            if (!Events?.on || Events.__ahToeEndWatch) return;
-            Events.on('checkChangeResponse', (_xhr, call, callsIdent) => {
-                if (typeof toeEndResponseHook !== 'function') return;
-                if (!isToeEndBattleResponse(call, callsIdent)) return;
-                const error = call.result?.error;
-                if (error) {
-                    toeEndResponseHook(null, error);
-                    return;
-                }
-                toeEndResponseHook(toeOutcomeFromResponse(call, call.result?.response || null), null);
-            });
-            Events.__ahToeEndWatch = true;
-        }
-
-        function installToeSequenceLink() {
-            const Sequence = findClass('game.mechanics.titan_arena.model.TitanArenaBattleSequence');
-            const proto = Sequence?.prototype;
-            if (!proto || proto.__ahToeSdn) return;
-            if (typeof proto.sDn === 'function') {
-                const original = proto.sDn;
-                proto.sDn = function ahToeSdn(command) {
-                    window.__ahToeLiveSequence = this;
-                    const result = original.apply(this, arguments);
-                    if (window.AH_TOE_LIVE_BATTLE) scheduleKickLiveToeDrive();
-                    return result;
-                };
-                proto.__ahToeSdn = true;
-                return;
-            }
-            if (typeof proto.start === 'function') {
-                const originalStart = proto.start;
-                proto.start = function ahToeStart() {
-                    window.__ahToeLiveSequence = this;
-                    const result = originalStart.apply(this, arguments);
-                    if (window.AH_TOE_LIVE_BATTLE) scheduleKickLiveToeDrive();
-                    return result;
-                };
-                proto.__ahToeSdn = true;
-            }
-        }
-
-        // Fkn attaches the finish callback after the end command returns. If that
-        // command already finished inside the send, the callback never runs.
-        function installToeFknBridge() {
-            const Sequence = findClass('game.mechanics.titan_arena.model.TitanArenaBattleSequence');
-            const proto = Sequence?.prototype;
-            if (!proto || proto.__ahToeFkn || typeof proto.Fkn !== 'function') return;
-            const originalFkn = proto.Fkn;
-            proto.Fkn = function ahToeFkn(battle) {
-                if (battle?.__ahToeFknCalled) return;
-                if (battle) battle.__ahToeFknCalled = true;
-                this.__ahToeCibRan = false;
-                if (window.AH_TOE_LIVE_BATTLE) window.AH_TOE_END_SUBMIT_PENDING = true;
-                if (typeof toeEndSentHook === 'function') toeEndSentHook();
-                const list = findToeCommandList(gameModelInstance());
-                const End = findClass('game.mechanics.titan_arena.model.command.CommandTitanArenaEndBattle');
-                const listProto = list?.__class__?.prototype;
-                let key = null;
-                if (listProto && End?.name) {
-                    for (const name of Object.getOwnPropertyNames(listProto)) {
-                        const fn = listProto[name];
-                        if (typeof fn !== 'function') continue;
-                        if (Function.prototype.toString.call(fn).includes(`new ${End.name}`)) {
-                            key = name;
-                            break;
-                        }
-                    }
-                }
-                const originalSend = key ? listProto[key] : null;
-                let command = null;
-                if (originalSend) {
-                    listProto[key] = function ahToeCaptureEnd() {
-                        command = originalSend.apply(this, arguments);
-                        return command;
-                    };
-                }
-                try {
-                    const result = originalFkn.apply(this, arguments);
-                    if (command && !this.__ahToeCibRan && toeCommandHasResponse(command)) {
-                        const sequence = this;
-                        const finished = command;
-                        setTimeout(() => {
-                            if (sequence.__ahToeCibRan) return;
-                            console.log(`[${EXTENSION_NAME}] ToE end finished before its callback, delivering it`);
-                            try {
-                                if (!invokeToeFinishHandler(sequence, finished)) {
-                                    console.warn(`[${EXTENSION_NAME}] ToE end delivery skipped — no finish handler`);
-                                }
-                            } catch (error) {
-                                console.warn(`[${EXTENSION_NAME}] ToE end delivery failed:`, error);
-                            }
-                        }, 0);
-                    }
-                    return result;
-                } finally {
-                    if (originalSend) listProto[key] = originalSend;
-                }
-            };
-            proto.__ahToeFkn = true;
-        }
-
-        // EAe nudges the battle clock with Ub() while time is still 0. That nudge
-        // reads a null view on the first fight and throws, so the loss never submits.
-        function installToeSafeSkip() {
-            const Wave = findClass('game.battle.controller.thread.Battle');
-            const proto = Wave?.prototype;
-            if (!proto || proto.__ahToeSafeSkip) return;
-            if (typeof proto.EAe === 'function') {
-                const original = proto.EAe;
-                proto.EAe = function ahToeSafeEAe() {
-                    const nd = this.mc?.nd;
-                    if (!this.mc || !nd || !this.Psa || !this.wd) return;
-                    if (!(Number(nd.time) > 0)) {
-                        try { nd.time = 1e-6; } catch (error) { /* view clock is not writable yet */ }
-                    }
-                    if (!(Number(nd.time) > 0)) return;
-                    return original.apply(this, arguments);
-                };
-                proto.__ahToeSafeSkip = true;
-                return;
-            }
-            if (typeof proto.oBe === 'function') {
-                const original = proto.oBe;
-                proto.oBe = function ahToeSafeOBe() {
-                    const clock = this.mc?.pd || this.mc?.nd;
-                    if (!this.mc || !clock || !this.wd) return;
-                    if (!(Number(clock.time) > 0)) {
-                        try { clock.time = 1e-6; } catch (error) { /* clock not writable yet */ }
-                    }
-                    if (!(Number(clock.time) > 0)) return;
-                    return original.apply(this, arguments);
-                };
-                proto.__ahToeSafeSkip = true;
-            }
-        }
-
-        const TOE_DRIVE_VER = 4;
-        let toeLiveAttackTail = Promise.resolve();
-
-        function findLiveToeBattleWave(thread) {
-            const BattleCls = findClass('game.battle.controller.thread.Battle');
-            if (!thread) return null;
-            if (thread.FG && (typeof thread.FG.oBe === 'function' || typeof thread.FG.EAe === 'function')) {
-                return thread.FG;
-            }
-            let wave = null;
-            const seen = new Set();
-            const walk = (obj, depth) => {
-                if (wave || !obj || depth > 10 || typeof obj !== 'object' || seen.has(obj)) return;
-                seen.add(obj);
-                const name = classNameOf(obj);
-                const looksLikeWave = (
-                    typeof obj.oBe === 'function' || typeof obj.EAe === 'function'
-                ) && (obj.mc?.nd || obj.mc?.pd || obj.wd);
-                if (looksLikeWave) {
-                    wave = obj;
-                    return;
-                }
-                if (name === 'game.battle.controller.thread.Battle' || (BattleCls && obj?.__class__ === BattleCls)) {
-                    wave = obj;
-                    return;
-                }
-                forEachObjectValue(obj, (value) => walk(value, depth + 1));
-            };
-            walk(thread, 0);
-            return wave;
-        }
-
-        function tickLiveToeBattleSim(thread, options = {}) {
-            if (!thread) return { wave: null, acted: false, wd: false };
-            const noFastSkip = options.noFastSkip === true;
-            let acted = false;
-            thread.MGd = true;
-            const wave = findLiveToeBattleWave(thread);
-            if (wave) {
-                wave.MGd = true;
-                if (noFastSkip) {
-                    if (advanceLiveToeWave(wave, thread)) acted = true;
-                } else if (typeof wave.oBe === 'function') {
-                    wave.oBe();
-                    acted = true;
-                } else if (typeof wave.EAe === 'function') {
-                    wave.EAe();
-                    acted = true;
-                }
-            }
-            const tickTarget = findToeBattleTickTarget(thread);
-            if (tickTarget) {
-                tickTarget.MGd = true;
-                tickTarget.UPk();
-                acted = true;
-            }
-            if (typeof thread.Dm === 'function') {
-                try {
-                    thread.Dm(1 / 30);
-                    acted = true;
-                } catch (_) { /* ignore */ }
-            }
-            let bulk = null;
-            if (!acted && noFastSkip) {
-                bulk = tickAllLiveBattleWorlds();
-                if (bulk.ticked > 0) acted = true;
-                if (bulk.ticked > 0) nudgeAllLiveBattleWaves(true);
-            }
-            return {
-                wave,
-                acted,
-                wd: !!thread.wd || !!tickTarget?.wd || !!(bulk && bulk.ticked > 0),
-            };
-        }
-
-        function nudgeToeBattleClock(wave, deltaSec = 1 / 30) {
-            if (!wave) return false;
-            const clock = wave.mc?.pd || wave.mc?.nd;
-            if (!clock) return false;
-            try {
-                const t = Number(clock.time);
-                if (!Number.isFinite(t)) return false;
-                clock.time = t + deltaSec;
-                return true;
-            } catch (_) {
-                return false;
-            }
-        }
-
-        function advanceLiveToeWave(wave, thread) {
-            if (!wave) return false;
-            let ok = false;
-            wave.MGd = true;
-            if (nudgeToeBattleClock(wave, 1 / 30)) ok = true;
-            const clock = wave.mc?.pd || wave.mc?.nd;
-            if (clock && !(Number(clock.time) > 0)) {
-                try {
-                    clock.time = 1e-4;
-                    ok = true;
-                } catch (_) { /* ignore */ }
-            }
-            if (typeof wave.Ub === 'function') {
-                try {
-                    wave.Ub(1 / 60);
-                    ok = true;
-                } catch (_) { /* ignore */ }
-            }
-            if (thread && typeof thread.UPk === 'function') {
-                try {
-                    thread.UPk();
-                    ok = true;
-                } catch (_) { /* ignore */ }
-            }
-            return ok;
-        }
-
-        function driveLiveToeBattleForward(thread, attempt, state = {}) {
-            thread = primaryToeBattleThread(thread || window.__ahToeLiveThread);
-            if (!thread || attempt > 600) return;
-            if (window.AH_TOE_LIVE_BATTLE) window.__ahToeLiveThread = thread;
-            let readiness = toeThreadReadiness(thread);
-            if (readiness < 6) {
-                const bulk = tickAllLiveBattleWorlds();
-                nudgeAllLiveBattleWaves(true);
-                const swap = primaryToeBattleThread(thread);
-                if (swap && swap !== thread) {
-                    thread = swap;
-                    rememberToeRunnableThread(thread);
-                }
-                readiness = toeThreadReadiness(thread);
-                if (attempt % 20 === 0) {
-                    const waves = nudgeAllLiveBattleWaves(true);
-                    console.log(`[${EXTENSION_NAME}] ToE pulsing battle sim`, {
-                        attempt,
-                        readiness,
-                        controllers: bulk,
-                        waves,
-                        rs: window.__ahToeLiveReseedSession?.rs?.length || 0,
-                    });
-                }
-                if (readiness < 6 && bulk.ticked === 0 && attempt > 120) {
-                    setTimeout(() => driveLiveToeBattleForward(thread, attempt + 1, state), 200);
-                    return;
-                }
-                if (readiness < 6 && bulk.ticked === 0) {
-                    setTimeout(() => driveLiveToeBattleForward(thread, attempt + 1, state), 100);
-                    return;
-                }
-            }
-            const session = window.__ahToeLiveReseedSession;
-            const waitReseed = shouldHoldToeEndForReseedPace();
-            const submitAuto = !!(window.__ahToeLiveSubmitAuto || window.__ahToeRealtimeAutoOnly);
-            const seedFast = !!window.__ahToeSeedSubmitFast;
-            const noFastSkip = waitReseed;
-            if (thread.__ahToeFinished && noFastSkip) {
-                thread.__ahToeFinished = false;
-            }
-            if (thread.__ahToeFinished && !noFastSkip) return;
-            try {
-                if (attempt === 0) {
-                    enableLiveToeBattleAuto(thread, { quiet: false });
-                } else {
-                    thread.MGd = true;
-                    const waveOnly = findLiveToeBattleWave(thread);
-                    if (waveOnly) waveOnly.MGd = true;
-                }
-                const tick = tickLiveToeBattleSim(thread, { noFastSkip });
-                const wave = tick.wave;
-                if (noFastSkip) {
-                    const battleUiReady = toeBattleUiReadyForAuto(thread);
-                    if (battleUiReady && (attempt === 0 || attempt % 20 === 0)) {
-                        enableLiveToeBattleAuto(thread, { quiet: attempt !== 0 });
-                    }
-                    if (attempt % 15 === 0) {
-                        const n = session?.rs?.length || 0;
-                        console.log(
-                            `[${EXTENSION_NAME}] ToE waiting reseed — live sim (no fast-skip), battleSeed_next: ${n}`,
-                            {
-                                attempt,
-                                seedFast,
-                                wave: !!wave,
-                                wd: !!tick.wd,
-                                tick: tick.acted,
-                                ready: toeThreadReadiness(thread),
-                            },
-                        );
-                    }
-                } else if (wave) {
-                    const clock = wave.mc?.pd || wave.mc?.nd;
-                    if (Number(clock?.time) > 0 && !state.forwarded) {
-                        state.forwarded = true;
-                        console.log(`[${EXTENSION_NAME}] ToE battle fast-forward (attempt ${attempt})`);
-                    }
-                } else if (attempt >= 6) {
-                    tickLiveToeBattleSim(thread, { noFastSkip: false });
-                }
-            } catch (error) {
-                if (!state.warned) {
-                    state.warned = true;
-                    console.warn(`[${EXTENSION_NAME}] ToE auto submit failed:`, error);
-                }
-            }
-            const tickMs = seedFast && noFastSkip ? 80 : (noFastSkip ? 400 : 250);
-            setTimeout(() => driveLiveToeBattleForward(thread, attempt + 1, state), tickMs);
-        }
-
-        function beginLiveToeBattleDrive(thread, arg, skipKey) {
-            if (!window.AH_TOE_LIVE_BATTLE || !thread) return;
-            if (thread.__ahToeDriveActive) return;
-            thread.__ahToeDriveActive = true;
-            window.__ahToeLiveThread = thread;
-            resetLiveToeThread(thread);
-            thread.__ahToeDriveActive = true;
-            thread.MGd = true;
-            const state = {};
-            setTimeout(() => driveLiveToeBattleForward(thread, 0, state), 50);
-        }
-
-        function forceLiveToeEndAfterTimeout() {
-            try {
-                const sequence = window.__ahToeLiveSequence;
-                const thread = findActiveToeBattleThread();
-                if (!window.AH_TOE_LIVE_BATTLE || !sequence || !thread || typeof sequence.Fkn !== 'function') {
-                    return;
-                }
-                console.warn(`[${EXTENSION_NAME}] ToE submit timed out — forcing end send`);
-                thread.__ahToeFinished = true;
-                if (window.AH_TOE_LIVE_BATTLE) window.AH_TOE_END_SUBMIT_PENDING = true;
-                sequence.Fkn(thread);
-            } catch (error) {
-                console.warn(`[${EXTENSION_NAME}] ToE forced end failed:`, error);
-            }
-        }
-
-        function unwrapToeStartFn(fn) {
-            let cur = fn;
-            const seen = new Set();
-            while (cur && typeof cur === 'function' && !seen.has(cur)) {
-                seen.add(cur);
-                const next = cur.__ahToeOrigStart || cur.__ahToeOriginal;
-                if (!next || next === cur) break;
-                cur = next;
-            }
-            return cur;
-        }
-
-        function installToeThreadDrive(proto) {
-            if (!proto || proto.__ahToeDriveVer === TOE_DRIVE_VER) return;
-            const attach = (key) => {
-                if (typeof proto[key] !== 'function') return false;
-                const store = proto.__ahToeOrigStart || (proto.__ahToeOrigStart = {});
-                if (!store[key]) store[key] = unwrapToeStartFn(proto[key]);
-                const original = store[key];
-                proto[key] = function ahToeLiveStart() {
-                    window.__ahToeLiveThread = this;
-                    // Do not set gCb/fCb — that skips battle view/world init and leaves wd unset (no battleSeed_next).
-                    const result = original.apply(this, arguments);
-                    beginLiveToeBattleDrive(this, null, null);
-                    return result;
-                };
-                proto[key].__ahToeOrigStart = original;
-                return true;
-            };
-            let attached = attach('wQ') || attach('vQ') || attach('Dm');
-            if (!attached) {
-                for (const key of Object.getOwnPropertyNames(proto)) {
-                    if (key.startsWith('ahToe') || key === 'constructor') continue;
-                    const fn = proto[key];
-                    if (typeof fn !== 'function' || fn.length !== 1) continue;
-                    const src = Function.prototype.toString.call(fn);
-                    if ((src.includes('gCb') || src.includes('fCb') || src.includes('Battle')) && attach(key)) {
-                        attached = true;
-                        console.log(`[${EXTENSION_NAME}] ToE thread drive hooked on ${key}`);
-                        break;
-                    }
-                }
-            }
-            if (!attached) {
-                console.warn(`[${EXTENSION_NAME}] ToE thread drive hooks missing — scheduleKick will tick the battle thread`);
-            }
-            proto.__ahToeDriveVer = TOE_DRIVE_VER;
-            proto.__ahToeAutoSubmit = true;
-        }
-
-        function installToeAutoSubmit() {
-            installToeLiveSendBypass();
-            installToeLiveReseedWatch();
-            installToeSafeSkip();
-            installToeFknBridge();
-            installToeSequenceLink();
-            installToeEndResponseWatch();
-            const Thread = findClass('game.battle.controller.thread.TitanArenaBattleThread');
-            const proto = Thread?.prototype;
-            installToeThreadDrive(proto);
-            if (proto && !proto.__ahToeFinishMark && typeof proto.xBj === 'function') {
-                const originalXBj = proto.xBj;
-                proto.xBj = function ahToeXBj() {
-                    this.__ahToeFinished = true;
-                    const result = originalXBj.apply(this, arguments);
-                    // Elc keeps one callback. If that callback is not the submit,
-                    // the fight ends and titanArenaEndBattle is never sent.
-                    if (window.AH_TOE_LIVE_BATTLE && !this.__ahToeFknCalled) {
-                        if (shouldHoldToeEndForReseedPace()) {
-                            console.log(`[${EXTENSION_NAME}] ToE UI finished — pacing for server reseed before submit`);
-                            this.__ahToeFinished = false;
-                            return result;
-                        }
-                        enableLiveToeBattleAuto(this, { quiet: true });
-                        submitLiveToeEndBattle(this);
-                    }
-                    return result;
-                };
-                proto.__ahToeFinishMark = true;
-            } else if (proto && !proto.__ahToeFinishMark) {
-                const Battle = findClass('game.battle.controller.thread.Battle');
-                const finishHook = findPrototypeMethodWithKey(Battle?.prototype, (_k, fn) => {
-                    if (fn.length !== 0) return false;
-                    const src = Function.prototype.toString.call(fn);
-                    return src.includes('this.RF=!0') && src.includes('controller.stop');
-                });
-                if (finishHook) {
-                    const { key, fn: originalFinish, proto: battleProto } = finishHook;
-                    battleProto[key] = function ahToeBattleFinishMark() {
-                        const result = originalFinish.apply(this, arguments);
-                        if (window.AH_TOE_LIVE_BATTLE) {
-                            const thread = this.ly || this.thread || null;
-                            if (thread && typeof thread === 'object') {
-                                thread.__ahToeFinished = true;
-                            }
-                        }
-                        return result;
-                    };
-                    proto.__ahToeFinishMark = true;
-                }
-            }
-
-            const RoundEnd = findClass('game.mechanics.titan_arena.mediator.TitanArenaRoundEndPopupMediator');
-            const roundProto = RoundEnd?.prototype;
-            if (roundProto && !roundProto.__ahToeAutoSkip && typeof roundProto.createPopup === 'function') {
-                const originalCreate = roundProto.createPopup;
-                roundProto.createPopup = function ahToeAutoRound() {
-                    let popup;
-                    try {
-                        popup = originalCreate.apply(this, arguments);
-                    } catch (error) {
-                        console.warn(`[${EXTENSION_NAME}] ToE round createPopup failed:`, error);
-                        return null;
-                    }
-                    const mediator = this;
-                    setTimeout(() => {
-                        try {
-                            if (typeof mediator.$me === 'function') mediator.$me();
-                        } catch (error) {
-                            console.warn(`[${EXTENSION_NAME}] ToE round skip failed:`, error);
-                        }
-                    }, 0);
-                    return popup;
-                };
-                roundProto.__ahToeAutoSkip = true;
-            }
-        }
-
-        function startGameTitanArenaBattle(titans) {
-            const mediator = findOpenTitanGatherMediator();
-            if (!mediator) throw new Error('Open the ToE attack popup first');
-            const player = resolveToeGatherPlayer(mediator);
-            const enemy = resolveToeGatherEnemy(mediator);
-            const team = resolveToeGatherAttackTeam(mediator);
-            const arena = resolveToeGatherArena(mediator, player);
-            if (!enemy || !team || !arena || !player) {
-                const missing = [
-                    !player && 'player',
-                    !enemy && 'enemy',
-                    !team && 'attackTeam',
-                    !arena && 'arena',
-                ].filter(Boolean).join(', ');
-                throw new Error(`ToE battle starter is not available on the open popup (missing ${missing})`);
-            }
-            const applied = ensureToeGatherTeamTitans(team, player, titans, { allowGatherLineupFallback: false });
-            if (applied.some((id, index) => id !== Number(titans[index]))) {
-                throw new Error(`Selected combo was not applied (${applied.join(', ')})`);
-            }
-            const Sequence = findClass('game.mechanics.titan_arena.model.TitanArenaBattleSequence');
-            const ctorName = Sequence?.name;
-            const startBattle = findPrototypeMethod(arena, (_key, fn) => {
-                const src = Function.prototype.toString.call(fn);
-                return ctorName
-                    ? src.includes(`new ${ctorName}(`) && src.includes('.start()')
-                    : src.includes('.start()') && src.includes('this.player');
-            });
-            if (typeof startBattle !== 'function') throw new Error('ToE battle sequence was not found');
-            return startBattle.call(arena, enemy, team);
+            return fromGather;
         }
 
         function gameModelInstance() {
@@ -12839,46 +10597,6 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 }
             }
             return null;
-        }
-
-        function findToeCommandList(model) {
-            const wanted = 'game.mechanics.titan_arena.model.command.TitanArenaCommandList';
-            for (const value of Object.values(model?.Ka || {})) {
-                if (value?.__class__?.j === wanted) return value;
-            }
-            return null;
-        }
-
-        function commandWhenDone(command, timeoutMs, label) {
-            return new Promise((resolve, reject) => {
-                if (!command || typeof command.cc !== 'function') {
-                    reject(new Error(`${label} did not return a command`));
-                    return;
-                }
-                const timer = setTimeout(() => reject(new Error(`${label} timed out`)), timeoutMs);
-                try {
-                    command.cc(() => {
-                        clearTimeout(timer);
-                        resolve(command);
-                    });
-                } catch (error) {
-                    clearTimeout(timer);
-                    reject(error);
-                }
-            });
-        }
-
-        async function refreshToeRivals() {
-            const model = gameModelInstance();
-            const list = findToeCommandList(model);
-            const GetStatus = findClass('game.mechanics.titan_arena.model.command.CommandTitanArenaGetStatus');
-            if (!list || !GetStatus?.name) throw new Error('ToE status command is not available');
-            const refresh = findPrototypeMethod(list, (_key, fn) => (
-                fn.length === 0 && Function.prototype.toString.call(fn).includes(`new ${GetStatus.name}`)
-            ));
-            if (typeof refresh !== 'function') throw new Error('ToE status refresh was not found');
-            await commandWhenDone(refresh.call(list), 30000, 'ToE status');
-            return findPlayerTitanArena(model);
         }
 
         function findToeRival(arena, rivalId) {
@@ -12926,160 +10644,25 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             if (!loaded?.arena || !loaded.player) throw new Error('ToE board is not loaded');
             const fromBoard = findToeRival(loaded.arena, rivalId);
             if (fromBoard) return { ...loaded, enemy: fromBoard.enemy, raw: fromBoard.raw };
-            // Computer rivals stay off the in-memory board until the ToE popup rebuilds it.
             const payload = rivalPayloadFromStatus(await loadToeStatus(), rivalId);
             if (!payload) throw new Error(`ToE rival ${rivalId} is not on the board`);
             return { ...loaded, enemy: enemyFromStatusPayload(payload), raw: payload };
         }
 
-        /** API seed-submit: status refresh + rival from board or getStatus (no attack popup). */
-        async function resolveToeRivalForSeedSubmit(rivalId) {
-            const wanted = String(rivalId);
-            let model = gameModelInstance();
-            let loaded = findPlayerTitanArena(model);
-            if (!loaded?.player || !loaded.arena) {
-                console.log(`[${EXTENSION_NAME}] ToE seed-submit — titanArenaGetStatus to load arena model`);
-                try {
-                    await refreshToeRivals();
-                } catch (err) {
-                    console.warn(`[${EXTENSION_NAME}] ToE status refresh failed:`, err);
-                }
-                model = gameModelInstance();
-                loaded = findPlayerTitanArena(model);
+        function teamUnitIds(team) {
+            const units = callSemantic(team, 'get_units');
+            const list = Array.isArray(units)
+                ? units
+                : (Array.isArray(team?.yC) ? team.yC : (Array.isArray(team?.tC) ? team.tC : []));
+            const ids = [];
+            for (const unit of list) {
+                if (unit == null) continue;
+                const n = typeof unit === 'number' || typeof unit === 'string'
+                    ? Number(unit)
+                    : Number(typeof unit?.G === 'function' ? unit.G() : (unit.id ?? unit._id));
+                if (n >= TITAN_ID_MIN && !ids.includes(n)) ids.push(n);
             }
-            if (!loaded?.player || !loaded.arena) {
-                throw new Error(
-                    'ToE client data missing — open Titan Arena on the map once (attack popup not required), then retry',
-                );
-            }
-            const fromBoard = findToeRival(loaded.arena, wanted);
-            if (fromBoard) {
-                return { player: loaded.player, arena: loaded.arena, enemy: fromBoard.enemy, raw: fromBoard.raw };
-            }
-            const payload = rivalPayloadFromStatus(await loadToeStatus(), wanted);
-            if (!payload) {
-                throw new Error(`ToE rival ${wanted} is not in the current tier — refresh Titan Arena`);
-            }
-            return {
-                player: loaded.player,
-                arena: loaded.arena,
-                enemy: enemyFromStatusPayload(payload),
-                raw: payload,
-            };
-        }
-
-        async function runToeClientFightFromGather(mediator, titans, rivalId, liveOpts = {}) {
-            let player = resolveToeGatherPlayer(mediator);
-            let enemy = resolveToeGatherEnemy(mediator);
-            let arena = resolveToeGatherArena(mediator, player);
-            let team = resolveToeGatherAttackTeam(mediator);
-            const missing = [];
-            if (!player) missing.push('player');
-            if (!enemy) missing.push('enemy');
-            if (!arena) missing.push('arena');
-            if (!team) missing.push('team');
-            if (missing.length) {
-                const found = await resolveToeRivalForSeedSubmit(rivalId);
-                if (!player && found.player) player = found.player;
-                if (!arena && found.arena) arena = found.arena;
-                if (!enemy && found.enemy) enemy = found.enemy;
-                if (!team) {
-                    team = resolveToeGatherAttackTeam(mediator);
-                }
-                if (!team) {
-                    team = resolveToeAttackTeamFromArenaModel(arena, player);
-                }
-                if (!team) {
-                    const Team = findClass('game.data.storage.battle.BattleTeam');
-                    if (typeof Team !== 'function') {
-                        throw new Error('ToE gather popup is incomplete and BattleTeam class was not found');
-                    }
-                    team = new Team();
-                    console.warn(
-                        `[${EXTENSION_NAME}] ToE using synthetic BattleTeam — place titans in gather slots if auto stalls`,
-                    );
-                } else {
-                    console.log(`[${EXTENSION_NAME}] ToE gather team resolved after model fill-in`);
-                }
-                if (missing.length) {
-                    console.warn(
-                        `[${EXTENSION_NAME}] ToE gather popup partial — filled from arena model (missing: ${missing.join(', ')})`,
-                    );
-                }
-            }
-            if (!enemy || !team || !arena || !player) {
-                throw new Error(
-                    `ToE gather context incomplete (${missing.join(', ') || 'unknown'}) — open Titan Arena and this rival’s attack screen`,
-                );
-            }
-            if (mediator && !toeGatherMatchesRival(mediator, rivalId)) {
-                const fromEnemy = toeRivalIdFromEnemy(enemy);
-                if (fromEnemy !== String(rivalId)) {
-                    throw new Error('ToE gather popup rival does not match the selected target');
-                }
-            }
-            let applied;
-            if (team && battleTeamSlotsAreRuntimeSafe(team) && toeTeamTitanIds(team).length === 5) {
-                applied = toeTeamTitanIds(team);
-                if (!toeTeamIdsMatch(titans.map(Number), applied, false)) {
-                    console.warn(
-                        `[${EXTENSION_NAME}] ToE using picker team (${applied.join(', ')}) — Counter combo (${titans.join(', ')})`,
-                    );
-                }
-            } else {
-                applied = ensureToeGatherTeamTitans(team, player, titans, { allowGatherLineupFallback: true });
-                if (!battleTeamSlotsAreRuntimeSafe(team)) {
-                    throw new Error(
-                        'ToE team slots are invalid — set all 5 titans in the attack team picker, then Attack here',
-                    );
-                }
-            }
-            console.log(`[${EXTENSION_NAME}] ToE client fight via gather Fight (game team wiring)`, {
-                rivalId: String(rivalId),
-                titans: applied,
-            });
-            const outcome = await runToeSequence(arena, null, null, null, {
-                ...liveOpts,
-                gatherStart: () => startToeBattleFromGatherMediator(mediator, arena),
-            });
-            const lineup = formatTitanLineup(applied, (id) => resolveTitanName(id, cheats, lib));
-            return {
-                ...outcome,
-                rivalId: String(rivalId),
-                titans: applied,
-                lineup,
-            };
-        }
-
-        async function runToeClientFightFromResolved(found, titans, rivalId, liveOpts = {}) {
-            const Team = findClass('game.data.storage.battle.BattleTeam');
-            if (typeof Team !== 'function') throw new Error('Battle team class was not found');
-            let team = new Team();
-            const mediator = findOpenTitanGatherMediator();
-            const gatherTeam = mediator ? resolveToeGatherAttackTeam(mediator) : null;
-            if (gatherTeam) team = gatherTeam;
-            const applied = ensureToeGatherTeamTitans(team, found.player, titans, { allowGatherLineupFallback: true });
-            if (!battleTeamSlotsAreRuntimeSafe(team)) {
-                throw new Error(
-                    'ToE team slots are invalid — set all 5 titans in the attack team picker, then retry',
-                );
-            }
-            const Sequence = findClass('game.mechanics.titan_arena.model.TitanArenaBattleSequence');
-            const startBattle = findPrototypeMethod(found.arena, (_key, fn) => {
-                const src = Function.prototype.toString.call(fn);
-                return Sequence?.name
-                    ? src.includes(`new ${Sequence.name}(`) && src.includes('.start()')
-                    : src.includes('.start()') && src.includes('this.player');
-            });
-            if (typeof startBattle !== 'function') throw new Error('ToE battle sequence was not found');
-            const outcome = await runToeSequence(found.arena, startBattle, found.enemy, team, liveOpts);
-            const lineup = formatTitanLineup(applied, (id) => resolveTitanName(id, cheats, lib));
-            return {
-                ...outcome,
-                rivalId: String(rivalId),
-                titans: applied,
-                lineup,
-            };
+            return ids.slice(0, 5);
         }
 
         function defenseTitansFromEnemy(enemy, raw) {
@@ -13090,270 +10673,6 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 .map(Number)
                 .filter((id) => id >= TITAN_ID_MIN)
                 .slice(0, 5);
-        }
-
-        function readToeBattleOutcome(command) {
-            let submitted = null;
-            try {
-                const battleResult = callSemantic(command, 'get_battleResult')
-                    ?? (typeof command?.Bk === 'function' ? command.Bk() : null);
-                if (battleResult && typeof battleResult.ag === 'function') {
-                    submitted = battleResult.ag();
-                } else if (battleResult && typeof battleResult === 'object') {
-                    submitted = battleResult;
-                }
-                if (!submitted && typeof command?.yk === 'function') {
-                    submitted = { win: !!command.yk() };
-                }
-            } catch (error) {
-                console.warn(`[${EXTENSION_NAME}] ToE result read failed:`, error);
-            }
-            const ok = typeof command?.YI === 'function'
-                ? !!command.YI()
-                : (typeof command?.OI === 'function' ? !!command.OI() : false);
-            const attackScoreEarned = typeof command?.Qwb === 'function'
-                ? command.Qwb()
-                : (typeof command?.Rwb === 'function'
-                    ? command.Rwb()
-                    : (typeof command?.hwb === 'function' ? command.hwb() : null));
-            const attackScore = typeof command?.WKe === 'function'
-                ? command.WKe()
-                : (typeof command?.kKe === 'function' ? command.kKe() : null);
-            return {
-                ok,
-                win: submitted && typeof submitted.win === 'boolean' ? submitted.win : null,
-                stars: submitted?.stars ?? null,
-                attackScoreEarned,
-                attackScore,
-            };
-        }
-
-        function runToeSequence(arena, startBattle, enemy, team, liveOpts = {}) {
-            const Sequence = findClass('game.mechanics.titan_arena.model.TitanArenaBattleSequence');
-            const finishHandler = resolveToeFinishHandler(Sequence);
-            const canWatchEndResponse = !!window.HWHFuncs?.Events?.on;
-            if (!finishHandler && !canWatchEndResponse) {
-                return Promise.reject(new Error('ToE battle finish handler was not found'));
-            }
-            const seedFast = !!liveOpts.seedSubmitFast;
-            if (seedFast) window.__ahToeSeedSubmitFast = true;
-            window.__ahToeNotifyLiveReseed = () => {
-                const s = window.__ahToeLiveReseedSession;
-                if (s) onToeLiveReseedCaptured(s);
-            };
-            installToeLiveSendBypass();
-            installToeEndResponseWatch();
-            if (window.__ahToeLiveSequence && typeof window.__ahToeLiveSequence === 'object') {
-                window.__ahToeLiveSequence.__ahToeCibRan = false;
-            }
-            window.AH_TOE_END_SUBMIT_PENDING = false;
-            window.__ahToeLivePaceUntil = 0;
-            window.__ahToeSubmitAutoFinishStarted = false;
-            window.__ahToeLiveSubmitAuto = true;
-            window.__ahToeBattleAutoHotkeyUsed = false;
-            window.__ahToeBattleAutoLogShown = false;
-            window.__ahToeBattleAutoWarnShown = false;
-            window.__ahToeLiveThread = null;
-            window.__ahToeRunnableThread = null;
-            resetToeLiveReseedSession();
-            if (liveOpts.battleData?.effects?.ultReseed) {
-                window.__ahToeLiveReseedSession.ultReseed = true;
-            }
-            window.AH_TOE_LIVE_BATTLE = (Number(window.AH_TOE_LIVE_BATTLE) || 0) + 1;
-            let timeoutPhase = 0;
-            let timeoutExtensions = 0;
-            const MAX_TIMEOUT_EXTENSIONS = 18;
-            let seedSubmitNudge = null;
-            let unwatchXhr = () => {};
-            let uninstallSeedCapture = () => {};
-            uninstallSeedCapture = installBattleSeedCapture(window.__ahToeLiveReseedSession);
-            const releaseLive = () => {
-                if (seedSubmitNudge != null) {
-                    clearInterval(seedSubmitNudge);
-                    seedSubmitNudge = null;
-                }
-                try { uninstallSeedCapture(); } catch (_) { /* ignore */ }
-                window.__ahToeSeedSubmitFast = false;
-                window.__ahToeNotifyLiveReseed = null;
-                window.__ahToeRunnableThread = null;
-                const next = (Number(window.AH_TOE_LIVE_BATTLE) || 1) - 1;
-                window.AH_TOE_LIVE_BATTLE = next > 0 ? next : 0;
-                setTimeout(() => {
-                    window.AH_TOE_END_SUBMIT_PENDING = false;
-                }, 30000);
-            };
-            return new Promise((resolve, reject) => {
-                let settled = false;
-                let timer = null;
-                let responseOutcome = null;
-                let commandOutcomePending = null;
-                const finish = (fn, value) => {
-                    if (settled) return;
-                    settled = true;
-                    clearTimeout(timer);
-                    toeEndSentHook = null;
-                    toeEndResponseHook = null;
-                    window.__ahToeEndSentHook = null;
-                    if (finishHandler?.proto && finishHandler.key) {
-                        finishHandler.proto[finishHandler.key] = finishHandler.fn;
-                    }
-                    try { unwatchXhr(); } catch (_) { /* ignore */ }
-                    if (fn === resolve) {
-                        releaseLive();
-                    } else {
-                        setTimeout(releaseLive, 25000);
-                    }
-                    fn(value);
-                };
-                const settleSuccess = (commandOutcome, rpcOutcome) => {
-                    const merged = mergeToeOutcomes(commandOutcome, rpcOutcome);
-                    console.log(`[${EXTENSION_NAME}] ToE end accepted`, merged);
-                    finish(resolve, merged);
-                };
-                const tFirst = seedFast ? 60000 : 90000;
-                const tSecond = seedFast ? 45000 : 45000;
-                const arm = (ms) => {
-                    clearTimeout(timer);
-                    timer = setTimeout(() => {
-                        const session = window.__ahToeLiveReseedSession;
-                        const thread = primaryToeBattleThread(window.__ahToeLiveThread);
-                        if (isToeBattleLoadingForToe()) {
-                            console.log(`[${EXTENSION_NAME}] ToE timeout paused — battle preloader`);
-                            arm(5000);
-                            return;
-                        }
-                        const ultReseed = !!session?.ultReseed;
-                        const reseedReady = toeLiveReseedReady(session);
-                        if (ultReseed && !reseedReady && toeUltReseedFightStillActive(thread)
-                            && timeoutExtensions < MAX_TIMEOUT_EXTENSIONS) {
-                            timeoutExtensions += 1;
-                            console.log(
-                                `[${EXTENSION_NAME}] ToE timeout extended — battleSeed_next (${timeoutExtensions}/${MAX_TIMEOUT_EXTENSIONS})`,
-                                { rs: session.rs?.length || 0, readiness: thread ? toeThreadReadiness(thread) : 0 },
-                            );
-                            arm(15000);
-                            return;
-                        }
-                        if (toeLiveReseedReady(session) && !thread?.__ahToeFknCalled) {
-                            console.warn(`[${EXTENSION_NAME}] ToE timer — reseed ok, forcing submit (rs=${session.rs.length})`);
-                            submitLiveToeEndBattle(thread);
-                        }
-                        forceLiveToeEndAfterTimeout();
-                        if (timeoutPhase < 1) {
-                            timeoutPhase = 1;
-                            arm(tSecond);
-                            return;
-                        }
-                        const detail = session
-                            ? `rs=${session.rs?.length ?? 0}, sawReseed=${!!session.sawReseed}, fkn=${!!thread?.__ahToeFknCalled}`
-                            : 'no-session';
-                        finish(reject, new Error(`ToE battle did not submit (${detail})`));
-                    }, ms);
-                };
-                arm(tFirst);
-                if (seedFast) {
-                    seedSubmitNudge = setInterval(() => {
-                        if (!window.AH_TOE_LIVE_BATTLE) return;
-                        const session = window.__ahToeLiveReseedSession;
-                        const thread = primaryToeBattleThread(window.__ahToeLiveThread);
-                        if (!toeLiveReseedReady(session) || thread?.__ahToeFknCalled) return;
-                        submitLiveToeEndBattle(thread);
-                    }, 400);
-                }
-                toeEndSentHook = () => {
-                    window.AH_TOE_END_SUBMIT_PENDING = true;
-                    arm(30000);
-                };
-                window.__ahToeEndSentHook = toeEndSentHook;
-                toeEndResponseHook = (outcome, error) => {
-                    if (error) {
-                        const message = error.description || error.name || 'ToE battle was rejected';
-                        finish(reject, new Error(message));
-                        return;
-                    }
-                    responseOutcome = outcome;
-                    if (commandOutcomePending) {
-                        const pending = commandOutcomePending;
-                        commandOutcomePending = null;
-                        settleSuccess(pending, outcome);
-                    } else if (!finishHandler?.key) {
-                        settleSuccess(null, outcome);
-                    }
-                };
-                unwatchXhr = installToeEndXhrWatch((outcome, error) => {
-                    if (error) {
-                        finish(reject, new Error(error.description || error.name || 'ToE battle was rejected'));
-                        return;
-                    }
-                    if (outcome?.attackScore != null || outcome?.attackScoreEarned != null) {
-                        settleSuccess(null, outcome);
-                    }
-                });
-                if (finishHandler?.proto && finishHandler.key) {
-                    const { proto, key, fn: originalFinish } = finishHandler;
-                    proto[key] = function ahToeFinishHook(command) {
-                        this.__ahToeCibRan = true;
-                        try {
-                            return originalFinish.apply(this, arguments);
-                        } finally {
-                            const commandOutcome = readToeBattleOutcome(command);
-                            if (responseOutcome) {
-                                settleSuccess(commandOutcome, responseOutcome);
-                            } else {
-                                commandOutcomePending = commandOutcome;
-                            }
-                        }
-                    };
-                }
-                try {
-                    let started = null;
-                    if (typeof liveOpts.gatherStart === 'function') {
-                        started = liveOpts.gatherStart();
-                        if (started === false || started == null) {
-                            finish(reject, new Error(
-                                'ToE battle did not start — tap Fight on the team picker (5 titans), leave it open, then Attack here',
-                            ));
-                            return;
-                        }
-                    } else if (typeof startBattle === 'function') {
-                        started = startBattle.call(arena, enemy, team);
-                    } else {
-                        finish(reject, new Error('ToE battle start handler was not provided'));
-                        return;
-                    }
-                    if (started && typeof started === 'object' && typeof started.cc === 'function') {
-                        started.cc((command) => {
-                            const err = typeof command?.C7a === 'function' ? command.C7a() : null;
-                            if (err) finish(reject, new Error(`ToE battle did not start (${err})`));
-                        });
-                    }
-                    scheduleKickLiveToeDrive();
-                    void waitForToeBattleRunnable(90000).then((runnable) => {
-                        if (runnable.ok && runnable.thread) {
-                            console.log(
-                                `[${EXTENSION_NAME}] ToE battle sim ready (${runnable.reason})`,
-                                {
-                                    readiness: runnable.readiness,
-                                    controllers: runnable.controllers,
-                                    screen: runnable.screen,
-                                },
-                            );
-                            window.__ahToeLiveThread = runnable.thread;
-                            rememberToeRunnableThread(runnable.thread);
-                            beginLiveToeBattleDrive(runnable.thread, null, null);
-                            if (toeBattleUiReadyForAuto(runnable.thread)) {
-                                enableLiveToeBattleAuto(runnable.thread, { quiet: false });
-                            }
-                            return;
-                        }
-                        if (!isToeBattleLoadingForToe()) {
-                            console.warn(`[${EXTENSION_NAME}] ToE battle sim wait ended`, runnable);
-                        }
-                    });
-                } catch (error) {
-                    finish(reject, error);
-                }
-            });
         }
 
         function parseToeRpcResponse(response, ident) {
@@ -13390,181 +10709,67 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             return Number.isFinite(score) ? score : null;
         }
 
-        function toeSleep(ms) {
-            return new Promise((resolve) => setTimeout(resolve, ms));
+        function resolveToeBattleConfigKey(battleData) {
+            const hint = battleData?.effects?.battleConfig ?? battleData?.type ?? 'titan_arena';
+            return getTitanBattleType(hint);
         }
 
-        function toeCallIsStartBattle(call) {
-            return call?.name === 'titanArenaStartBattle';
-        }
-
-        /** After API startBattle, skip duplicate start RPCs while the client fight runs battleSeed_next. */
-        async function withPrefetchedToeStartResponse(startResponse, fn) {
-            const prevSend = window.Send;
-            const prevSendRequest = window.SendRequest;
-            const cached = structuredClone(startResponse);
-            if (typeof prevSend === 'function') {
-                window.Send = async function ahPrefetchedToeStartSend(json, pr) {
-                    try {
-                        const body = typeof json === 'string' ? JSON.parse(json) : json;
-                        if (Array.isArray(body?.calls) && body.calls.some(toeCallIsStartBattle)) {
-                            console.log(`[${EXTENSION_NAME}] ToE seed-submit — cached startBattle (no second API start)`);
-                            return cached;
-                        }
-                    } catch (_) { /* ignore */ }
-                    return prevSend.call(this, json, pr);
-                };
-            }
-            if (typeof prevSendRequest === 'function') {
-                window.SendRequest = function ahPrefetchedToeStartRequest(json, callback, pr, isJson) {
-                    let intercepted = false;
-                    try {
-                        const body = typeof json === 'string' ? JSON.parse(json) : json;
-                        intercepted = Array.isArray(body?.calls) && body.calls.some(toeCallIsStartBattle);
-                    } catch (_) { /* ignore */ }
-                    if (intercepted) {
-                        console.log(`[${EXTENSION_NAME}] ToE seed-submit — cached startBattle (SendRequest)`);
-                        const text = JSON.stringify(cached);
-                        return callback(text, pr);
-                    }
-                    return prevSendRequest.call(this, json, callback, pr, isJson);
-                };
-            }
-            try {
-                return await fn();
-            } finally {
-                if (typeof prevSend === 'function') window.Send = prevSend;
-                if (typeof prevSendRequest === 'function') window.SendRequest = prevSendRequest;
-            }
-        }
-
-        /**
-         * Default ToE attack: titanArenaStartBattle → client issues battleSeed_next → titanArenaEndBattle.
-         * No salvage / HWH BattleCalc — ult-reseed uses the in-client battle thread only for seed RPCs.
-         */
-        async function attackTitanArenaSeedSubmit(options = {}, modeLabel = 'api') {
-            const titans = (options.titans || []).map(Number).filter((id) => id >= TITAN_ID_MIN);
-            if (titans.length !== 5) throw new Error('ToE attack needs 5 titans');
-            if (options.rivalId == null || options.rivalId === '') throw new Error('ToE rival is missing');
-            const rivalId = String(options.rivalId);
-            const rivalArg = Number.isFinite(Number(rivalId)) ? Number(rivalId) : rivalId;
-
-            installToeAutoSubmit();
-
-            // Live client fight is opt-in only (broken gather wiring for many builds). Default is RPC like GW/CoW.
-            if (options.clientLiveStart === true && modeLabel === 'api') {
-                console.log(
-                    `[${EXTENSION_NAME}] ToE ${modeLabel}: client startBattle RPC → battleSeed_next → end`,
-                    { rivalId, note: 'single server start via game command (no cached prefetch)' },
-                );
-                await waitForPriorLiveToe();
-                const found = await resolveToeRivalForSeedSubmit(rivalId);
-                const gatherMediator = findOpenTitanGatherMediator();
-                const useGather = toeUseGatherClientFight(gatherMediator, rivalId);
-                console.log(`[${EXTENSION_NAME}] ToE ${modeLabel} fight path`, {
-                    rivalId,
-                    useGather: !!useGather,
-                    attackTeamGather: isToeAttackTeamGatherMediator(gatherMediator),
-                    gatherRivalMatch: toeGatherMatchesRival(gatherMediator, rivalId),
-                });
-                const liveOpts = { seedSubmitFast: true, battleData: null };
-                const liveOutcome = useGather
-                    ? await runToeClientFightFromGather(gatherMediator, titans, rivalId, liveOpts)
-                    : await runToeClientFightFromResolved(found, titans, rivalId, liveOpts);
-                return {
-                    ...liveOutcome,
-                    submitted: liveOutcome?.ok !== false,
-                    mode: modeLabel,
-                };
-            }
-
-            const startResponse = await Send({
-                calls: [{
-                    name: 'titanArenaStartBattle',
-                    args: { rivalId: rivalArg, titans },
-                    ident: 'body',
-                }],
-            });
-            const battleData = parseToeRpcResponse(startResponse, 'body')?.battle;
-            if (!battleData) throw new Error('ToE startBattle did not return battle data');
-
-            console.log(`[${EXTENSION_NAME}] ToE ${modeLabel}: no ultReseed — start → calc → end`);
-            installToeEndResponseWatch();
-            const calc = await calcTitanArenaBattle(battleData);
-            if (!calc?.result || !Array.isArray(calc?.progress)) {
-                throw new Error('ToE could not build end progress');
-            }
-            const progress = calc.progress.slice();
-            if (progress[0]) {
-                progress[0] = shapeToeProgressWave(progress[0], battleData, null);
-            }
-            const endArgs = {
-                result: calc.result,
-                progress,
-                rivalId: String(battleData.typeId ?? rivalId),
-            };
-            window.AH_TOE_END_SUBMIT_PENDING = true;
-            let endBody;
-            try {
-                const endResponse = await Send({
-                    calls: [{
-                        name: 'titanArenaEndBattle',
-                        args: endArgs,
-                        ident: 'body',
-                    }],
-                });
-                endBody = parseToeRpcResponse(endResponse, 'body');
-            } finally {
-                setTimeout(() => { window.AH_TOE_END_SUBMIT_PENDING = false; }, 15000);
-            }
-            const attackScore = readToeAttackScoreFromResp(endBody, rivalId);
-            const lineup = formatTitanLineup(titans, (id) => resolveTitanName(id, cheats, lib));
-            return {
-                ok: true,
-                win: attackScore != null ? attackScore >= 250 : calc.result?.win === true,
-                stars: calc.result?.stars ?? null,
-                attackScore,
-                attackScoreEarned: endBody?.attackScoreEarned ?? null,
-                rivalId,
-                titans,
-                lineup,
-                submitted: true,
-                mode: modeLabel,
-            };
-        }
-
-        /**
-         * Headless live-reseed Auto-mode BattleInstantPlay:
-         * Uses the game's own BattleReseedSession + BattleReseedRandom + BattleEngine.advanceToEnd()
-         * to call battleSeed_next on every ult at full CPU speed and return { progress, result } with rs + proof.
-         */
-        async function calcTitanArenaWithLiveReseed(battleData, battleConfig) {
+        let _toeHaxeClasses = null;
+        function getToeHaxeClasses() {
+            if (_toeHaxeClasses) return _toeHaxeClasses;
             const haxe = window.$haxe;
             if (!haxe || typeof haxe !== 'object') {
                 throw new Error('window.$haxe unavailable for live ultReseed');
             }
-            const findClass = (fullName) => Object.values(haxe).find(
-                (v) => typeof v === 'function' && v.j === fullName
-            );
-            const BattleInstantPlay = findClass('game.battle.controller.instant.BattleInstantPlay');
-            const BattlePresets = findClass('game.battle.controller.thread.BattlePresets');
-            const BattleConfigStorage = findClass('game.data.storage.battle.BattleConfigStorage');
-            const DataStorage = findClass('game.data.storage.DataStorage');
-            const BattleReseedSession = findClass('game.battle.controller.reseed.BattleReseedSession');
-            const BattleReseedRandom = findClass('game.battle.controller.reseed.BattleReseedRandom');
-            const MultiBattleResult = findClass('game.battle.controller.MultiBattleResult');
-            if (!BattleInstantPlay || !BattlePresets || !BattleConfigStorage || !DataStorage || !BattleReseedSession || !BattleReseedRandom) {
+            const wanted = {
+                BattleInstantPlay: 'game.battle.controller.instant.BattleInstantPlay',
+                BattlePresets: 'game.battle.controller.thread.BattlePresets',
+                BattleConfigStorage: 'game.data.storage.battle.BattleConfigStorage',
+                DataStorage: 'game.data.storage.DataStorage',
+                BattleReseedSession: 'game.battle.controller.reseed.BattleReseedSession',
+                BattleReseedRandom: 'game.battle.controller.reseed.BattleReseedRandom',
+                MultiBattleResult: 'game.battle.controller.MultiBattleResult',
+            };
+            const found = {};
+            const reverse = new Map(Object.entries(wanted).map(([k, v]) => [v, k]));
+            for (const v of Object.values(haxe)) {
+                if (typeof v === 'function' && reverse.has(v.j)) {
+                    found[reverse.get(v.j)] = v;
+                }
+            }
+            if (!found.BattleInstantPlay || !found.BattlePresets || !found.BattleConfigStorage
+                || !found.DataStorage || !found.BattleReseedSession || !found.BattleReseedRandom) {
                 throw new Error('Required $haxe battle/reseed classes not found');
             }
+            _toeHaxeClasses = found;
+            return _toeHaxeClasses;
+        }
 
-            const findPropGetter = (cls, name) => {
-                const props = cls?.prototype?.__properties__;
-                if (!props) return null;
-                const entry = Object.entries(props).find(([, v]) => v === name);
-                return entry ? entry[0] : null;
-            };
+        function findHaxePropGetter(cls, name) {
+            const props = cls?.prototype?.__properties__;
+            if (!props) return null;
+            const entry = Object.entries(props).find(([, v]) => v === name);
+            return entry ? entry[0] : null;
+        }
+
+        /**
+         * Headless live-reseed Auto-mode BattleInstantPlay:
+         * Uses the game's BattleReseedSession + BattleReseedRandom + BattleEngine.advanceToEnd()
+         * to call battleSeed_next on every ult at full CPU speed and return { progress, result } with rs + proof.
+         */
+        async function calcTitanArenaWithLiveReseed(battleData, battleConfig) {
+            const {
+                BattleInstantPlay,
+                BattlePresets,
+                BattleConfigStorage,
+                DataStorage,
+                BattleReseedSession,
+                BattleReseedRandom,
+                MultiBattleResult,
+            } = getToeHaxeClasses();
+
             const cfgStorage = Object.values(DataStorage).find((v) => v instanceof BattleConfigStorage);
-            const cfgGetter = findPropGetter(BattleConfigStorage, battleConfig);
+            const cfgGetter = findHaxePropGetter(BattleConfigStorage, battleConfig);
             if (!cfgStorage || !cfgGetter || typeof cfgStorage[cfgGetter] !== 'function') {
                 throw new Error(`BattleConfigStorage getter not found: ${battleConfig}`);
             }
@@ -13577,100 +10782,112 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             instant.Sxa = { fvh: () => reseedRandom };
 
             let pendingReseed = null;
-            reseedRandom.ffc.add((ultHeroId, ultTime) => {
+            const onReseed = (ultHeroId, ultTime) => {
                 pendingReseed = { ultHeroId, ultTime };
-            });
+            };
+            reseedRandom.ffc.add(onReseed);
 
             const rs = [];
             let proof = null;
+            const MAX_RESEEDS = 50;
 
-            // Wait for battle assets (same as BattleInstantPlay.pIk -> e1h)
-            await new Promise((resolve, reject) => {
-                const timer = setTimeout(() => reject(new Error('ToE asset preload timed out')), 60000);
-                instant.e1h = () => {
-                    clearTimeout(timer);
-                    resolve();
-                };
-                instant.start();
-            });
-
-            const engine = instant.xyj(instant.Yy, 0);
-            engine.cEa.add((x) => instant.cEa(x));
-            engine.fSa.add(() => instant.fSa());
-            engine.R2b = true;
-
-            let safety = 0;
-            while (engine.pd.time < engine.Vi.K_b && !engine.data.Y9b() && safety < 50) {
-                safety += 1;
-                engine.advanceToEnd();
-                if (!engine.random.dF()) {
-                    if (!pendingReseed) {
-                        throw new Error('BattleReseedRandom paused without pending ult reseed event');
-                    }
-                    const { ultHeroId, ultTime } = pendingReseed;
-                    pendingReseed = null;
-                    const hist = reseedSession.history;
-                    const args = {
-                        params: battleData.effects.ultReseed,
-                        reseedIndex: hist.count,
-                        waveIndex: hist.Hga,
-                        ultTime,
-                        ultHeroId,
-                        prevHistoryHash: hist.zXk.fob(),
-                        historyHash: hist.hash.fob(),
+            try {
+                // Wait for battle assets (same as BattleInstantPlay.pIk -> e1h)
+                await new Promise((resolve, reject) => {
+                    const timer = setTimeout(() => reject(new Error('ToE asset preload timed out')), 60000);
+                    instant.e1h = () => {
+                        clearTimeout(timer);
+                        resolve();
                     };
-                    const seedResp = await Send({
-                        calls: [{
-                            name: 'battleSeed_next',
-                            args,
-                            ident: 'body',
-                        }],
-                    });
-                    const seedErr = seedResp?.error || seedResp?.results?.[0]?.error || null;
-                    if (seedErr) {
-                        throw new Error(`battleSeed_next RPC error: ${seedErr.name || JSON.stringify(seedErr)}`);
+                    instant.start();
+                });
+
+                const engine = instant.xyj(instant.Yy, 0);
+                engine.cEa.add((x) => instant.cEa(x));
+                engine.fSa.add(() => instant.fSa());
+                engine.R2b = true;
+
+                let steps = 0;
+                while (engine.pd.time < engine.Vi.K_b && !engine.data.Y9b()) {
+                    if (steps >= MAX_RESEEDS) {
+                        throw new Error(`ToE live reseed exceeded ${MAX_RESEEDS} steps without finishing`);
                     }
-                    const seedBody = parseToeRpcResponse(seedResp, 'body');
-                    if (!seedBody || seedBody.seed == null) {
-                        throw new Error(`battleSeed_next returned no seed: ${JSON.stringify(seedBody)}`);
+                    steps += 1;
+                    engine.advanceToEnd();
+                    if (!engine.random.dF()) {
+                        if (!pendingReseed) {
+                            throw new Error('BattleReseedRandom paused without pending ult reseed event');
+                        }
+                        const { ultHeroId, ultTime } = pendingReseed;
+                        pendingReseed = null;
+                        const hist = reseedSession.history;
+                        const args = {
+                            params: battleData.effects.ultReseed,
+                            reseedIndex: hist.count,
+                            waveIndex: hist.Hga,
+                            ultTime,
+                            ultHeroId,
+                            prevHistoryHash: hist.zXk.fob(),
+                            historyHash: hist.hash.fob(),
+                        };
+                        const seedResp = await Send({
+                            calls: [{
+                                name: 'battleSeed_next',
+                                args,
+                                ident: 'body',
+                            }],
+                        });
+                        const seedErr = seedResp?.error || seedResp?.results?.[0]?.error || null;
+                        if (seedErr) {
+                            throw new Error(`battleSeed_next RPC error: ${seedErr.name || JSON.stringify(seedErr)}`);
+                        }
+                        const seedBody = parseToeRpcResponse(seedResp, 'body');
+                        if (seedBody?.error) {
+                            throw new Error(`battleSeed_next server error: ${seedBody.error}`);
+                        }
+                        if (!seedBody || seedBody.seed == null) {
+                            throw new Error(`battleSeed_next returned no seed: ${JSON.stringify(seedBody)}`);
+                        }
+                        const nextSeed = Number(seedBody.seed);
+                        rs.push(nextSeed);
+                        if (seedBody.issueProof) {
+                            proof = structuredClone(seedBody.issueProof);
+                            if (proof.rejectedCount == null) proof.rejectedCount = 0;
+                        }
+                        console.log(`[${EXTENSION_NAME}] ToE live reseed #${rs.length}: hero=${ultHeroId} t=${ultTime} -> seed=${nextSeed}`);
+                        reseedRandom.JQf(nextSeed);
                     }
-                    const nextSeed = Number(seedBody.seed);
-                    rs.push(nextSeed);
-                    if (seedBody.issueProof) {
-                        proof = structuredClone(seedBody.issueProof);
-                        if (proof.rejectedCount == null) proof.rejectedCount = 0;
-                    }
-                    console.log(`[${EXTENSION_NAME}] ToE live reseed #${rs.length}: hero=${ultHeroId} t=${ultTime} -> seed=${nextSeed}`);
-                    reseedRandom.JQf(nextSeed);
                 }
-            }
 
-            engine.TJb();
-            instant.fPf();
-            const mbr = instant.cg();
-            const mbrClass = mbr?.__class__ || MultiBattleResult;
-            const getProgressFn = mbrClass ? findPropGetter(mbrClass, 'get_progress') : null;
-            const getResultFn = mbrClass ? findPropGetter(mbrClass, 'get_result') : null;
-            const progress = (getProgressFn && typeof mbr[getProgressFn] === 'function')
-                ? mbr[getProgressFn]()
-                : null;
-            const result = (getResultFn && typeof mbr[getResultFn] === 'function')
-                ? mbr[getResultFn]()
-                : null;
-            try { instant.dispose(); } catch (_) { /* ignore */ }
+                engine.TJb();
+                instant.fPf();
+                const mbr = instant.cg();
+                const mbrClass = mbr?.__class__ || MultiBattleResult;
+                const getProgressFn = mbrClass ? findHaxePropGetter(mbrClass, 'get_progress') : null;
+                const getResultFn = mbrClass ? findHaxePropGetter(mbrClass, 'get_result') : null;
+                const progress = (getProgressFn && typeof mbr[getProgressFn] === 'function')
+                    ? mbr[getProgressFn]()
+                    : null;
+                const result = (getResultFn && typeof mbr[getResultFn] === 'function')
+                    ? mbr[getResultFn]()
+                    : null;
 
-            if (!Array.isArray(progress) || !result) {
-                throw new Error('Live reseed BattleInstantPlay did not return progress/result');
+                if (!Array.isArray(progress) || !result) {
+                    throw new Error('Live reseed BattleInstantPlay did not return progress/result');
+                }
+                if (progress[0]) {
+                    progress[0].rs = rs;
+                    if (proof) progress[0].proof = proof;
+                }
+                return { progress, result, battleData };
+            } finally {
+                try { reseedRandom.ffc?.remove?.(onReseed); } catch (_) { /* ignore */ }
+                try { instant.dispose(); } catch (_) { /* ignore */ }
             }
-            if (progress[0]) {
-                progress[0].rs = rs;
-                if (proof) progress[0].proof = proof;
-            }
-            return { progress, result, battleData };
         }
 
         /**
-         * Simple auto-mode RPC ToE (exact HWH v2.480 + GW/CoW pattern, plus native live ultReseed):
+         * Headless Auto-mode RPC ToE (same shape as GW/CoW, with native live ultReseed):
          * titanArenaStartBattle → BattleInstantPlay (+ battleSeed_next when ultReseed) → verbatim titanArenaEndBattle.
          */
         async function attackTitanArenaRpc(options = {}, rpcOpts = {}) {
@@ -13679,11 +10896,8 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             if (options.rivalId == null || options.rivalId === '') throw new Error('ToE rival is missing');
             const rivalId = String(options.rivalId);
             const rivalArg = Number.isFinite(Number(rivalId)) ? Number(rivalId) : rivalId;
-            const delayMs = Math.max(0, Number(rpcOpts.delayMs) || 0);
-            const modeLabel = rpcOpts.modeLabel || 'auto';
+            const modeLabel = rpcOpts.modeLabel || 'api';
 
-            installToeLiveSendBypass();
-            installToeEndResponseWatch();
             const startResponse = await Send({
                 calls: [{
                     name: 'titanArenaStartBattle',
@@ -13693,10 +10907,6 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             });
             const battleData = parseToeRpcResponse(startResponse, 'body')?.battle;
             if (!battleData) throw new Error('ToE startBattle did not return battle data');
-
-            if (delayMs > 0) {
-                await toeSleep(delayMs);
-            }
 
             const battleForCalc = structuredClone(battleData);
             const battleConfig = resolveToeBattleConfigKey(battleForCalc);
@@ -13734,36 +10944,29 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 rs: calc.progress[0]?.rs,
                 input: calc.progress[0]?.attackers?.input,
             });
-            const endArgs = {
-                progress: calc.progress,
-                result: calc.result,
-                rivalId: battleData.typeId ?? rivalId,
-            };
-            window.AH_TOE_END_SUBMIT_PENDING = true;
-            let endBody;
-            try {
-                const endResponse = await Send({
-                    calls: [{
-                        name: 'titanArenaEndBattle',
-                        args: endArgs,
-                        ident: 'body',
-                    }],
-                });
-                const rpcError = endResponse?.error || endResponse?.results?.[0]?.error || null;
-                if (rpcError) {
-                    console.warn(`[${EXTENSION_NAME}] ToE ${modeLabel}: titanArenaEndBattle RPC error`, rpcError);
-                    throw new Error(`titanArenaEndBattle failed: ${rpcError.name || JSON.stringify(rpcError)}`);
-                }
-                endBody = parseToeRpcResponse(endResponse, 'body');
-                if (endBody?.error) {
-                    console.warn(`[${EXTENSION_NAME}] ToE ${modeLabel}: titanArenaEndBattle server error`, endBody);
-                    throw new Error(
-                        `titanArenaEndBattle rejected: ${endBody.error}`
-                        + (endBody.serverVersion != null ? ` (serverVersion ${endBody.serverVersion}, sent v=${calc.progress[0]?.v})` : '')
-                    );
-                }
-            } finally {
-                setTimeout(() => { window.AH_TOE_END_SUBMIT_PENDING = false; }, 15000);
+            const endResponse = await Send({
+                calls: [{
+                    name: 'titanArenaEndBattle',
+                    args: {
+                        progress: calc.progress,
+                        result: calc.result,
+                        rivalId: battleData.typeId ?? rivalId,
+                    },
+                    ident: 'body',
+                }],
+            });
+            const rpcError = endResponse?.error || endResponse?.results?.[0]?.error || null;
+            if (rpcError) {
+                console.warn(`[${EXTENSION_NAME}] ToE ${modeLabel}: titanArenaEndBattle RPC error`, rpcError);
+                throw new Error(`titanArenaEndBattle failed: ${rpcError.name || JSON.stringify(rpcError)}`);
+            }
+            const endBody = parseToeRpcResponse(endResponse, 'body');
+            if (endBody?.error) {
+                console.warn(`[${EXTENSION_NAME}] ToE ${modeLabel}: titanArenaEndBattle server error`, endBody);
+                throw new Error(
+                    `titanArenaEndBattle rejected: ${endBody.error}`
+                    + (endBody.serverVersion != null ? ` (serverVersion ${endBody.serverVersion}, sent v=${calc.progress[0]?.v})` : '')
+                );
             }
             const attackScore = readToeAttackScoreFromResp(endBody, rivalId);
             const attackScoreEarned = endBody?.attackScoreEarned ?? null;
@@ -13785,88 +10988,12 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             return outcome;
         }
 
-        /**
-         * Default ToE attack (Counter Suggest + Auto Daily): same shape as GW/CoW — Send RPC only, no gather popup.
-         * titanArenaStartBattle → BattleCalc / ult-reseed salvage → titanArenaEndBattle
-         */
-        async function attackTitanArenaApiOnly(options = {}) {
-            const delayMs = Number(options.reseedDelayMs) > 0 ? Number(options.reseedDelayMs) : 1000;
-            console.log(`[${EXTENSION_NAME}] ToE API v${EXTENSION_VERSION} — RPC start → BattleCalc → end`, {
+        async function attackTitanArena(options = {}) {
+            console.log(`[${EXTENSION_NAME}] ToE API v${EXTENSION_VERSION} — RPC start → live-reseed BattleInstantPlay → end`, {
                 rivalId: options.rivalId,
                 titans: options.titans,
-                delayMs,
             });
-            return attackTitanArenaRpc(options, { delayMs, modeLabel: 'api' });
-        }
-
-        async function attackTitanArenaStaged(options = {}) {
-            const delayMs = Number(options.reseedDelayMs) > 0 ? Number(options.reseedDelayMs) : 1000;
-            return attackTitanArenaRpc(options, { delayMs, modeLabel: 'staged' });
-        }
-
-        /** Immediate calc after start (no delay). */
-        async function attackTitanArenaCalc(options = {}) {
-            return attackTitanArenaRpc(options, { delayMs: 0, modeLabel: 'calc' });
-        }
-
-        async function attackTitanArenaRealtimeAuto(options = {}) {
-            console.log(
-                `[${EXTENSION_NAME}] ToE submit-auto — live fight, attackers.input auto, wait for battleSeed_next then end`,
-                { rivalId: options.rivalId, titans: options.titans },
-            );
-            installToeAutoSubmit();
-            window.__ahToeRealtimeAutoOnly = true;
-            window.__ahToeLiveSubmitAuto = true;
-            try {
-                return await attackTitanArenaLive(options);
-            } finally {
-                window.__ahToeRealtimeAutoOnly = false;
-            }
-        }
-
-        async function attackTitanArena(options = {}) {
-            if (options.live === true || options.mode === 'live') return attackTitanArenaLive(options);
-            if (options.realtimeAuto === true || options.mode === 'realtime') {
-                return attackTitanArenaRealtimeAuto(options);
-            }
-            if (options.fastSkip === true || options.mode === 'fast') {
-                return attackTitanArenaLive(options);
-            }
-            if (options.calc === true || options.mode === 'calc') return attackTitanArenaCalc(options);
-            if (options.staged === true || options.mode === 'staged') return attackTitanArenaStaged(options);
-            if (options.rpc === true || options.mode === 'rpc') {
-                return attackTitanArenaRpc(options, { modeLabel: 'rpc' });
-            }
-            if (options.api === true || options.mode === 'api') {
-                return attackTitanArenaApiOnly(options);
-            }
-            // Default: RPC API (Auto Daily / Counter Suggest). In-client fight only when mode=live|fast|realtime.
-            return attackTitanArenaApiOnly(options);
-        }
-
-        async function attackTitanArenaLive(options = {}) {
-            const titans = (options.titans || []).map(Number).filter((id) => id >= TITAN_ID_MIN);
-            if (titans.length !== 5) throw new Error('ToE attack needs 5 titans');
-            if (options.rivalId == null || options.rivalId === '') throw new Error('ToE rival is missing');
-            installToeAutoSubmit();
-            const runAttack = async () => {
-            await waitForPriorLiveToe();
-            const found = await resolveToeRival(options.rivalId);
-            const outcome = await runToeClientFightFromResolved(found, titans, options.rivalId, {
-                seedSubmitFast: !!options.seedSubmitFast,
-                battleData: options.battleData || null,
-            });
-            console.log(`[${EXTENSION_NAME}] ToE live attack finished`, {
-                rivalId: String(options.rivalId),
-                titans: outcome.titans,
-                lineup: outcome.lineup,
-                ...outcome,
-            });
-            return outcome;
-            };
-            const resultPromise = toeLiveAttackTail.then(runAttack);
-            toeLiveAttackTail = resultPromise.catch(() => {});
-            return resultPromise;
+            return attackTitanArenaRpc(options, { modeLabel: options.mode || 'api' });
         }
 
         function pickMaxSuggestTitanLine(payload, minMaxWinRate) {
@@ -14564,43 +11691,6 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     };
                 }
 
-                const shouldSimAfterAttack = !usedPriorSimLab || win === false;
-                if (shouldSimAfterAttack) {
-                    const reason = !usedPriorSimLab
-                        ? 'after first attack'
-                        : 'after loss';
-                    const resultLabel = win === true ? 'Victory' : win === false ? 'Defeat' : 'Attack sent';
-                    panelState.attacking = false;
-                    panelState.message = `${resultLabel} — starting SimLab ${reason}…`;
-                    panelState.status = 'simming';
-                    panelState.visible = true;
-                    panelController?.render();
-                    HWHFuncs.setProgress?.(
-                        `${EXTENSION_NAME}: ${resultLabel}, running SimLab…`,
-                        true
-                    );
-
-                    const simMatch = {
-                        myHeroIds: heroes,
-                        myPet: pet,
-                        myHeroNames: match?.myHeroNames || priorSimLab?.heroNames,
-                    };
-                    await onSimLabClick(simMatch, source, {
-                        forceWhileBusy: true,
-                        reason,
-                        defenceOverride: {
-                            favor: defenceFromFight.favor,
-                            banner: defenceFromFight.banner || enemy.banner || 1,
-                            bannerStones: defenceFromFight.bannerStones,
-                            pet: defenceFromFight.pet || enemy.pet,
-                            name: enemy.name,
-                            place: enemy.place,
-                            power: enemy.power,
-                        },
-                    });
-                    return;
-                }
-
                 const msg = win === true ? 'Victory' : win === false ? 'Defeat' : 'Attack sent';
                 panelState.message = usedPriorSimLab
                     ? `${msg} (SimLab loadout)`
@@ -15080,19 +12170,6 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             }
             delete window.__ahCounterSuggestTeardown;
         };
-
-        function scheduleToeHookWarmup() {
-            let attempts = 0;
-            const tick = () => {
-                installToeAutoSubmit();
-                const Thread = findClass('game.battle.controller.thread.TitanArenaBattleThread');
-                if (Thread?.prototype?.__ahToeDriveVer === TOE_DRIVE_VER || attempts >= 120) return;
-                attempts += 1;
-                setTimeout(tick, 500);
-            };
-            tick();
-        }
-        scheduleToeHookWarmup();
 
         console.log(`${EXTENSION_NAME}: polling for ${POPUP_CLASS}, ${CD_ATTACK_POPUP_CLASS}, and ${CD_MAP_POPUP_CLASS} (observe getEnemyTeams); AHSimLab API ready`);
         return {

@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.125
+// @version      3.5.127
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -17,7 +17,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.125";
+    const EXTENSION_VERSION = "3.5.127";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -773,7 +773,9 @@
         return { result, progress, rivalId };
     }
 
+    let _cachedBattleConfigGetters = null;
     function getBattleConfigStorageGetters() {
+        if (_cachedBattleConfigGetters) return _cachedBattleConfigGetters;
         try {
             const root = window.$haxe;
             if (!root || typeof root !== 'object') return null;
@@ -782,7 +784,8 @@
             );
             const props = cls?.prototype?.__properties__;
             if (!props || typeof props !== 'object') return null;
-            return new Set(Object.values(props));
+            _cachedBattleConfigGetters = new Set(Object.values(props));
+            return _cachedBattleConfigGetters;
         } catch {
             return null;
         }
@@ -881,301 +884,6 @@
         const calcFn = resolveBattleCalcFn(window.BattleCalc || window.cheats?.BattleCalc);
         return runToeBattleCalc(calcFn, battleData, options);
     };
-
-    /** Wire battleSeed_next XHR/Send capture during Counter Suggest / API live ToE fights. */
-    window.HWHInstallToeReseedCaptureForFight = () => {
-        const session = createBattleSeedCaptureSession();
-        return installBattleSeedCapture(session);
-    };
-
-    function resetToeReseedSession(session) {
-        if (!session) return;
-        session.rs.length = 0;
-        session.lastProof = null;
-        session.sawReseed = false;
-    }
-
-    let ToeUltReseedSalvageClass = null;
-
-    /** Built-in ToE ult-reseed salvage (HWH BestOrWinFixBattle + battleSeed capture). No AutoFix extension. */
-    function getToeUltReseedSalvageClass() {
-        const BestOrWinFixBattle = window.HWHClasses?.BestOrWinFixBattle;
-        if (typeof BestOrWinFixBattle !== 'function') {
-            return null;
-        }
-        if (ToeUltReseedSalvageClass) {
-            return ToeUltReseedSalvageClass;
-        }
-
-        class ToeUltReseedSalvage extends BestOrWinFixBattle {
-            _bestSubmittable = null;
-
-            constructor(battle) {
-                super(battle, true);
-                prepareToeBattleForCalc(this.battle);
-                this._reseedSession = null;
-                this._uninstallReseedCapture = null;
-                this.isGetTimer = false;
-                this.indexTimer = 0;
-                this.offSet = 1;
-            }
-
-            getToeDamageScore(result) {
-                const battleData = result.battleData || this.battle;
-                const wave = result.progress?.[0];
-                if (!wave?.defenders) {
-                    return result.result?.win ? 100 : 0;
-                }
-                const def0 = battleData?.defenders?.[0];
-                const beforeHeroes = def0?.heroes && typeof def0.heroes === 'object' && !Array.isArray(def0.heroes)
-                    ? def0.heroes
-                    : (def0 && typeof def0 === 'object' ? def0 : {});
-                const afterHeroes = wave.defenders.heroes;
-                if (!afterHeroes || typeof afterHeroes !== 'object' || !Object.keys(beforeHeroes).length) {
-                    return result.result?.win ? 100 : 0;
-                }
-                let beforeSum = 0;
-                let afterSum = 0;
-                for (const id of Object.keys(beforeHeroes)) {
-                    const before = beforeHeroes[id];
-                    let beforeFactor = 1;
-                    const state = before?.state;
-                    if (state && state.hp > 0) {
-                        const hp = state.hp / (before.hp || 1);
-                        const energy = state.energy / 1e3;
-                        beforeFactor = hp + energy * 0.05;
-                    }
-                    beforeSum += beforeFactor;
-                    const after = afterHeroes[id];
-                    let afterFactor = 0;
-                    if (after && after.hp > 0) {
-                        const hp = after.hp / (before.hp || 1);
-                        const energy = after.energy / 1e3;
-                        afterFactor = hp + energy * 0.05;
-                    }
-                    afterSum += afterFactor;
-                }
-                if (!beforeSum) return result.result?.win ? 100 : 0;
-                return 100 - Math.floor((afterSum / beforeSum) * 1e4) / 100;
-            }
-
-            maybeRecordSubmittable(score, progress) {
-                if (!hasUltReseed(this.battle) || !progress) return;
-                if (!canSubmitSalvageProgress(this.battle, progress)) return;
-                const value = this.lastBattleResult?.win ? Math.max(score, 100) : score;
-                if (!this._bestSubmittable || value > this._bestSubmittable.value) {
-                    const shaped = shapeToeLiveProgressWave(progress[0], this.battle, this._reseedSession);
-                    this._bestSubmittable = {
-                        count: this.count,
-                        timer: this.lastTimer,
-                        value,
-                        result: structuredClone(this.lastBattleResult),
-                        progress: [shaped, ...progress.slice(1).map((w) => structuredClone(w))],
-                    };
-                }
-            }
-
-            async runToeBattleCalc() {
-                resetToeReseedSession(this._reseedSession);
-                prepareToeBattleForCalc(this.battle);
-                const timeoutMs = 120000;
-                let raw = await runToeGameCalc(this.battle, timeoutMs);
-                if (!raw?.result || !raw?.progress) {
-                    const battleCalcFn = resolveBattleCalcFn(window.BattleCalc || window.cheats?.BattleCalc);
-                    const battleType = resolveValidToeBattleConfig(this.battle);
-                    raw = await runBattleCalc(battleCalcFn, structuredClone(this.battle), battleType, timeoutMs);
-                }
-                return attachUltReseedToProgress(this.battle, raw, this._reseedSession, { requireReseedProof: false });
-            }
-
-            async start(endTime = Date.now() + 6e4, maxCount = 100) {
-                this.endTime = endTime;
-                this.maxCount = Math.max(1, Number(maxCount) || 50);
-                this.init();
-                this._reseedSession = createBattleSeedCaptureSession();
-                this._uninstallReseedCapture = installBattleSeedCapture(this._reseedSession);
-                console.log('[ToE] built-in ult-reseed salvage (BestOrWinFixBattle + battleSeed_next capture)');
-                return await new Promise((resolve) => {
-                    this.resolve = resolve;
-                    this.count = 0;
-                    this.loop();
-                });
-            }
-
-            async loop() {
-                const start = Date.now();
-                if (this.isEndLoop()) {
-                    this.endFix();
-                    return;
-                }
-                this.count++;
-                try {
-                    this.lastResult = await this.runToeBattleCalc();
-                } catch (e) {
-                    console.warn('[ToE] salvage calc failed', e?.message || e);
-                    this.updateProgressTimer(this.indexTimer++);
-                    this.timeout(this.loop.bind(this), 0);
-                    return;
-                }
-                const { progress, result } = this.lastResult;
-                this.lastBattleResult = result;
-                this.lastBattleProgress = progress;
-                this.setAvgTime(start);
-                this.checkResult();
-                this.showResult();
-                if (this.isEndLoop()) {
-                    this.endFix();
-                    return;
-                }
-                this.updateProgressTimer();
-                this.timeout(this.loop.bind(this), 0);
-            }
-
-            checkResult() {
-                if (this.lastBattleResult?.win) {
-                    const progress = structuredClone(this.lastBattleProgress);
-                    this.bestResult = {
-                        count: this.count,
-                        timer: this.lastTimer,
-                        value: Math.max(this.lastBattleResult.stars ?? 100, this.bestResult?.value ?? -Infinity),
-                        result: structuredClone(this.lastBattleResult),
-                        progress,
-                        battleTimer: this.lastResult?.battleTimer,
-                    };
-                    this.maybeRecordSubmittable(this.bestResult.value, progress);
-                    return;
-                }
-                let state;
-                try {
-                    state = this.getState(this.lastResult);
-                } catch (_) {
-                    state = this.getToeDamageScore(this.lastResult);
-                }
-                if (!Number.isFinite(state)) return;
-                if (state > (this.bestResult?.value ?? -Infinity)) {
-                    if (!(this.isNoMakeWin && this.lastBattleResult.win)) {
-                        this.bestResult = {
-                            count: this.count,
-                            timer: this.lastTimer,
-                            value: state,
-                            result: structuredClone(this.lastBattleResult),
-                            progress: structuredClone(this.lastBattleProgress),
-                            battleTimer: this.lastResult?.battleTimer,
-                        };
-                    }
-                }
-                this.maybeRecordSubmittable(state, this.lastBattleProgress);
-            }
-
-            updateProgressTimer() {
-                this.indexTimer += this.offSet;
-                this.lastTimer = this.randTimer();
-                this.battle.progress = [{
-                    attackers: { input: ['auto', 0, 0, 'auto', this.indexTimer, this.lastTimer] },
-                }];
-            }
-
-            isEndLoop() {
-                if (this.endTime < Date.now()) return true;
-                if (this.count >= this.maxCount) return true;
-                const winOk = this.bestResult?.result?.win
-                    && canSubmitSalvageProgress(this.battle, this.bestResult.progress);
-                return !!winOk;
-            }
-
-            endFix() {
-                try {
-                    if (this._bestSubmittable?.progress?.[0]) {
-                        this.bestResult = { ...this._bestSubmittable, calcAttempts: this.count };
-                    } else if (this.bestResult?.progress && canSubmitSalvageProgress(this.battle, this.bestResult.progress)) {
-                        const shaped = shapeToeLiveProgressWave(
-                            this.bestResult.progress[0],
-                            this.battle,
-                            this._reseedSession,
-                        );
-                        this.bestResult.progress = [
-                            shaped,
-                            ...this.bestResult.progress.slice(1).map((w) => structuredClone(w)),
-                        ];
-                    }
-                } catch (shapeErr) {
-                    console.warn('[ToE] salvage endFix shape failed', shapeErr);
-                }
-                try {
-                    this._uninstallReseedCapture?.();
-                } catch (_) { /* ignore */ }
-                this._uninstallReseedCapture = null;
-                console.log('[ToE] salvage done', {
-                    tries: this.count,
-                    hasSubmittable: !!this._bestSubmittable,
-                    rs: this._bestSubmittable?.progress?.[0]?.rs?.length
-                        ?? this.bestResult?.progress?.[0]?.rs?.length ?? 0,
-                    sawReseed: this._reseedSession?.sawReseed,
-                });
-                super.endFix();
-            }
-
-            showResult() {
-                const secsLeft = Math.max(0, ((this.endTime || Date.now()) - Date.now()) / 1000).toFixed(0);
-                window.HWHFuncs?.setProgress?.(`ToE salvage ${this.count}/${this.maxCount} — ${secsLeft}s left`, true);
-            }
-        }
-
-        ToeUltReseedSalvageClass = ToeUltReseedSalvage;
-        return ToeUltReseedSalvageClass;
-    }
-
-    /**
-     * Multi-try ult-reseed salvage for ToE (captures battleSeed_next during Calc loop).
-     * Does not use HWHAutoFixBattleExt.
-     */
-    async function runToeUltReseedSalvage(battleData, options = {}) {
-        if (!battleData || !hasUltReseed(battleData)) return null;
-        const SalvageClass = getToeUltReseedSalvageClass();
-        if (!SalvageClass) {
-            console.warn('[ToE] HeroWarsHelper BestOrWinFixBattle unavailable — load HeroWarsHelper first');
-            return null;
-        }
-        const {
-            maxCount = 50,
-            durationMs = 120000,
-            label = 'ToE salvage',
-        } = options;
-        const clone = structuredClone(battleData);
-        const deadline = Math.max(Date.now() + 30000, Date.now() + durationMs);
-        console.log(`[${label}] built-in ult-reseed salvage start`, { maxCount, durationMs });
-        try {
-            const bFix = new SalvageClass(clone);
-            const result = await bFix.start(deadline, maxCount);
-            const bundle = bFix._bestSubmittable
-                ?? (canSubmitSalvageProgress(battleData, result?.progress) ? result : null);
-            if (!bundle?.result || !Array.isArray(bundle.progress)) {
-                console.warn(`[${label}] salvage returned no submittable bundle`);
-                return null;
-            }
-            if (!canSubmitSalvageProgress(battleData, bundle.progress)) {
-                console.warn(`[${label}] salvage finished without rs/proof`, {
-                    tries: bundle.count,
-                    rs: bundle.progress?.[0]?.rs?.length ?? 0,
-                    proof: !!bundle.progress?.[0]?.proof,
-                });
-                return null;
-            }
-            console.log(`[${label}] salvage submittable`, {
-                win: !!bundle.result.win,
-                rs: bundle.progress[0].rs.length,
-                proof: !!bundle.progress[0].proof,
-                tries: bundle.count,
-            });
-            return { result: bundle.result, progress: bundle.progress };
-        } catch (err) {
-            console.warn(`[${label}] salvage failed:`, err);
-            return null;
-        } finally {
-            dismissBlockingUi(label);
-        }
-    }
-    window.HWHToeUltReseedSalvage = runToeUltReseedSalvage;
 
     async function getQuestData(forceRefresh = false) {
         if (cachedQuestData && !forceRefresh) {
@@ -4724,11 +4432,6 @@
                 });
 
                 await this.endArenaBattle(battleResult);
-
-                // On Arena loss, optionally start SimLab (Arena Training HwH Ext only).
-                if (!battleResult.win && this.arenaType === 'arena') {
-                    await this.maybeStartSimLabAfterLoss(opponent, attackTeam, battleResult, opponentTeamConfig);
-                }
 
                 console.log(`[DEMO] ===== Battle completed for opponent ${opponentId} =====`);
                 return battleResult;
@@ -9107,7 +8810,7 @@
                 mode: apiOnly ? 'api' : 'realtime',
             });
             const attackScore = readToeAttackScore(outcome, rivalId);
-            const win = Number.isFinite(attackScore) && attackScore >= 250;
+            const win = Number.isFinite(attackScore) ? attackScore >= 250 : outcome?.win === true;
             console.log('[ToE] attack result', {
                 rivalId: String(rivalId),
                 titans: ids,
