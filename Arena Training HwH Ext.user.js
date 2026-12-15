@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.37.2
+// @version      1.37.4
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.37.2';
+    const EXTENSION_VERSION = '1.37.4';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -7903,6 +7903,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         grid-template-columns: 1fr 1fr;
                         gap: 8px;
                     }
+                    .titan-lab-actions[hidden] {
+                        display: none !important;
+                    }
                     .titan-lab-actions .train-btn {
                         font-size: 10px;
                         padding: 8px 6px;
@@ -9722,17 +9725,33 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             };
         }
 
+        /**
+         * AoC titan and AoC hero run as separate events. Titan-only actions (Fusion/Team lab, titan Train)
+         * must resolve from the target that is actually open now. A live hero target must never fall
+         * through to a stale titan cached from the other event.
+         */
         function resolveTitanEnemyForPanel() {
-            if (isTitanConquestEnemy(panelState.enemy)) return panelState.enemy;
-            const fromGather = readEnemyFromGather()?.enemy;
-            if (isTitanConquestEnemy(fromGather)) {
-                panelState.enemy = fromGather;
-                return fromGather;
+            const gather = readEnemyFromGather();
+            if (gather?.enemy) {
+                if (isTitanConquestEnemy(gather.enemy)) {
+                    panelState.enemy = gather.enemy;
+                    return gather.enemy;
+                }
+                return null; // live hero target open — do not use cached titan
             }
-            const fromCd = readClanDominationTarget()?.enemy;
-            if (isTitanConquestEnemy(fromCd)) {
-                panelState.enemy = fromCd;
-                return fromCd;
+
+            const cdTarget = readClanDominationTarget();
+            if (cdTarget?.enemy) {
+                if (isTitanConquestEnemy(cdTarget.enemy)) {
+                    panelState.enemy = cdTarget.enemy;
+                    return cdTarget.enemy;
+                }
+                return null; // live hero target open — do not use cached titan
+            }
+
+            // No live popup in front of the user: keep the menu-pinned titan target if the panel has one.
+            if (!gather && !cdTarget?.popup && isTitanConquestEnemy(panelState.enemy)) {
+                return panelState.enemy;
             }
             return null;
         }
@@ -9740,7 +9759,13 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         async function onTitanFusionLabClick() {
             if (panelState.training || isBusy()) return;
             const enemy = resolveTitanEnemyForPanel();
-            if (!enemy) throw new Error('Not an AoC titan target');
+            if (!enemy) {
+                throw new Error(
+                    panelState.enemy?.heroes?.length === 5
+                        ? 'Fusion lab is for Titan targets only (this target is a Hero team)'
+                        : 'Not an AoC titan target'
+                );
+            }
             const attackPick = resolveTitanAttackForPanel();
             if (!attackPick) throw new Error('Select an attack team first');
             if (typeof training?.runTitanFusionLab !== 'function') {
@@ -9775,7 +9800,13 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         async function onTitanTeamLabClick() {
             if (panelState.training || isBusy()) return;
             const enemy = resolveTitanEnemyForPanel();
-            if (!enemy) throw new Error('Not an AoC titan target');
+            if (!enemy) {
+                throw new Error(
+                    panelState.enemy?.heroes?.length === 5
+                        ? 'Team lab is for Titan targets only (this target is a Hero team)'
+                        : 'Not an AoC titan target'
+                );
+            }
             if (typeof training?.runTitanTeamLab !== 'function') {
                 throw new Error('Titan team lab API missing');
             }
