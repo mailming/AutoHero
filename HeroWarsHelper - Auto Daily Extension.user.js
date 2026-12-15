@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.127
+// @version      3.5.128
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -831,8 +831,12 @@
         if (!CalcFn) return null;
         const ms = timeoutMs ?? Math.max(getBattleCalcTimeoutMs(), 120000);
         try {
+            const clone = structuredClone(battle);
+            if (!clone?.effects?.battleConfig && !clone?.type) {
+                clone.type = 'titan_arena';
+            }
             return await withTimeout(
-                Promise.resolve().then(() => CalcFn(structuredClone(battle))),
+                Promise.resolve().then(() => CalcFn(clone)),
                 ms,
                 `Calc timed out after ${ms}ms`,
             );
@@ -9082,6 +9086,7 @@
                     defenders: [rival.team],
                     seed: rival.seed,
                     typeId: n,
+                    type: 'titan_arena',
                 }));
             }
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.37.4
+// @version      1.37.7
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.37.4';
+    const EXTENSION_VERSION = '1.37.7';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -3410,6 +3410,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             },
 
             async runCounterPairWorkflow(opponentMeta, runOptions = {}, trainOptions = {}, roundNum = 1) {
+                const inLoop = runOptions.inLoop === true;
                 const opponentRaw = runOptions.opponentOverride ?? opponentMeta.raw ?? null;
                 const maxTargetWinRate = Number(trainOptions.targetWinRate ?? CONSTANTS.DEFAULT_TARGET_WIN_RATE);
                 const userTargetWinRate = Number(
@@ -3516,9 +3517,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     return pushCachedMaxAttempt(cachedMaxQueue.shift(), attemptNum, skipInfo);
                 };
 
-                while (!stopRequested && (!loopSession || loopRunning)) {
+                while (!stopRequested && (!inLoop || loopRunning)) {
                     await waitWhilePaused();
-                    if (stopRequested || (loopSession && !loopRunning)) break;
+                    if (stopRequested || (inLoop && !loopRunning)) break;
                     attempt++;
                     let counterLineup = null;
                     let maxResult = null;
@@ -3845,7 +3846,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                             } else {
                                 await this.runCounterPairWorkflow(
                                     opponentMeta,
-                                    runOptions,
+                                    { ...runOptions, inLoop: true },
                                     trainOptions,
                                     roundNum
                                 );
@@ -7999,8 +8000,8 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                             <button type="button" class="train-btn" id="trainBtn" title="Run Arena Training on this defense (demo battles)">Train</button>
                         </div>
                         <div class="titan-lab-actions" id="titanLabBox" hidden>
-                            <button type="button" class="train-btn" id="fusionLabBtn" title="Max→max: sweep fusion skills on selected attack team">Fusion lab</button>
-                            <button type="button" class="train-btn" id="teamLabBtn" title="Power→max: try each saved attack team with your preset fusions">Team lab</button>
+                            <button type="button" class="train-btn" id="fusionLabBtn" title="SimLab max→max">SimLab Max</button>
+                            <button type="button" class="train-btn" id="teamLabBtn" title="SimLab power→max">SimLab Power</button>
                         </div>
                         <p class="train-hint" id="trainHint"></p>
                         <div class="note" id="panelNote">Select · Attack · Sim / Train</div>
@@ -8077,21 +8078,37 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             });
 
             fusionLabBtn?.addEventListener('click', () => {
-                onTitanFusionLabClick().catch((error) => {
-                    console.error(`[${EXTENSION_NAME}] Titan fusion lab failed:`, error);
+                const run = isTitanConquestEnemy(panelState.enemy)
+                    ? onTitanFusionLabClick()
+                    : (async () => {
+                        const selected = panelState.selected?.match;
+                        if (!selected) throw new Error('Select a hero lineup first');
+                        await onSimLabClick(selected, 'max');
+                    })();
+                run.catch((error) => {
+                    console.error(`[${EXTENSION_NAME}] SimLab Max failed:`, error);
                     panelState.status = 'error';
                     panelState.message = error?.message || String(error);
                     panelState.training = false;
+                    panelState.simming = false;
                     render();
                 });
             });
 
             teamLabBtn?.addEventListener('click', () => {
-                onTitanTeamLabClick().catch((error) => {
-                    console.error(`[${EXTENSION_NAME}] Titan team lab failed:`, error);
+                const run = isTitanConquestEnemy(panelState.enemy)
+                    ? onTitanTeamLabClick()
+                    : (async () => {
+                        const selected = panelState.selected?.match;
+                        if (!selected) throw new Error('Select a hero lineup first');
+                        await onSimLabClick(selected, 'power');
+                    })();
+                run.catch((error) => {
+                    console.error(`[${EXTENSION_NAME}] SimLab Power failed:`, error);
                     panelState.status = 'error';
                     panelState.message = error?.message || String(error);
                     panelState.training = false;
+                    panelState.simming = false;
                     render();
                 });
             });
@@ -8739,14 +8756,24 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     ? `Max vs max first (${CONSTANTS.DEFAULT_TARGET_WIN_RATE}%+), then your power vs max (${CONSTANTS.DEFAULT_USER_TEAM_TARGET_WIN_RATE}%+). Miss the power bar and the next max lineup is tested.`
                     : 'Run Arena Training on this defense (demo battles)';
                 trainBtn.disabled = !canTrain || panelState.training || (isBusy() && !panelState.training);
-                if (titanLabBox) titanLabBox.hidden = !isTitanEnemy || !showCounterSections;
+                const labRunning = panelState.training || panelState.simming;
+                const canRunLab = isTitanEnemy
+                    ? canTrain
+                    : (canTrain && !!panelState.selected?.match);
+                if (titanLabBox) titanLabBox.hidden = !showCounterSections;
                 if (fusionLabBtn) {
-                    fusionLabBtn.disabled = !canTrain || panelState.training || (isBusy() && !panelState.training);
-                    fusionLabBtn.textContent = panelState.training ? '…' : 'Fusion lab';
+                    fusionLabBtn.disabled = !canRunLab || labRunning || (isBusy() && !labRunning);
+                    fusionLabBtn.textContent = labRunning ? '…' : 'SimLab Max';
+                    fusionLabBtn.title = isTitanEnemy
+                        ? 'Max→max: sweep fusion skills on selected titan attack team'
+                        : 'SimLab max→max: sweep pet, flag, Red+6 slots & favor on selected hero lineup';
                 }
                 if (teamLabBtn) {
-                    teamLabBtn.disabled = !canTrain || panelState.training || (isBusy() && !panelState.training);
-                    teamLabBtn.textContent = panelState.training ? '…' : 'Team lab';
+                    teamLabBtn.disabled = !canRunLab || labRunning || (isBusy() && !labRunning);
+                    teamLabBtn.textContent = labRunning ? '…' : 'SimLab Power';
+                    teamLabBtn.title = isTitanEnemy
+                        ? 'Power→max: try each saved titan attack team with your preset fusions'
+                        : 'SimLab power→max: sweep pet, flag, Red+6 slots & favor on selected hero lineup (your power)';
                 }
                 if (openTitanViewBtn) {
                     openTitanViewBtn.hidden = !isTitanEnemy || !showCounterSections;
@@ -9771,6 +9798,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             if (typeof training?.runTitanFusionLab !== 'function') {
                 throw new Error('Titan fusion lab API missing');
             }
+            training?.resetStopRequest?.();
             panelState.training = true;
             panelState.status = 'training';
             panelState.message = 'Fusion lab max→max…';
@@ -9810,6 +9838,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             if (typeof training?.runTitanTeamLab !== 'function') {
                 throw new Error('Titan team lab API missing');
             }
+            training?.resetStopRequest?.();
             panelState.training = true;
             panelState.status = 'training';
             panelState.message = 'Team lab power→max…';
@@ -10761,6 +10790,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         }
 
         let _toeHaxeClasses = null;
+        let _toeHaxeSymbols = null;
         function getToeHaxeClasses() {
             if (_toeHaxeClasses) return _toeHaxeClasses;
             const haxe = window.$haxe;
@@ -10774,6 +10804,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 DataStorage: 'game.data.storage.DataStorage',
                 BattleReseedSession: 'game.battle.controller.reseed.BattleReseedSession',
                 BattleReseedRandom: 'game.battle.controller.reseed.BattleReseedRandom',
+                ReseedRandom: 'battle.reseed.ReseedRandom',
+                ReseedHistory: 'battle.reseed.ReseedHistory',
+                BattleEngine: 'battle.BattleEngine',
                 MultiBattleResult: 'game.battle.controller.MultiBattleResult',
             };
             const found = {};
@@ -10783,9 +10816,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     found[reverse.get(v.j)] = v;
                 }
             }
-            if (!found.BattleInstantPlay || !found.BattlePresets || !found.BattleConfigStorage
-                || !found.DataStorage || !found.BattleReseedSession || !found.BattleReseedRandom) {
-                throw new Error('Required $haxe battle/reseed classes not found');
+            const missing = Object.keys(wanted).filter((k) => k !== 'MultiBattleResult' && !found[k]);
+            if (missing.length) {
+                throw new Error(`Required $haxe battle/reseed classes not found: ${missing.join(', ')}`);
             }
             _toeHaxeClasses = found;
             return _toeHaxeClasses;
@@ -10799,11 +10832,156 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
         }
 
         /**
+         * Dynamically resolve minified Haxe field/method names from live client prototypes
+         * so ToE live ultReseed survives Hero Wars client bundle rebuilds.
+         */
+        function resolveToeHaxeSymbols(classes) {
+            if (_toeHaxeSymbols) return _toeHaxeSymbols;
+            const norm = (fn) => String(fn || '').replace(/\r?\n/g, '');
+            const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const {
+                BattleInstantPlay,
+                BattleReseedRandom,
+                ReseedRandom,
+                ReseedHistory,
+                BattleEngine,
+            } = classes;
+
+            // 1. BattleInstantPlay constructor: this.<reseedSessionProp> = <cls>.create(... "ultReseed" ...)
+            const reseedSessionProp = norm(BattleInstantPlay)
+                .match(/this\.([\w$]+)=[\w$]+\.create\([^;]*ultReseed/)?.[1];
+
+            // 2. BattleInstantPlay.prototype: method calling this.<reseedSessionProp>.<createRandomMethod>(...)
+            let createEngineMethod = null;
+            let createRandomMethod = null;
+            if (reseedSessionProp) {
+                const crRe = new RegExp(`this\\.${esc(reseedSessionProp)}\\.([\\w$]+)\\(`);
+                for (const k of Object.getOwnPropertyNames(BattleInstantPlay.prototype)) {
+                    if (typeof BattleInstantPlay.prototype[k] === 'function') {
+                        const m = norm(BattleInstantPlay.prototype[k]).match(crRe);
+                        if (m) {
+                            createEngineMethod = k;
+                            createRandomMethod = m[1];
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 3. BattleInstantPlay.prototype: run method calling var a = this.<createEngineMethod>(this.<battleDataProp>, 0)
+            let runMethod = null;
+            let battleDataProp = null;
+            let onTeamEmptyProp = null;
+            let onTeamEmptyHandler = null;
+            let onTimeOverProp = null;
+            let onTimeOverHandler = null;
+            let instantFlagProp = null;
+            if (createEngineMethod) {
+                const runRe = new RegExp(`var (\\w+)=this\\.${esc(createEngineMethod)}\\(this\\.([\\w$]+),0\\)`);
+                for (const k of Object.getOwnPropertyNames(BattleInstantPlay.prototype)) {
+                    if (typeof BattleInstantPlay.prototype[k] === 'function') {
+                        const s = norm(BattleInstantPlay.prototype[k]);
+                        const m = s.match(runRe);
+                        if (m) {
+                            runMethod = k;
+                            const v = m[1];
+                            battleDataProp = m[2];
+                            const adds = [...s.matchAll(new RegExp(`\\b${esc(v)}\\.([\\w$]+)\\.add\\(\\w+\\(this,this\\.([\\w$]+)\\)\\)`, 'g'))];
+                            onTeamEmptyProp = adds[0]?.[1] || null;
+                            onTeamEmptyHandler = adds[0]?.[2] || null;
+                            onTimeOverProp = adds[1]?.[1] || null;
+                            onTimeOverHandler = adds[1]?.[2] || null;
+                            instantFlagProp = s.match(new RegExp(`\\b${esc(v)}\\.([\\w$]+)=!0\\b`))?.[1] || null;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 4. Asset preload callback & buildResult & getResult on BattleInstantPlay
+            const preloadHelper = norm(BattleInstantPlay.prototype.start).match(/this\.([\w$]+)\(\)/)?.[1] || null;
+            const onAssetsLoadedMethod = preloadHelper && typeof BattleInstantPlay.prototype[preloadHelper] === 'function'
+                ? (norm(BattleInstantPlay.prototype[preloadHelper]).match(/\w+\(this,this\.([\w$]+)\)/)?.[1] || null)
+                : null;
+            const buildResultMethod = (onAssetsLoadedMethod && runMethod && typeof BattleInstantPlay.prototype[onAssetsLoadedMethod] === 'function')
+                ? (norm(BattleInstantPlay.prototype[onAssetsLoadedMethod]).match(new RegExp(`this\\.${esc(runMethod)}\\(\\);this\\.([\\w$]+)\\(\\)`))?.[1] || null)
+                : null;
+            const getResultMethod = findHaxePropGetter(BattleInstantPlay, 'get_result');
+
+            // 5. BattleEngine.advanceToEnd (unminified alias) exposes timeline/config/duration/isFinished/isRandomReady
+            const advM = norm(BattleEngine.prototype.advanceToEnd)
+                .match(/this\.([\w$]+)\.time<this\.([\w$]+)\.([\w$]+)&&!this\.data\.([\w$]+)\(\)&&this\.random\.([\w$]+)\(\)/);
+            const timelineProp = advM?.[1] || null;
+            const configProp = advM?.[2] || null;
+            const durationProp = advM?.[3] || null;
+            const isFinishedMethod = advM?.[4] || null;
+            const isRandomReadyMethod = advM?.[5] || null;
+            const finishSeriesMethod = typeof BattleEngine.prototype.finishBattleSeries === 'function'
+                ? 'finishBattleSeries'
+                : null;
+
+            // 6. BattleReseedRandom & ReseedRandom
+            const onReseedSignalProp = norm(BattleReseedRandom).match(/this\.([\w$]+)=new /)?.[1] || null;
+            const deliverSeedMethod = Object.getOwnPropertyNames(ReseedRandom.prototype)
+                .find((k) => typeof ReseedRandom.prototype[k] === 'function'
+                    && norm(ReseedRandom.prototype[k]).includes('reseed seed delivered without reseed point')) || null;
+
+            // 7. ReseedHistory
+            const waveIndexProp = norm(ReseedHistory).match(/this\.([\w$]+)=this\.count=0/)?.[1] || null;
+            const prevHashProp = norm(ReseedHistory.prototype.advance).match(/this\.([\w$]+)=this\.hash\b/)?.[1] || null;
+            let hashToHexMethod = null;
+            for (const k of Object.getOwnPropertyNames(ReseedHistory.prototype)) {
+                if (typeof ReseedHistory.prototype[k] === 'function') {
+                    const m = norm(ReseedHistory.prototype[k]).match(/return this\.hash\.([\w$]+)\(\)/);
+                    if (m) {
+                        hashToHexMethod = m[1];
+                        break;
+                    }
+                }
+            }
+
+            const syms = {
+                reseedSessionProp,
+                createEngineMethod,
+                createRandomMethod,
+                battleDataProp,
+                onTeamEmptyProp,
+                onTeamEmptyHandler,
+                onTimeOverProp,
+                onTimeOverHandler,
+                instantFlagProp,
+                finishSeriesMethod,
+                onAssetsLoadedMethod,
+                buildResultMethod,
+                getResultMethod,
+                timelineProp,
+                configProp,
+                durationProp,
+                isFinishedMethod,
+                isRandomReadyMethod,
+                onReseedSignalProp,
+                deliverSeedMethod,
+                waveIndexProp,
+                prevHashProp,
+                hashToHexMethod,
+            };
+            const missingSyms = Object.entries(syms).filter(([, v]) => !v).map(([k]) => k);
+            if (missingSyms.length) {
+                throw new Error(`Failed to resolve live ultReseed Haxe symbols: ${missingSyms.join(', ')}`);
+            }
+            _toeHaxeSymbols = syms;
+            console.log(`[${EXTENSION_NAME}] Resolved ToE live ultReseed Haxe symbols:`, syms);
+            return _toeHaxeSymbols;
+        }
+
+        /**
          * Headless live-reseed Auto-mode BattleInstantPlay:
          * Uses the game's BattleReseedSession + BattleReseedRandom + BattleEngine.advanceToEnd()
          * to call battleSeed_next on every ult at full CPU speed and return { progress, result } with rs + proof.
          */
         async function calcTitanArenaWithLiveReseed(battleData, battleConfig) {
+            const classes = getToeHaxeClasses();
+            const sym = resolveToeHaxeSymbols(classes);
             const {
                 BattleInstantPlay,
                 BattlePresets,
@@ -10812,7 +10990,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 BattleReseedSession,
                 BattleReseedRandom,
                 MultiBattleResult,
-            } = getToeHaxeClasses();
+            } = classes;
 
             const cfgStorage = Object.values(DataStorage).find((v) => v instanceof BattleConfigStorage);
             const cfgGetter = findHaxePropGetter(BattleConfigStorage, battleConfig);
@@ -10825,42 +11003,43 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
 
             const reseedSession = BattleReseedSession.create(battleData.effects.ultReseed, ~~battleData.seed);
             const reseedRandom = new BattleReseedRandom(reseedSession, 0, battleData.seed);
-            instant.Sxa = { fvh: () => reseedRandom };
+            instant[sym.reseedSessionProp] = { [sym.createRandomMethod]: () => reseedRandom };
 
             let pendingReseed = null;
             const onReseed = (ultHeroId, ultTime) => {
                 pendingReseed = { ultHeroId, ultTime };
             };
-            reseedRandom.ffc.add(onReseed);
+            reseedRandom[sym.onReseedSignalProp].add(onReseed);
 
             const rs = [];
             let proof = null;
             const MAX_RESEEDS = 50;
 
             try {
-                // Wait for battle assets (same as BattleInstantPlay.pIk -> e1h)
+                // Wait for battle assets (BattleInstantPlay preload -> onAssetsLoadedMethod)
                 await new Promise((resolve, reject) => {
                     const timer = setTimeout(() => reject(new Error('ToE asset preload timed out')), 60000);
-                    instant.e1h = () => {
+                    instant[sym.onAssetsLoadedMethod] = () => {
                         clearTimeout(timer);
                         resolve();
                     };
                     instant.start();
                 });
 
-                const engine = instant.xyj(instant.Yy, 0);
-                engine.cEa.add((x) => instant.cEa(x));
-                engine.fSa.add(() => instant.fSa());
-                engine.R2b = true;
+                const engine = instant[sym.createEngineMethod](instant[sym.battleDataProp], 0);
+                engine[sym.onTeamEmptyProp].add((x) => instant[sym.onTeamEmptyHandler](x));
+                engine[sym.onTimeOverProp].add(() => instant[sym.onTimeOverHandler]());
+                engine[sym.instantFlagProp] = true;
 
                 let steps = 0;
-                while (engine.pd.time < engine.Vi.K_b && !engine.data.Y9b()) {
+                while (engine[sym.timelineProp].time < engine[sym.configProp][sym.durationProp]
+                    && !engine.data[sym.isFinishedMethod]()) {
                     if (steps >= MAX_RESEEDS) {
                         throw new Error(`ToE live reseed exceeded ${MAX_RESEEDS} steps without finishing`);
                     }
                     steps += 1;
                     engine.advanceToEnd();
-                    if (!engine.random.dF()) {
+                    if (!engine.random[sym.isRandomReadyMethod]()) {
                         if (!pendingReseed) {
                             throw new Error('BattleReseedRandom paused without pending ult reseed event');
                         }
@@ -10870,11 +11049,11 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         const args = {
                             params: battleData.effects.ultReseed,
                             reseedIndex: hist.count,
-                            waveIndex: hist.Hga,
+                            waveIndex: hist[sym.waveIndexProp],
                             ultTime,
                             ultHeroId,
-                            prevHistoryHash: hist.zXk.fob(),
-                            historyHash: hist.hash.fob(),
+                            prevHistoryHash: hist[sym.prevHashProp][sym.hashToHexMethod](),
+                            historyHash: hist.hash[sym.hashToHexMethod](),
                         };
                         const seedResp = await Send({
                             calls: [{
@@ -10901,13 +11080,13 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                             if (proof.rejectedCount == null) proof.rejectedCount = 0;
                         }
                         console.log(`[${EXTENSION_NAME}] ToE live reseed #${rs.length}: hero=${ultHeroId} t=${ultTime} -> seed=${nextSeed}`);
-                        reseedRandom.JQf(nextSeed);
+                        reseedRandom[sym.deliverSeedMethod](nextSeed);
                     }
                 }
 
-                engine.TJb();
-                instant.fPf();
-                const mbr = instant.cg();
+                engine[sym.finishSeriesMethod]();
+                instant[sym.buildResultMethod]();
+                const mbr = instant[sym.getResultMethod]();
                 const mbrClass = mbr?.__class__ || MultiBattleResult;
                 const getProgressFn = mbrClass ? findHaxePropGetter(mbrClass, 'get_progress') : null;
                 const getResultFn = mbrClass ? findHaxePropGetter(mbrClass, 'get_result') : null;
@@ -10927,7 +11106,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 }
                 return { progress, result, battleData };
             } finally {
-                try { reseedRandom.ffc?.remove?.(onReseed); } catch (_) { /* ignore */ }
+                try { reseedRandom[sym.onReseedSignalProp]?.remove?.(onReseed); } catch (_) { /* ignore */ }
                 try { instant.dispose(); } catch (_) { /* ignore */ }
             }
         }
