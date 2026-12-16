@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.37.7
+// @version      1.37.8
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.37.7';
+    const EXTENSION_VERSION = '1.37.8';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -3893,7 +3893,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         return { heroes: heroes.slice(0, 5), pet, favor };
                     };
 
-                    const checkSimLabHasMatchup = async (defComboKey, testerUserId, myHeroIds, myPet, myBanner, defBanner) => {
+                    const checkSimLabHasMatchup = async (defComboKey, testerUserId, myHeroIds, defBanner) => {
                         try {
                             const params = new URLSearchParams({
                                 comboKey: defComboKey,
@@ -3913,10 +3913,8 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                                 const optHeroes = (opt?.myHeroIds || opt?.heroes || []).map(Number).filter((id) => id > 0 && id < 6000);
                                 if (optHeroes.length !== 5) continue;
                                 if (optHeroes.sort((a, b) => a - b).join(',') !== wantAtkSet) continue;
-                                const optPet = Number(opt?.myPet ?? opt?.pet ?? 0);
-                                if (optPet !== Number(myPet)) continue;
-                                const optAtkBanner = Number(opt?.myBanner ?? opt?.banner ?? 0);
-                                if (Number(myBanner) > 0 && optAtkBanner > 0 && optAtkBanner !== Number(myBanner)) continue;
+                                // SimLab sweeps all owned pets & banners for the 5-hero attack team,
+                                // so match by 5-hero attack set + defender combo/banner (not the losing pet/banner).
                                 const optDefBanner = Number(opt?.opponentBanner ?? 0);
                                 if (Number(defBanner) > 0 && optDefBanner > 0 && optDefBanner !== Number(defBanner)) continue;
                                 return true;
@@ -3940,11 +3938,17 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                                 calls: [{
                                     name: 'battleGetByType',
                                     args: { type: 'arena', limit: 20, offset: 0 },
-                                    ident: 'body',
+                                    context: { actionTs: Date.now() },
+                                    ident: 'battleGetByType',
                                 }],
                             });
-                            const logBody = logResp?.results?.[0]?.result?.response;
-                            const battles = Array.isArray(logBody?.battles) ? logBody.battles : [];
+                            const logBody = logResp?.results?.find((r) => r.ident === 'battleGetByType')?.result?.response
+                                || logResp?.results?.[0]?.result?.response
+                                || {};
+                            const rawReplays = logBody?.replays ?? logBody?.battles ?? [];
+                            const battles = Array.isArray(rawReplays)
+                                ? rawReplays
+                                : (rawReplays && typeof rawReplays === 'object' ? Object.values(rawReplays) : []);
                             const users = (logBody?.users && typeof logBody.users === 'object') ? logBody.users : {};
                             const myIdStr = String(myUserId);
 
@@ -3954,20 +3958,26 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                                 if (!battle || typeof battle !== 'object') continue;
                                 if (String(battle.userId) !== myIdStr) continue;
                                 if (String(battle.typeId) === myIdStr) continue;
-                                if (battle.result?.win !== false) continue;
+                                const winVal = battle.result?.win;
+                                if (winVal !== false && winVal !== 0) continue;
 
                                 const atk = extractTeamFromArenaLogMap(battle.attackers);
-                                const defWave = Array.isArray(battle.defenders) ? battle.defenders[0] : battle.defenders;
+                                const defWave = Array.isArray(battle.defenders)
+                                    ? battle.defenders[0]
+                                    : (battle.defenders && typeof battle.defenders === 'object'
+                                        && battle.defenders[0] && typeof battle.defenders[0] === 'object'
+                                        ? battle.defenders[0]
+                                        : battle.defenders);
                                 const def = extractTeamFromArenaLogMap(defWave);
                                 if (atk.heroes.length !== 5 || !atk.pet || def.heroes.length !== 5) continue;
 
                                 const atkBanner = Number(battle.effects?.attackersBanner?.id) || 0;
-                                const defBanner = Number(battle.effects?.defendersBanner?.id) || 0;
+                                const defBanner = Number(battle.effects?.defendersBanner?.id) || 1;
                                 const defBannerStones = (battle.effects?.defendersBanner?.slots && typeof battle.effects.defendersBanner.slots === 'object')
                                     ? battle.effects.defendersBanner.slots
                                     : {};
                                 const defComboKey = buildComboKey(def.heroes, def.pet, defBanner);
-                                const dedupeKey = `${defComboKey}::${atk.heroes.slice().sort((a, b) => a - b).join(',')}|${atk.pet}|${atkBanner}`;
+                                const dedupeKey = `${defComboKey}::${atk.heroes.slice().sort((a, b) => a - b).join(',')}`;
                                 if (seenKeys.has(dedupeKey)) continue;
                                 seenKeys.add(dedupeKey);
 
@@ -3987,10 +3997,10 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                             }
 
                             if (!lossEntries.length) {
-                                console.log('[Arena Training] Arena log: no new attack losses to SimLab');
+                                console.log(`[Arena Training] Arena log: checked ${battles.length} replay(s), no new attack losses to SimLab`);
                                 return;
                             }
-                            console.log(`[Arena Training] Arena log: found ${lossEntries.length} unique attack loss(es) — checking SimLab`);
+                            console.log(`[Arena Training] Arena log: checked ${battles.length} replay(s), found ${lossEntries.length} unique attack loss(es) — checking SimLab`);
 
                             for (let i = 0; i < lossEntries.length; i++) {
                                 if (!loopRunning || stopRequested) break;
@@ -4002,8 +4012,6 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                                     entry.defComboKey,
                                     myUserId,
                                     entry.myHeroIds,
-                                    entry.myPet,
-                                    entry.myBanner,
                                     entry.defBanner,
                                 );
                                 if (exists) {
