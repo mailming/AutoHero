@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.128
+// @version      3.5.129
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -17,7 +17,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.127";
+    const EXTENSION_VERSION = "3.5.129";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -42,12 +42,16 @@
         const resolveToeAttackLineup = wrapArenaTrainingCall(
             typeof simLab?.resolveToeAttackLineup === 'function' ? simLab.resolveToeAttackLineup.bind(simLab) : null
         );
+        const getToeCounterStrategies = wrapArenaTrainingCall(
+            typeof simLab?.getToeCounterStrategies === 'function' ? simLab.getToeCounterStrategies.bind(simLab) : null
+        );
         return {
             installed: !!(training || runAfterArenaLoss || attackTitanArena),
             runAfterArenaLoss,
             attackTitanArena,
             trainBestTitanPowerCounter,
             resolveToeAttackLineup,
+            getToeCounterStrategies,
         };
     }
 
@@ -58,6 +62,7 @@
     //   HWH_TOE_AUTO_STARTUP — true/false overrides Mon–Fri 1pm–5pm auto-run window (page load / scheduled Do All only).
     //   HWH_TOE_API_ONLY — default true: start → battleSeed_next (client) → end (no salvage/BattleCalc).
     //   Set HWH_TOE_API_ONLY=false for Arena realtime-auto / full live UI fights.
+    //   HWH_TOE_MAX_STRATEGY_ATTEMPTS — max distinct counter teams to try after a ToE loss (default 6).
     // Dungeon knobs (set on window before run): HWH_DEBUG_DUNGEON, HWH_LOG_PREDICTION_CARDS,
     // HWH_DUNGEON_USE_ORACLE_CARDS, HWH_DUNGEON_NUM_TRIES, HWH_DUNGEON_STEP_DELAY_MS,
     // HWH_DUNGEON_BRUTEFORCE_MS, HWH_DUNGEON_EVAL_BRUTEFORCE_MS, HWH_DUNGEON_EXECUTE_BRUTEFORCE_MS,
@@ -8262,6 +8267,7 @@
         let finishListBattle = [];
         let allTitans = [];
         let triedTeamsByRival = {};
+        let triedTeamsListByRival = {};
         /** Best predicted enemy-damage loss per rival (team key → score) for AutoFix target selection. */
         let bestLossByRival = {};
         /** After re-starting the max-damage counter team, skip further switches and AutoFix that battle. */
@@ -8745,40 +8751,181 @@
                 .slice(0, 5);
         }
 
-        async function trainAndRetryToeRival(rivalId, savedTeam) {
+        function getToeTriedSet(rivalId) {
+            const id = String(rivalId);
+            if (!triedTeamsByRival[id]) {
+                triedTeamsByRival[id] = new Set();
+            }
+            return triedTeamsByRival[id];
+        }
+
+        function getToeTriedList(rivalId) {
+            const id = String(rivalId);
+            if (!triedTeamsListByRival[id]) {
+                triedTeamsListByRival[id] = [];
+            }
+            return triedTeamsListByRival[id];
+        }
+
+        function recordToeTriedTeam(rivalId, team) {
+            const ids = toeAttackIds(team);
+            if (ids.length !== 5) return;
+            const key = toeTeamKey(ids);
+            const set = getToeTriedSet(rivalId);
+            if (!set.has(key)) {
+                set.add(key);
+                getToeTriedList(rivalId).push(ids);
+            }
+        }
+
+        function toeStrategyShortLabel(strategy) {
+            switch (strategy) {
+                case 'my-counter': return 'My counter';
+                case 'max-counter': return 'Max counter';
+                case 'my-counter-fallback': return 'My fallback';
+                case 'max-counter-fallback': return 'Max fallback';
+                case 'hwdaily-preset': return 'HWDaily';
+                case 'element-counter': return 'Element';
+                default: return strategy || 'Counter';
+            }
+        }
+
+        async function recoverToeRivalWithStrategies(rivalId, savedTeam, lastFailedTeam) {
             const features = getArenaTrainingFeatures();
-            if (typeof features.trainBestTitanPowerCounter !== 'function') {
-                console.log('[ToE] titan training is not available');
-                return false;
-            }
-            setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>loss — training`);
-            console.log('[ToE] attack failed — training for a 90% power counter', rivalId);
-            const trained = await features.trainBestTitanPowerCounter({
-                rivalId: String(rivalId),
-                minWinRate: 90,
-                attackBelowTarget: false,
-                excludeTitans: savedTeam,
-            });
-            if (!trained?.titans || toeAttackIds(trained.titans).length !== 5) {
-                console.log('[ToE] no 90% my-power counter, leaving this rival');
-                setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>no 90% counter`);
-                return false;
-            }
-            titan_arena = toeAttackIds(trained.titans);
-            setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${trained.winRate.toFixed(0)}% ${trained.label || ''}`.trim());
-            console.log('[ToE] retrying with trained power team', titan_arena, trained);
-            try {
-                const retry = await fightToeLikeHelper(rivalId, titan_arena);
-                console.log('[ToE] trained attack', retry);
-                const retryScore = retry.attackScore != null ? retry.attackScore : (retry.win === true ? 'win' : 'loss');
-                setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${retryScore}`);
-                if (retry.win === true) {
-                    return true;
+            const maxAttempts = Number(window.HWH_TOE_MAX_STRATEGY_ATTEMPTS) > 0
+                ? Number(window.HWH_TOE_MAX_STRATEGY_ATTEMPTS)
+                : 6;
+            const triedSet = getToeTriedSet(rivalId);
+            const triedList = getToeTriedList(rivalId);
+            const queue = [];
+            const queuedKeys = new Set(triedSet);
+            const enqueue = (item) => {
+                const ids = toeAttackIds(item?.titans);
+                if (ids.length !== 5) return;
+                const key = toeTeamKey(ids);
+                if (!key || queuedKeys.has(key)) return;
+                queuedKeys.add(key);
+                queue.push({
+                    titans: ids,
+                    strategy: item.strategy || 'counter',
+                    label: item.label || '',
+                    winRate: Number.isFinite(Number(item.winRate)) ? Number(item.winRate) : null,
+                });
+            };
+
+            let defenseTitans = [];
+            if (typeof features.getToeCounterStrategies === 'function') {
+                setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>loss — Arena Training…`);
+                console.log('[ToE] attack failed — starting Arena Training & loading My/Max counter strategies', {
+                    rivalId: String(rivalId),
+                    alreadyTried: triedList.length,
+                });
+                try {
+                    const result = await features.getToeCounterStrategies({
+                        rivalId: String(rivalId),
+                        excludeTitansList: triedList.slice(),
+                        minWinRate: 90,
+                        runTraining: true,
+                    });
+                    if (Array.isArray(result?.defenseTitans)) {
+                        defenseTitans = result.defenseTitans;
+                    }
+                    for (const strat of (result?.strategies || [])) {
+                        enqueue(strat);
+                    }
+                } catch (error) {
+                    console.warn('[ToE] Arena Training strategies lookup failed:', error);
                 }
-                return false;
-            } finally {
-                titan_arena = savedTeam;
+            } else if (typeof features.trainBestTitanPowerCounter === 'function') {
+                setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>loss — training…`);
+                console.log('[ToE] attack failed — training for a power counter', rivalId);
+                try {
+                    const trained = await features.trainBestTitanPowerCounter({
+                        rivalId: String(rivalId),
+                        minWinRate: 90,
+                        attackBelowTarget: true,
+                        excludeTitans: lastFailedTeam || savedTeam,
+                        excludeTitansList: triedList.slice(),
+                    });
+                    if (trained?.titans) {
+                        enqueue({
+                            titans: trained.titans,
+                            strategy: trained.belowTarget ? 'my-counter-fallback' : 'my-counter',
+                            label: trained.label || 'Trained counter',
+                            winRate: trained.winRate,
+                        });
+                    }
+                } catch (error) {
+                    console.warn('[ToE] titan power training failed:', error);
+                }
+            } else {
+                console.log('[ToE] Arena Training is not available — using elemental counter fallbacks');
             }
+
+            // Append local elemental counter teams as final fallback strategies.
+            if (allTitans.length) {
+                const enemyElement = defenseTitans.length ? toeDominantElement(defenseTitans) : 'unknown';
+                for (const { element, team } of toeCounterTeamCandidates(enemyElement || 'unknown')) {
+                    enqueue({
+                        titans: team,
+                        strategy: 'element-counter',
+                        label: element,
+                        winRate: null,
+                    });
+                }
+            }
+
+            if (!queue.length) {
+                console.log('[ToE] no untried counter strategies left for rival', rivalId);
+                setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>no untried counters`);
+                return false;
+            }
+
+            const toTry = queue.slice(0, maxAttempts);
+            console.log(
+                `[ToE] queued ${toTry.length} untried strategy attempt(s) for rival ${rivalId}`,
+                toTry.map((s) => ({ strategy: s.strategy, winRate: s.winRate, label: s.label, titans: s.titans }))
+            );
+
+            for (let i = 0; i < toTry.length; i += 1) {
+                if (toeEnded) return false;
+                const cand = toTry[i];
+                const tag = toeStrategyShortLabel(cand.strategy);
+                const rateText = cand.winRate != null ? ` ${cand.winRate.toFixed(0)}%` : '';
+                const labelText = cand.label ? ` · ${cand.label}` : '';
+                setProgress(
+                    `${I18N('TITAN_ARENA')}: Level ${currTier} </br>${tag}${rateText} (${i + 1}/${toTry.length})${labelText}`
+                );
+                console.log(
+                    `[ToE] strategy ${i + 1}/${toTry.length} [${cand.strategy}]${rateText}`,
+                    cand.titans,
+                    cand.label
+                );
+                recordToeTriedTeam(rivalId, cand.titans);
+                titan_arena = cand.titans.slice();
+                try {
+                    const retry = await fightToeLikeHelper(rivalId, cand.titans);
+                    const retryScore = retry.attackScore != null
+                        ? retry.attackScore
+                        : (retry.win === true ? 'win' : 'loss');
+                    setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${tag} → ${retryScore}`);
+                    if (retry.win === true) {
+                        console.log(`[ToE] strategy [${cand.strategy}] won rival ${rivalId}`, {
+                            titans: cand.titans,
+                            attackScore: retry.attackScore,
+                        });
+                        return true;
+                    }
+                    console.log(`[ToE] strategy [${cand.strategy}] did not win (score ${retryScore}), trying next`);
+                } catch (error) {
+                    console.warn(`[ToE] strategy [${cand.strategy}] errored, trying next:`, error);
+                } finally {
+                    titan_arena = savedTeam;
+                }
+            }
+
+            console.log(`[ToE] all ${toTry.length} strategy attempt(s) failed for rival ${rivalId}`);
+            return false;
         }
 
         function readToeAttackScore(resp, rivalId) {
@@ -8869,44 +9016,75 @@
             const features = getArenaTrainingFeatures();
             const savedTeam = toeAttackIds(titan_arena);
             if (savedTeam.length !== 5) throw new Error('ToE team needs 5 titans');
-            setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>feasibility…`);
-            const { titans: attackTeam, switched } = await pickToeAttackTitans(rivalId, savedTeam);
-            if (switched) {
-                titan_arena = attackTeam.slice();
-            }
-            setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>attacking`);
-            let needsTraining = false;
-            try {
-                const first = await fightToeLikeHelper(rivalId, attackTeam);
-                if (first.win === true) {
-                    const scoreLabel = first.attackScore != null ? first.attackScore : 'OK';
-                    setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${scoreLabel}`);
-                    roundRivals();
-                    return;
-                }
-                needsTraining = typeof features.trainBestTitanPowerCounter === 'function';
-                if (!needsTraining) {
-                    toeRecordBattleFailure(rivalId, 'score under 250');
-                    roundRivals();
-                    return;
-                }
-            } catch (error) {
-                console.error('[ToE] calc attack failed, starting training', error);
-                setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${error?.message || error}`);
-                needsTraining = typeof features.trainBestTitanPowerCounter === 'function';
-                if (!needsTraining) throw error;
-            }
-            if (!needsTraining || toeEnded) return;
+            const triedSet = getToeTriedSet(rivalId);
+            let lastFailedTeam = null;
+            let initialWon = false;
 
-            let trainedWin = false;
             try {
-                trainedWin = await trainAndRetryToeRival(rivalId, savedTeam);
+                setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>feasibility…`);
+                const { titans: attackTeam, switched } = await pickToeAttackTitans(rivalId, savedTeam);
+                const initialKey = toeTeamKey(attackTeam);
+
+                if (triedSet.has(initialKey)) {
+                    console.log('[ToE] initial team already failed this rival — going straight to counter strategies', {
+                        rivalId: String(rivalId),
+                        titans: attackTeam,
+                    });
+                    lastFailedTeam = attackTeam;
+                } else {
+                    if (switched) {
+                        titan_arena = attackTeam.slice();
+                    }
+                    setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>attacking`);
+                    try {
+                        const first = await fightToeLikeHelper(rivalId, attackTeam);
+                        if (first.win === true) {
+                            const scoreLabel = first.attackScore != null ? first.attackScore : 'OK';
+                            setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${scoreLabel}`);
+                            initialWon = true;
+                        } else {
+                            recordToeTriedTeam(rivalId, attackTeam);
+                            lastFailedTeam = attackTeam;
+                        }
+                    } catch (error) {
+                        console.error('[ToE] calc attack failed, starting Arena Training / strategies', error);
+                        setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${error?.message || error}`);
+                        recordToeTriedTeam(rivalId, attackTeam);
+                        lastFailedTeam = attackTeam;
+                        const canRecover = typeof features.attackTitanArena === 'function'
+                            && (
+                                typeof features.getToeCounterStrategies === 'function'
+                                || typeof features.trainBestTitanPowerCounter === 'function'
+                                || allTitans.length > 0
+                            );
+                        if (!canRecover) throw error;
+                    }
+                }
+            } finally {
+                titan_arena = savedTeam;
+            }
+
+            if (toeEnded) return;
+            if (initialWon) {
+                roundRivals();
+                return;
+            }
+
+            let recoveredWin = false;
+            try {
+                recoveredWin = await recoverToeRivalWithStrategies(rivalId, savedTeam, lastFailedTeam);
             } catch (error) {
-                console.error('[ToE] training failed', error);
+                console.error('[ToE] strategy recovery failed', error);
                 setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>${error?.message || error}`);
+            } finally {
+                titan_arena = savedTeam;
             }
             if (toeEnded) return;
-            if (!trainedWin && toeRecordBattleFailure(rivalId, 'trained counter did not win')) return;
+            if (!recoveredWin) {
+                // Exhaust this rival so checkRivals does not loop back and retry the same failed teams.
+                toeRivalFails[String(rivalId)] = TOE_MAX_FAILS_PER_RIVAL;
+                console.log(`[ToE] rival ${rivalId} exhausted after counter strategies — moving to next rival`);
+            }
             roundRivals();
         }
 

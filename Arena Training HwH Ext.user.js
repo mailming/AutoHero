@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.37.8
+// @version      1.37.9
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.37.8';
+    const EXTENSION_VERSION = '1.37.9';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -5002,20 +5002,50 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 const cachedMaxRows = options.skipCachedMax === false
                     ? []
                     : await fetchTitanCachedMaxCounters(defenseEntry.titans, maxTargetWinRate);
+                const excludedSets = new Set();
+                if (Array.isArray(options.excludeTitans)) {
+                    const key = titanSetKey(options.excludeTitans);
+                    if (key) excludedSets.add(key);
+                }
+                if (Array.isArray(options.excludeTitansList)) {
+                    for (const team of options.excludeTitansList) {
+                        const key = titanSetKey(team);
+                        if (key) excludedSets.add(key);
+                    }
+                }
                 const cachedBySet = new Map();
                 const ordered = [];
                 for (const row of cachedMaxRows) {
                     const cand = candidateFromCachedMax(row);
                     const key = titanSetKey(cand.titans);
-                    if (!key || cachedBySet.has(key)) continue;
+                    if (!key || cachedBySet.has(key) || excludedSets.has(key)) continue;
                     cachedBySet.set(key, cand);
                     ordered.push(cand);
                 }
                 for (const cand of freshCandidates) {
-                    if (cachedBySet.has(titanSetKey(cand.titans))) continue;
+                    const key = titanSetKey(cand.titans);
+                    if (!key || cachedBySet.has(key) || excludedSets.has(key)) continue;
                     ordered.push(cand);
                 }
                 if (!ordered.length) {
+                    if (excludedSets.size > 0) {
+                        return {
+                            kind: 'titan-counter-train',
+                            defenseId: defenseEntry.id,
+                            label: defenseEntry.label,
+                            simsPerCandidate: sims,
+                            cachedMaxCount: 0,
+                            maxTargetWinRate,
+                            userTargetWinRate: userTargetWinRate,
+                            userTargetMet: false,
+                            stoppedReason: 'all-excluded',
+                            best: null,
+                            bestMax: null,
+                            bestPower: null,
+                            tried: [],
+                            candidatesTested: 0,
+                        };
+                    }
                     throw new Error('No attack or meta titan lineups to test');
                 }
                 if (cachedBySet.size) {
@@ -11341,6 +11371,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             }
 
             if (!suggest && typeof training.runTitanCounterSuggestTrain === 'function') {
+                training?.resetStopRequest?.();
                 HWHFuncs.setProgress?.(
                     `${EXTENSION_NAME}: ToE powerΔ ${gap.toFixed(0)}pp — finding max-suggest lineup…`,
                     true
@@ -11391,12 +11422,24 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             if (typeof training?.runTitanCounterSuggestTrain !== 'function') {
                 throw new Error('Titan counter train API missing');
             }
+            training?.resetStopRequest?.();
             const { entry: defense } = await buildToeDefenseEntry(options.rivalId);
+            const excludeSet = new Set();
+            const addExcluded = (team) => {
+                const key = titanSetKey(team);
+                if (key) excludeSet.add(key);
+            };
+            addExcluded(options.excludeTitans);
+            if (Array.isArray(options.excludeTitansList)) {
+                for (const team of options.excludeTitansList) addExcluded(team);
+            }
             const payload = await training.runTitanCounterSuggestTrain(defense, {
                 findBestPower: true,
                 userTeamTargetWinRate: minWinRate,
                 maxTargetWinRate: minWinRate,
                 preferClanPvpTitan: true,
+                excludeTitans: options.excludeTitans,
+                excludeTitansList: options.excludeTitansList,
                 onProgress: (ev) => {
                     const rate = Number(ev?.winRate);
                     const rateText = Number.isFinite(rate) ? ` ${rate.toFixed(0)}%` : '';
@@ -11418,16 +11461,17 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 powerRows.push(chosen);
                 powerRows.sort((a, b) => Number(b.winRate) - Number(a.winRate));
             }
-            const excludeKey = titanSetKey(options.excludeTitans);
-            const otherRows = excludeKey
-                ? powerRows.filter((row) => titanSetKey(row.attackTitans) !== excludeKey)
+            const otherRows = excludeSet.size
+                ? powerRows.filter((row) => !excludeSet.has(titanSetKey(row.attackTitans)))
                 : powerRows;
             const passingOther = otherRows.filter((row) => Number(row.winRate) >= minWinRate);
-            const passingAny = powerRows.filter((row) => Number(row.winRate) >= minWinRate);
-            // Prefer a lineup other than the one that just fought. If that lineup is the only one at the target, attack with it.
+            const passingAny = options.allowRetryExcluded === true
+                ? powerRows.filter((row) => Number(row.winRate) >= minWinRate)
+                : [];
+            // Never repeat an already-failed lineup unless explicitly requested.
             const best = passingOther[0]
                 || passingAny[0]
-                || (options.attackBelowTarget === true ? (otherRows[0] || powerRows[0]) : null);
+                || (options.attackBelowTarget === true ? otherRows[0] : null);
             if (!best) {
                 console.log(`[${EXTENSION_NAME}] No ${minWinRate}% power counter for ${options.rivalId}`, payload?.stoppedReason, powerRows.map((row) => ({
                     label: row.label,
@@ -11436,7 +11480,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 return null;
             }
             const belowTarget = Number(best.winRate) < minWinRate;
-            const sameAsLastFight = excludeKey && titanSetKey(best.attackTitans) === excludeKey;
+            const sameAsLastFight = excludeSet.has(titanSetKey(best.attackTitans));
             if (sameAsLastFight) {
                 console.log(
                     `[${EXTENSION_NAME}] Only ${Number(best.winRate).toFixed(0)}% lineup is the team that just fought — attacking with it again`,
@@ -11464,6 +11508,254 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 label: best.label,
                 maxWinRate: best.maxWinRate ?? null,
                 belowTarget,
+            };
+        }
+
+        /**
+         * After a ToE loss: optionally run Arena Training (excluding already-failed lineups),
+         * then return an ordered list of untried counter strategies to attempt:
+         *   1. my-counter (>= minWinRate power→max from DB + training)
+         *   2. max-counter (>= minWinRate max→max from DB + training)
+         *   3. my-counter-fallback (best power→max < minWinRate & > 0%)
+         *   4. max-counter-fallback (best max→max < minWinRate & > 0%)
+         *   5. hwdaily-preset (element-matched HWDaily presets using owned titans)
+         */
+        async function getToeCounterStrategies(options = {}) {
+            const minWinRate = Number(options.minWinRate) > 0 ? Number(options.minWinRate) : 90;
+            if (options.rivalId == null || options.rivalId === '') throw new Error('ToE rival is missing');
+
+            const { entry: defense } = await buildToeDefenseEntry(options.rivalId);
+            const excludedKeys = new Set();
+            const addExcluded = (team) => {
+                const key = titanSetKey(team);
+                if (key) excludedKeys.add(key);
+            };
+            addExcluded(options.excludeTitans);
+            if (Array.isArray(options.excludeTitansList)) {
+                for (const team of options.excludeTitansList) addExcluded(team);
+            }
+
+            let attackContext = null;
+            if (typeof training?.loadOwnedTitans === 'function') {
+                try {
+                    attackContext = await training.loadOwnedTitans({ preferClanPvpTitan: true });
+                } catch (error) {
+                    console.warn(`[${EXTENSION_NAME}] ToE strategies: loadOwnedTitans failed:`, error?.message || error);
+                }
+            }
+            const ownedById = attackContext?.ownedById || null;
+            const ownsAllFive = (titans) => {
+                if (!ownedById || !Object.keys(ownedById).length) return true;
+                return titans.every((id) => Boolean(ownedById[id] || ownedById[String(id)]));
+            };
+
+            let trainPayload = null;
+            if (options.runTraining !== false && typeof training?.runTitanCounterSuggestTrain === 'function') {
+                try {
+                    training?.resetStopRequest?.();
+                    trainPayload = await training.runTitanCounterSuggestTrain(defense, {
+                        attackContext,
+                        findBestPower: true,
+                        userTeamTargetWinRate: minWinRate,
+                        maxTargetWinRate: minWinRate,
+                        preferClanPvpTitan: true,
+                        excludeTitans: options.excludeTitans,
+                        excludeTitansList: options.excludeTitansList,
+                        maxCounterAttempts: Number(options.maxCounterAttempts) > 0
+                            ? Number(options.maxCounterAttempts)
+                            : 12,
+                        onProgress: (ev) => {
+                            const rate = Number(ev?.winRate);
+                            const rateText = Number.isFinite(rate) ? ` ${rate.toFixed(0)}%` : '';
+                            const text = `ToE train ${ev?.index || '?'}/${ev?.total || '?'} ${ev?.label || ''}${rateText}`;
+                            HWHFuncs.setProgress?.(text, true);
+                            if (typeof options.onProgress === 'function') options.onProgress(ev);
+                        },
+                    });
+                } catch (error) {
+                    console.warn(`[${EXTENSION_NAME}] ToE strategies: training failed (continuing with saved counters):`, error?.message || error);
+                }
+            }
+
+            let saved = { mine: [], max: [], bestByAttack: {} };
+            try {
+                saved = await fetchTitanSavedCounters({
+                    comboKey: buildTitanComboKey(defense.titans),
+                });
+            } catch (error) {
+                console.warn(`[${EXTENSION_NAME}] ToE strategies: saved counters unavailable:`, error?.message || error);
+            }
+
+            const isMaxRow = (row) => (
+                String(row?.powerMode || '').startsWith('max') || row?.kind === 'titan-counter-max'
+            );
+
+            const myStrong = [];
+            const maxStrong = [];
+            const myFallback = [];
+            const maxFallback = [];
+            const presets = [];
+
+            const addToBucket = (bucket, rawTitans, meta) => {
+                const titans = filterFiveTitans(rawTitans);
+                if (titans.length !== 5) return;
+                const key = titanSetKey(titans);
+                if (!key || excludedKeys.has(key)) return;
+                if (!ownsAllFive(titans)) return;
+                bucket.push({
+                    titans,
+                    key,
+                    strategy: meta.strategy,
+                    label: meta.label || '',
+                    winRate: Number.isFinite(Number(meta.winRate)) ? Number(meta.winRate) : null,
+                    maxWinRate: Number.isFinite(Number(meta.maxWinRate)) ? Number(meta.maxWinRate) : null,
+                    source: meta.source || meta.strategy,
+                });
+            };
+
+            // 1. Saved DB My counters & Max counters
+            for (const row of (saved.mine || [])) {
+                if (isMaxRow(row)) continue;
+                const rate = Number(row?.winRate);
+                if (!Number.isFinite(rate)) continue;
+                if (rate >= minWinRate) {
+                    addToBucket(myStrong, row.titans, {
+                        strategy: 'my-counter',
+                        label: row.label || 'My counter',
+                        winRate: rate,
+                        source: 'db-mine',
+                    });
+                } else if (rate > 0) {
+                    addToBucket(myFallback, row.titans, {
+                        strategy: 'my-counter-fallback',
+                        label: row.label || 'My counter',
+                        winRate: rate,
+                        source: 'db-mine',
+                    });
+                }
+            }
+            for (const row of (saved.max || [])) {
+                const rate = Number(row?.winRate);
+                if (!Number.isFinite(rate)) continue;
+                if (rate >= minWinRate) {
+                    addToBucket(maxStrong, row.titans, {
+                        strategy: 'max-counter',
+                        label: row.label || 'Max counter',
+                        winRate: rate,
+                        maxWinRate: rate,
+                        source: 'db-max',
+                    });
+                } else if (rate > 0) {
+                    addToBucket(maxFallback, row.titans, {
+                        strategy: 'max-counter-fallback',
+                        label: row.label || 'Max counter',
+                        winRate: rate,
+                        maxWinRate: rate,
+                        source: 'db-max',
+                    });
+                }
+            }
+
+            // 2. Fresh Arena Training results (power→max and max→max)
+            const trainedRows = Array.isArray(trainPayload?.tried) ? trainPayload.tried : [];
+            for (const row of trainedRows) {
+                const rate = Number(row?.winRate);
+                if (!Number.isFinite(rate) || rate <= 0) continue;
+                if (row.phase === 'power') {
+                    if (rate >= minWinRate) {
+                        addToBucket(myStrong, row.attackTitans, {
+                            strategy: 'my-counter',
+                            label: row.label || 'Trained power counter',
+                            winRate: rate,
+                            maxWinRate: row.maxWinRate,
+                            source: 'train-power',
+                        });
+                    } else {
+                        addToBucket(myFallback, row.attackTitans, {
+                            strategy: 'my-counter-fallback',
+                            label: row.label || 'Trained power counter',
+                            winRate: rate,
+                            maxWinRate: row.maxWinRate,
+                            source: 'train-power',
+                        });
+                    }
+                } else if (row.phase === 'max') {
+                    if (rate >= minWinRate) {
+                        addToBucket(maxStrong, row.attackTitans, {
+                            strategy: 'max-counter',
+                            label: row.label || 'Trained max counter',
+                            winRate: rate,
+                            maxWinRate: rate,
+                            source: 'train-max',
+                        });
+                    } else {
+                        addToBucket(maxFallback, row.attackTitans, {
+                            strategy: 'max-counter-fallback',
+                            label: row.label || 'Trained max counter',
+                            winRate: rate,
+                            maxWinRate: rate,
+                            source: 'train-max',
+                        });
+                    }
+                }
+            }
+
+            // 3. Element-matched HWDaily counter presets (owned titans only)
+            for (const preset of hwdailyCountersForEnemy(defense.titans)) {
+                const presetIds = filterFiveTitans(preset?.titans);
+                const savedBest = saved.bestByAttack?.[titanSetKey(presetIds)] || null;
+                addToBucket(presets, presetIds, {
+                    strategy: 'hwdaily-preset',
+                    label: preset.label || 'HWDaily preset',
+                    winRate: savedBest?.winRate ?? null,
+                    source: 'hwdaily',
+                });
+            }
+
+            const byRateDesc = (a, b) => (Number(b.winRate) || 0) - (Number(a.winRate) || 0);
+            myStrong.sort(byRateDesc);
+            maxStrong.sort(byRateDesc);
+            myFallback.sort(byRateDesc);
+            maxFallback.sort(byRateDesc);
+
+            const strategies = [];
+            const seenKeys = new Set(excludedKeys);
+            const pushUnique = (list) => {
+                for (const item of list) {
+                    if (seenKeys.has(item.key)) continue;
+                    seenKeys.add(item.key);
+                    strategies.push({
+                        titans: item.titans,
+                        strategy: item.strategy,
+                        label: item.label,
+                        winRate: item.winRate,
+                        maxWinRate: item.maxWinRate,
+                        source: item.source,
+                    });
+                }
+            };
+            pushUnique(myStrong);
+            pushUnique(maxStrong);
+            pushUnique(myFallback);
+            pushUnique(maxFallback);
+            pushUnique(presets);
+
+            console.log(`[${EXTENSION_NAME}] ToE counter strategies for rival ${options.rivalId}`, {
+                defenseTitans: defense.titans,
+                excludedCount: excludedKeys.size,
+                myCounters: strategies.filter((s) => s.strategy === 'my-counter').length,
+                maxCounters: strategies.filter((s) => s.strategy === 'max-counter').length,
+                fallbacks: strategies.filter((s) => s.strategy.endsWith('-fallback')).length,
+                presets: strategies.filter((s) => s.strategy === 'hwdaily-preset').length,
+                total: strategies.length,
+            });
+
+            return {
+                ok: true,
+                rivalId: String(options.rivalId),
+                defenseTitans: defense.titans,
+                strategies,
+                trainPayload,
             };
         }
 
@@ -12290,6 +12582,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             attackTitanArena,
             trainBestTitanPowerCounter,
             resolveToeAttackLineup,
+            getToeCounterStrategies,
         };
 
         function tick() {
