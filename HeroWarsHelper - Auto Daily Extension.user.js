@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.129
+// @version      3.5.134
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -17,7 +17,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.129";
+    const EXTENSION_VERSION = "3.5.134";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -27,10 +27,6 @@
      */
     function getArenaTrainingFeatures() {
         const simLab = window.AHSimLab;
-        const training = window.ArenaTraining;
-        const runAfterArenaLoss = wrapArenaTrainingCall(
-            typeof simLab?.runAfterArenaLoss === 'function' ? simLab.runAfterArenaLoss.bind(simLab) : null
-        );
         const attackTitanArena = wrapArenaTrainingCall(
             typeof simLab?.attackTitanArena === 'function' ? simLab.attackTitanArena.bind(simLab) : null
         );
@@ -45,12 +41,22 @@
         const getToeCounterStrategies = wrapArenaTrainingCall(
             typeof simLab?.getToeCounterStrategies === 'function' ? simLab.getToeCounterStrategies.bind(simLab) : null
         );
+        const resolveSimLabArenaAttackLineup = wrapArenaTrainingCall(
+            typeof simLab?.resolveSimLabArenaAttackLineup === 'function'
+                ? simLab.resolveSimLabArenaAttackLineup.bind(simLab)
+                : null
+        );
+        const resolveGuildWarTitanAttackLineup = wrapArenaTrainingCall(
+            typeof simLab?.resolveGuildWarTitanAttackLineup === 'function'
+                ? simLab.resolveGuildWarTitanAttackLineup.bind(simLab)
+                : null
+        );
         return {
-            installed: !!(training || runAfterArenaLoss || attackTitanArena),
-            runAfterArenaLoss,
             attackTitanArena,
             trainBestTitanPowerCounter,
             resolveToeAttackLineup,
+            resolveSimLabArenaAttackLineup,
+            resolveGuildWarTitanAttackLineup,
             getToeCounterStrategies,
         };
     }
@@ -419,15 +425,6 @@
         Events.emit = wrapped;
     }
 
-    function holdToeEndForSubmit() {
-        ensureToeEndBypassInstalled();
-        window.AH_TOE_LIVE_BATTLE = (Number(window.AH_TOE_LIVE_BATTLE) || 0) + 1;
-        return () => {
-            const next = (Number(window.AH_TOE_LIVE_BATTLE) || 1) - 1;
-            window.AH_TOE_LIVE_BATTLE = next > 0 ? next : 0;
-        };
-    }
-
     function resolveBattleCalcFn(fallback) {
         return window.BattleCalc || fallback;
     }
@@ -765,17 +762,6 @@
             );
         }
         return { ...calcResult, progress };
-    }
-
-    function finalizeToeEndBattleArgs(battleData, resultBattle) {
-        const result = resultBattle?.result;
-        let progress = Array.isArray(resultBattle?.progress) ? resultBattle.progress.slice() : [];
-        if (progress[0]) {
-            progress = [...progress];
-            progress[0] = shapeToeLiveProgressWave(progress[0], battleData, null);
-        }
-        const rivalId = String(battleData?.typeId ?? '');
-        return { result, progress, rivalId };
     }
 
     let _cachedBattleConfigGetters = null;
@@ -1314,12 +1300,10 @@
                 return { initBattle: null, bestBattle: null, isWin: false, timer: 0 };
             }
             const isWin = battleHandler.isWin();
-            let wins = 0;
 
             if (NUM_TRIES > 0 && !skipPreCalc) {
                 let count = 1;
                 for await (const liveWins of battleHandler.calculateWinChance(NUM_TRIES)) {
-                    wins = liveWins;
                     if (DUNGEON_VERBOSE) {
                         setProgress(`${I18N('DUNGEON')}: sim ${liveWins}/${count} ${talentMsg}`, true);
                     }
@@ -3902,6 +3886,404 @@
         return { heroes: heroIds, pet: petId };
     }
 
+    function favorForHeroLineupSlot(favorSource, index, heroes) {
+        let source = favorSource;
+        if (Array.isArray(favorSource)) {
+            source = favorSource[index] || {};
+        } else if (favorSource && typeof favorSource === 'object') {
+            const nested = favorSource[index] ?? favorSource[String(index)];
+            if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+                source = nested;
+            }
+        }
+        const favor = {};
+        for (const id of heroes || []) {
+            const petId = source?.[id] ?? source?.[String(id)];
+            if (petId) favor[String(id)] = Number(petId);
+        }
+        return favor;
+    }
+
+    function getHeroPreFightBannerList() {
+        let banners = [];
+        try {
+            const userInfo = getUserInfo();
+            if (Array.isArray(userInfo?.banners) && userInfo.banners.length) {
+                banners = userInfo.banners.slice(0, 3);
+            } else if (typeof userInfo?.banners === 'number') {
+                banners = [userInfo.banners, userInfo.banners, userInfo.banners];
+            } else if (typeof userInfo?.banner === 'number') {
+                banners = [userInfo.banner, userInfo.banner, userInfo.banner];
+            } else if (Array.isArray(userInfo?.banner) && userInfo.banner.length) {
+                banners = [userInfo.banner[0], userInfo.banner[0], userInfo.banner[0]];
+            }
+        } catch (e) {
+            console.log('[Pre-fight] Could not read banners for hero candidate list');
+        }
+        while (banners.length < 3) {
+            banners.push(banners[banners.length - 1] || 1);
+        }
+        return banners;
+    }
+
+    function parseHeroPetLineup(raw) {
+        if (!Array.isArray(raw) || raw.length < 6) return null;
+        const heroes = raw.slice(0, 5).map(Number).filter((id) => Number.isFinite(id) && id > 0 && id < 6000);
+        const pet = Number(raw[5]);
+        if (heroes.length !== 5 || !Number.isFinite(pet) || pet < CONSTANTS.PET_ID_RANGE_MIN) return null;
+        return { heroes, pet };
+    }
+
+    function listGrandArenaAttackTeamCandidates(teamInfo) {
+        const grandTeams = teamInfo?.teams?.grand || [];
+        const grandFavor = teamInfo?.favor?.grand || {};
+        const banners = getHeroPreFightBannerList();
+        const teams = [];
+        for (let i = 0; i < grandTeams.length; i++) {
+            const parsed = parseHeroPetLineup(grandTeams[i]);
+            if (!parsed) continue;
+            teams.push({
+                index: i,
+                label: `Grand team ${i + 1}`,
+                source: 'grand',
+                heroes: parsed.heroes,
+                pet: parsed.pet,
+                favor: favorForHeroLineupSlot(grandFavor, i, parsed.heroes),
+                banners: [banners[i] || 1],
+            });
+        }
+        return teams;
+    }
+
+    /**
+     * Arena / GW hero counters: Arena + Grand + CoW defence + GW defence (+ war attack lineups).
+     * Deduped by heroes+pet.
+     */
+    function listHeroPreFightCandidates(teamInfo, baseTeamConfig) {
+        const teamData = teamInfo?.teams || {};
+        const favorData = teamInfo?.favor || {};
+        const banners = getHeroPreFightBannerList();
+        const defaultBanner = banners[0] || 1;
+        const seen = new Set();
+        const candidates = [];
+
+        const addParsed = (parsed, favorSource, index, label, source, banner) => {
+            if (!parsed) return;
+            const key = `${parsed.heroes.join(',')}:${parsed.pet}`;
+            if (seen.has(key)) return;
+            seen.add(key);
+            candidates.push({
+                index,
+                label,
+                source,
+                heroes: parsed.heroes,
+                pet: parsed.pet,
+                favor: favorForHeroLineupSlot(favorSource || {}, index, parsed.heroes),
+                banners: [banner || defaultBanner],
+            });
+        };
+
+        const addRawTeam = (raw, favorSource, index, label, source, banner) => {
+            addParsed(parseHeroPetLineup(raw), favorSource, index, label, source, banner);
+        };
+
+        const addTeamList = (list, favorSource, labelPrefix, source) => {
+            if (!Array.isArray(list)) return;
+            if (list.length >= 6 && typeof list[0] === 'number') {
+                addRawTeam(list, favorSource, 0, labelPrefix, source, defaultBanner);
+                return;
+            }
+            for (let i = 0; i < list.length; i++) {
+                addRawTeam(list[i], favorSource, i, `${labelPrefix} ${i + 1}`, source, banners[i] || defaultBanner);
+            }
+        };
+
+        if (baseTeamConfig?.heroes?.length === 5 && baseTeamConfig?.pet) {
+            addParsed(
+                { heroes: baseTeamConfig.heroes.map(Number), pet: Number(baseTeamConfig.pet) },
+                baseTeamConfig.favor || favorData.arena || {},
+                0,
+                'Arena team',
+                'arena',
+                Array.isArray(baseTeamConfig.banners) ? baseTeamConfig.banners[0] : defaultBanner
+            );
+        } else {
+            addRawTeam(teamData.arena, favorData.arena || {}, 0, 'Arena team', 'arena', defaultBanner);
+        }
+
+        for (const team of listGrandArenaAttackTeamCandidates(teamInfo)) {
+            const key = `${team.heroes.join(',')}:${team.pet}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            candidates.push(team);
+        }
+
+        addTeamList(
+            teamData.crossClanDefence_heroes,
+            favorData.crossClanDefence_heroes || {},
+            'CoW defence',
+            'crossClanDefence_heroes'
+        );
+        addTeamList(
+            teamData.clanDefence_heroes,
+            favorData.clanDefence_heroes || {},
+            'GW defence',
+            'clanDefence_heroes'
+        );
+        addRawTeam(teamData.clan_pvp_hero, favorData.clan_pvp_hero || {}, 0, 'GW attack', 'clan_pvp_hero', defaultBanner);
+        addRawTeam(teamData.clan_global_pvp, favorData.clan_global_pvp || {}, 0, 'CoW attack', 'clan_global_pvp', defaultBanner);
+
+        return candidates;
+    }
+
+    async function resolveSimLabPreFightCandidateForOpponent(opponentTeamConfig) {
+        const features = getArenaTrainingFeatures();
+        if (typeof features.resolveSimLabArenaAttackLineup !== 'function') {
+            return null;
+        }
+        try {
+            return await features.resolveSimLabArenaAttackLineup({
+                opponentTeamConfig,
+                minWinRate: 90,
+            });
+        } catch (error) {
+            console.warn('[Pre-fight] SimLab lineup lookup failed (continuing with default teams):', error);
+            return null;
+        }
+    }
+
+    /**
+     * Try hero counter teams (SimLab first, then candidate list) until one passes winThreshold.
+     * simulateFn(candidate, opponentTeamConfig) → { winRate, wins, losses, ... }.
+     */
+    async function pickBestHeroPreFightTeam({
+        teamInfo,
+        baseTeamConfig,
+        opponentTeamConfig,
+        simulateFn,
+        winThreshold,
+        progressPrefix = 'Arena',
+        opponentLabel = '',
+    }) {
+        let candidates = listHeroPreFightCandidates(teamInfo, baseTeamConfig);
+        if (!candidates.length) {
+            candidates.push(baseTeamConfig);
+        }
+        const simLabCandidate = await resolveSimLabPreFightCandidateForOpponent(opponentTeamConfig);
+        if (simLabCandidate) {
+            candidates = [simLabCandidate, ...candidates];
+            console.log(
+                `[Pre-fight] SimLab ${simLabCandidate.simLabWinRate}% loadout prioritized` +
+                (opponentLabel ? ` vs ${opponentLabel}` : '') +
+                ` (simId ${simLabCandidate.simId || 'n/a'})`
+            );
+        }
+
+        console.log(
+            `[Pre-fight] ${candidates.length} candidate team(s)${opponentLabel ? ` vs ${opponentLabel}` : ''}`,
+            candidates.map((c) => `${c.label}=[${c.heroes.join(',')}] pet ${c.pet}`)
+        );
+
+        let best = null;
+        for (let i = 0; i < candidates.length; i++) {
+            const candidate = candidates[i];
+            const label = candidate.label
+                || (candidate.index != null ? `Team ${candidate.index + 1}` : 'Hero team');
+            setProgress(`${progressPrefix}: ${label} ${i + 1}/${candidates.length}`);
+            const sample = await simulateFn(candidate, opponentTeamConfig);
+            console.log(`[Pre-fight] ${label}: ${sample.wins}W/${sample.losses}L (${sample.winRate.toFixed(1)}%)`);
+            if (sample.winRate > winThreshold && (!best || sample.winRate > best.simulationResult.winRate)) {
+                best = { team: candidate, simulationResult: sample, label };
+                if (sample.winRate >= 100) {
+                    return best;
+                }
+            }
+        }
+        return best;
+    }
+
+    const TITAN_COUNTER_ELEMENT = {
+        water: 'earth',
+        fire: 'water',
+        earth: 'fire',
+        dark: 'light',
+        light: 'dark',
+        distortion: 'water',
+    };
+
+    function gwOwnedTitansList(titansById) {
+        if (!titansById || typeof titansById !== 'object') return [];
+        return Object.values(titansById)
+            .map((t) => ({ id: Number(t?.id), power: Number(t?.power) || 0 }))
+            .filter((t) => Number.isFinite(t.id) && t.id >= 4000 && t.id < 5000);
+    }
+
+    function titanElementFromId(titanId) {
+        const id = Number(titanId);
+        if (!Number.isFinite(id)) return 'unknown';
+        if (id >= 4050 && id < 4060) return 'distortion';
+        if (id >= 4040 && id < 4050) return 'light';
+        if (id >= 4030 && id < 4040) return 'dark';
+        if (id >= 4020 && id < 4030) return 'earth';
+        if (id >= 4010 && id < 4020) return 'fire';
+        if (id >= 4000 && id < 4010) return 'water';
+        return 'unknown';
+    }
+
+    function titanTeamKey(team) {
+        return (team || [])
+            .map(Number)
+            .filter((id) => id >= 4000 && id < 5000)
+            .sort((a, b) => a - b)
+            .join(',');
+    }
+
+    function dominantTitanElement(titanIds) {
+        const counts = {};
+        for (const id of titanIds || []) {
+            const el = titanElementFromId(id);
+            if (el === 'unknown') continue;
+            counts[el] = (counts[el] || 0) + 1;
+        }
+        let best = null;
+        let bestCount = 0;
+        for (const [el, count] of Object.entries(counts)) {
+            if (count > bestCount) {
+                best = el;
+                bestCount = count;
+            }
+        }
+        return best;
+    }
+
+    function buildElementTitanTeam(allTitans, element) {
+        if (!allTitans?.length) return null;
+        const pool = allTitans
+            .filter((t) => titanElementFromId(t.id) === element)
+            .sort((a, b) => (b.power || 0) - (a.power || 0));
+        if (!pool.length) return null;
+        const team = pool.slice(0, 5).map((t) => Number(t.id));
+        if (team.length < 5) {
+            const used = new Set(team);
+            const rest = allTitans
+                .filter((t) => !used.has(Number(t.id)))
+                .sort((a, b) => (b.power || 0) - (a.power || 0));
+            for (const t of rest) {
+                if (team.length >= 5) break;
+                team.push(Number(t.id));
+            }
+        }
+        return team.length === 5 ? team : null;
+    }
+
+    /** Counter-element team first, then other elements with 3+ titans, then the strongest five. Used by ToE and GW. */
+    function listElementalTitanTeams(allTitans, enemyElement) {
+        const candidates = [];
+        const seen = new Set();
+        const push = (element, team) => {
+            if (!team?.length) return;
+            const key = titanTeamKey(team);
+            if (seen.has(key)) return;
+            seen.add(key);
+            candidates.push({ element, team });
+        };
+
+        const primary = TITAN_COUNTER_ELEMENT[enemyElement];
+        if (primary) push(primary, buildElementTitanTeam(allTitans, primary));
+
+        let fallback;
+        if (enemyElement === 'distortion') {
+            fallback = ['fire', 'earth', 'water', 'light', 'dark'];
+        } else if (enemyElement === 'unknown' || !enemyElement) {
+            fallback = ['earth', 'water', 'fire', 'light', 'dark', 'distortion'];
+        } else {
+            fallback = ['water', 'fire', 'earth', 'light', 'dark', 'distortion'];
+        }
+        for (const el of fallback) {
+            if (el === primary) continue;
+            if (allTitans.filter((t) => titanElementFromId(t.id) === el).length < 3) continue;
+            push(el, buildElementTitanTeam(allTitans, el));
+        }
+
+        push('strongest', [...allTitans]
+            .sort((a, b) => (b.power || 0) - (a.power || 0))
+            .slice(0, 5)
+            .map((t) => Number(t.id)));
+        return candidates;
+    }
+
+    /** Saved titan teams plus elemental / strongest teams for GW titan pre-flight sims. */
+    function listGuildWarTitanPreFightCandidates(teamInfo, baseTitans, defenseTitans) {
+        const allTitans = gwOwnedTitansList(teamInfo?.titansById);
+        const candidates = [];
+        const seen = new Set();
+        const add = (label, titans) => {
+            const ids = (Array.isArray(titans) ? titans : [])
+                .map(Number)
+                .filter((id) => id >= 4000 && id < 5000)
+                .slice(0, 5);
+            if (ids.length !== 5) return;
+            const key = titanTeamKey(ids);
+            if (!key || seen.has(key)) return;
+            seen.add(key);
+            candidates.push({ label, titans: ids });
+        };
+
+        add('GW titan team', baseTitans);
+        const arenaTitans = teamInfo?.teams?.titan_arena;
+        if (Array.isArray(arenaTitans) && arenaTitans.length >= 5) {
+            add('Titan Arena team', arenaTitans.slice(0, 5));
+        }
+
+        for (const { element, team } of listElementalTitanTeams(allTitans, dominantTitanElement(defenseTitans))) {
+            add(element === 'strongest' ? 'Strongest titans' : `Counter ${element}`, team);
+        }
+
+        return candidates;
+    }
+
+    async function pickBestGuildWarTitanPreFightTeam({
+        teamInfo,
+        baseTitans,
+        opponentTeam,
+        simulateFn,
+        winThreshold,
+        progressPrefix,
+        opponentLabel,
+    }) {
+        const defenseTitans = opponentTeam?.titans || [];
+        const candidates = listGuildWarTitanPreFightCandidates(teamInfo, baseTitans, defenseTitans);
+        if (!candidates.length) {
+            return null;
+        }
+        console.log(
+            `[GUILD_WAR] Titan pre-fight: ${candidates.length} candidate team(s)` +
+            (opponentLabel ? ` vs ${opponentLabel}` : ''),
+            candidates.map((c) => `${c.label}=[${c.titans.join(',')}]`)
+        );
+        let best = null;
+        for (let i = 0; i < candidates.length; i++) {
+            const candidate = candidates[i];
+            setProgress(`${progressPrefix}: ${candidate.label} ${i + 1}/${candidates.length}`);
+            const sample = await simulateFn({ titans: candidate.titans }, opponentTeam);
+            console.log(
+                `[GUILD_WAR] Titan ${candidate.label}: ${sample.wins}W/${sample.losses}L ` +
+                `(${sample.winRate.toFixed(1)}%)`
+            );
+            if (sample.winRate > winThreshold && (!best || sample.winRate > best.simulationResult.winRate)) {
+                best = {
+                    team: { titans: candidate.titans },
+                    simulationResult: sample,
+                    label: candidate.label,
+                };
+                if (sample.winRate >= 100) {
+                    return best;
+                }
+            }
+        }
+        return best;
+    }
+
     // ========== EXECUTE ARENA CLASS ==========
     function executeArena(resolve, reject) {
         this.resolve = resolve;
@@ -4373,31 +4755,21 @@
                     };
                     console.log('[DEMO] Grand arrangement:', arrangement.perm, arrangement.slotRates);
                 } else {
-                    const candidates = this.listArenaPreFightCandidates(myTeamConfig);
-                    if (!candidates.length) {
-                        console.warn('[DEMO] No Arena pre-fight candidates; testing the Arena team only');
-                        candidates.push(myTeamConfig);
-                    }
-                    let chosen = null;
-                    for (let i = 0; i < candidates.length; i++) {
-                        const candidate = candidates[i];
-                        const label = candidate.label || (candidate.index != null ? `Grand team ${candidate.index + 1}` : 'Arena team');
-                        Utils.log('log', `[DEMO] ${label} (${i + 1}/${candidates.length}) vs opponent ${opponentId}: ${getTestFightCount()} local test fights`);
-                        setProgress(`Arena: ${label} ${i + 1}/${candidates.length}`);
-                        const sample = await this.simulateWithDemoBattles(candidate, opponentTeamConfig);
-                        console.log(`[DEMO] ${label}: ${sample.wins}W/${sample.losses}L (${sample.winRate.toFixed(1)}%)`);
-                        if (sample.winRate > CONSTANTS.WIN_RATE_THRESHOLD) {
-                            chosen = { team: candidate, simulationResult: sample, label };
-                            break;
-                        }
-                        console.log(`[DEMO] ${label} below ${CONSTANTS.WIN_RATE_THRESHOLD}%, ${i + 1 < candidates.length ? 'trying next team' : 'no candidates left'}`);
-                    }
+                    const chosen = await pickBestHeroPreFightTeam({
+                        teamInfo: this.teamInfo,
+                        baseTeamConfig: myTeamConfig,
+                        opponentTeamConfig,
+                        winThreshold: CONSTANTS.WIN_RATE_THRESHOLD,
+                        progressPrefix: 'Arena',
+                        opponentLabel: String(opponentId),
+                        simulateFn: (candidate, opponent) => this.simulateWithDemoBattles(candidate, opponent),
+                    });
                     if (!chosen) {
                         return {
                             win: false,
                             skipped: true,
                             winRate: 0,
-                            reason: `all ${candidates.length} Arena pre-fight teams below threshold`
+                            reason: 'all Arena pre-fight teams below threshold',
                         };
                     }
                     attackTeam = chosen.team;
@@ -4456,31 +4828,6 @@
             }
         }
 
-        /** Arena Training hooks — all skipped when Arena Training HwH Ext is not installed. */
-        this.maybeStartSimLabAfterLoss = async function(opponent, attackTeam, battleResult, opponentTeamConfig) {
-            const features = getArenaTrainingFeatures();
-            if (!features.runAfterArenaLoss) {
-                console.log('[ARENA] Arena Training not installed — skipping all Arena Training features (SimLab after loss)');
-                return;
-            }
-
-            setProgress('Arena: loss — starting SimLab with full defender…');
-            try {
-                await features.runAfterArenaLoss({
-                    responseBody: battleResult?.responseBody,
-                    opponent,
-                    attackTeam,
-                    opponentTeamConfig,
-                    reason: 'after Auto Daily loss',
-                });
-                setProgress('Arena: SimLab finished after loss');
-            } catch (error) {
-                // Never fail the Arena task because optional training features errored.
-                console.warn('[ARENA] SimLab after loss failed (continuing Auto Daily):', error);
-                setProgress(`Arena: SimLab after loss failed — ${error?.message || error}`);
-            }
-        };
-
         this.checkTargetRange = async function(targetId) {
             const targetIdStr = String(targetId);
             const apiName = this.arenaType === 'grand' ? 'grandCheckTargetRange' : 'arenaCheckTargetRange';
@@ -4514,21 +4861,7 @@
 
         /** Hero→favor-pet map for one Grand slot (supports flat or per-index favor). */
         this.favorForGrandSlot = function(grandFavor, index, heroes) {
-            let source = grandFavor;
-            if (Array.isArray(grandFavor)) {
-                source = grandFavor[index] || {};
-            } else if (grandFavor && typeof grandFavor === 'object') {
-                const nested = grandFavor[index] ?? grandFavor[String(index)];
-                if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-                    source = nested;
-                }
-            }
-            const favor = {};
-            for (const id of heroes || []) {
-                const petId = source?.[id] ?? source?.[String(id)];
-                if (petId) favor[String(id)] = Number(petId);
-            }
-            return favor;
+            return favorForHeroLineupSlot(grandFavor, index, heroes);
         }
 
         this.mergeGrandFavorForSequence = function(grandFavor, perm, heroTeams) {
@@ -4538,147 +4871,6 @@
                 Object.assign(favor, this.favorForGrandSlot(grandFavor, srcIdx, heroTeams[srcIdx]));
             }
             return favor;
-        }
-
-        this.getArenaBannerList = function() {
-            let banners = [];
-            try {
-                const userInfo = getUserInfo();
-                if (Array.isArray(userInfo?.banners) && userInfo.banners.length) {
-                    banners = userInfo.banners.slice(0, 3);
-                } else if (typeof userInfo?.banners === 'number') {
-                    banners = [userInfo.banners, userInfo.banners, userInfo.banners];
-                } else if (typeof userInfo?.banner === 'number') {
-                    banners = [userInfo.banner, userInfo.banner, userInfo.banner];
-                } else if (Array.isArray(userInfo?.banner) && userInfo.banner.length) {
-                    banners = [userInfo.banner[0], userInfo.banner[0], userInfo.banner[0]];
-                }
-            } catch (e) {
-                console.log('[DEMO] Could not read banners for Arena candidates');
-            }
-            while (banners.length < 3) {
-                banners.push(banners[banners.length - 1] || 1);
-            }
-            return banners;
-        }
-
-        this.parseHeroPetLineup = function(raw) {
-            if (!Array.isArray(raw) || raw.length < 6) return null;
-            const heroes = raw.slice(0, 5).map(Number).filter((id) => Number.isFinite(id) && id > 0 && id < 6000);
-            const pet = Number(raw[5]);
-            if (heroes.length !== 5 || !Number.isFinite(pet) || pet < CONSTANTS.PET_ID_RANGE_MIN) return null;
-            return { heroes, pet };
-        }
-
-        this.listGrandArenaAttackTeams = function() {
-            const grandTeams = this.teamInfo?.teams?.grand || [];
-            const grandFavor = this.teamInfo?.favor?.grand || {};
-            const banners = this.getArenaBannerList();
-            const teams = [];
-            for (let i = 0; i < grandTeams.length; i++) {
-                const parsed = this.parseHeroPetLineup(grandTeams[i]);
-                if (!parsed) continue;
-                teams.push({
-                    index: i,
-                    label: `Grand team ${i + 1}`,
-                    source: 'grand',
-                    heroes: parsed.heroes,
-                    pet: parsed.pet,
-                    favor: this.favorForGrandSlot(grandFavor, i, parsed.heroes),
-                    banners: [banners[i] || 1]
-                });
-            }
-            console.log(`[DEMO] Grand Arena attack teams: ${teams.length}`, teams.map((team) => team.heroes));
-            return teams;
-        }
-
-        /**
-         * Arena pre-fight attack choices: Arena + Grand + CoW defence heroes + GW defence heroes
-         * (+ clan_pvp_hero / clan_global_pvp). Deduped by heroes+pet.
-         */
-        this.listArenaPreFightCandidates = function(arenaTeamConfig) {
-            const teamData = this.teamInfo?.teams || {};
-            const favorData = this.teamInfo?.favor || {};
-            const banners = this.getArenaBannerList();
-            const defaultBanner = banners[0] || 1;
-            const seen = new Set();
-            const candidates = [];
-
-            const addParsed = (parsed, favorSource, index, label, source, banner) => {
-                if (!parsed) return;
-                const key = `${parsed.heroes.join(',')}:${parsed.pet}`;
-                if (seen.has(key)) return;
-                seen.add(key);
-                candidates.push({
-                    index,
-                    label,
-                    source,
-                    heroes: parsed.heroes,
-                    pet: parsed.pet,
-                    favor: this.favorForGrandSlot(favorSource || {}, index, parsed.heroes),
-                    banners: [banner || defaultBanner]
-                });
-            };
-
-            const addRawTeam = (raw, favorSource, index, label, source, banner) => {
-                addParsed(this.parseHeroPetLineup(raw), favorSource, index, label, source, banner);
-            };
-
-            const addTeamList = (list, favorSource, labelPrefix, source) => {
-                if (!Array.isArray(list)) return;
-                // Flat single team: [h,h,h,h,h,pet]
-                if (list.length >= 6 && typeof list[0] === 'number') {
-                    addRawTeam(list, favorSource, 0, labelPrefix, source, defaultBanner);
-                    return;
-                }
-                for (let i = 0; i < list.length; i++) {
-                    addRawTeam(list[i], favorSource, i, `${labelPrefix} ${i + 1}`, source, banners[i] || defaultBanner);
-                }
-            };
-
-            if (arenaTeamConfig?.heroes?.length === 5 && arenaTeamConfig?.pet) {
-                addParsed(
-                    { heroes: arenaTeamConfig.heroes.map(Number), pet: Number(arenaTeamConfig.pet) },
-                    arenaTeamConfig.favor || favorData.arena || {},
-                    0,
-                    'Arena team',
-                    'arena',
-                    Array.isArray(arenaTeamConfig.banners) ? arenaTeamConfig.banners[0] : defaultBanner
-                );
-            } else {
-                addRawTeam(teamData.arena, favorData.arena || {}, 0, 'Arena team', 'arena', defaultBanner);
-            }
-
-            for (const team of this.listGrandArenaAttackTeams()) {
-                const key = `${team.heroes.join(',')}:${team.pet}`;
-                if (seen.has(key)) continue;
-                seen.add(key);
-                candidates.push(team);
-            }
-
-            // Clash of Worlds defence hero teams (crossClanDefence_heroes)
-            addTeamList(
-                teamData.crossClanDefence_heroes,
-                favorData.crossClanDefence_heroes || {},
-                'CoW defence',
-                'crossClanDefence_heroes'
-            );
-            // Guild War defence hero team(s)
-            addTeamList(
-                teamData.clanDefence_heroes,
-                favorData.clanDefence_heroes || {},
-                'GW defence',
-                'clanDefence_heroes'
-            );
-            // Related war attack lineups
-            addRawTeam(teamData.clan_pvp_hero, favorData.clan_pvp_hero || {}, 0, 'GW attack', 'clan_pvp_hero', defaultBanner);
-            addRawTeam(teamData.clan_global_pvp, favorData.clan_global_pvp || {}, 0, 'CoW attack', 'clan_global_pvp', defaultBanner);
-
-            console.log(
-                `[DEMO] Arena pre-fight candidates: ${candidates.length}`,
-                candidates.map((c) => `${c.label}=[${c.heroes.join(',')}] pet ${c.pet}`)
-            );
-            return candidates;
         }
 
         this.getTeamConfiguration = function() {
@@ -5288,8 +5480,14 @@
                     units: myTeam.heroes || [],
                     pet: myTeam.pet || CONSTANTS.DEFAULT_PET_ID
                 };
-                args.banner = 0;
-                args.bannerStones = {};
+                if (myTeam?.source === 'simlab') {
+                    const simBanner = Array.isArray(myTeam.banners) ? myTeam.banners[0] : myTeam.banner;
+                    args.banner = Number(simBanner) > 0 ? Number(simBanner) : 0;
+                    args.bannerStones = this.normalizeBannerStones(myTeam.bannerStones || {});
+                } else {
+                    args.banner = 0;
+                    args.bannerStones = {};
+                }
                 args.favor = myTeam.favor || {};
             }
 
@@ -6016,6 +6214,10 @@
                     return sum + (Number.isFinite(p) ? p : 0);
                 }, 0);
                 const unitIds = typedAlive.map((u) => Number(u.id)).filter((id) => Number.isFinite(id));
+                const petUnit = units.find((u) => (u.type || this.inferUnitType(u)) === 'pet');
+                const petId = petUnit && Number.isFinite(Number(petUnit.id)) ? Number(petUnit.id) : null;
+                const rawBanner = slotData.banner?.id ?? slotData.banner;
+                const bannerId = Number.isFinite(Number(rawBanner)) && Number(rawBanner) > 0 ? Number(rawBanner) : null;
                 const defenderName = slotData.user?.name || slotData.user?.id || '?';
                 const fortMeta = this.getSlotFortMeta(slotId);
 
@@ -6025,6 +6227,8 @@
                     power,
                     unitIds,
                     units: typedAlive,
+                    petId,
+                    bannerId,
                     pointsLeft,
                     defenderName,
                     status: slotData.status,
@@ -6117,28 +6321,28 @@
 
             for (let i = 0; i < candidates.length; i++) {
                 if (beatable.length >= limit) break;
-                const slot = candidates[i];
-                const myPower = slot.isTitan ? myTitanPower : myHeroPower;
-                const prio = this.getFortPriorityRank(slot, warState);
-                const fortTag = slot.isBridge ? 'BRIDGE'
-                    : slot.isBastionUnlock ? `BASTION fort${slot.fortificationId}${anyBastionBeaten ? ' low' : ''}`
-                    : slot.isCitadel ? `CITADEL${anyBastionBeaten ? '' : ' locked'}`
-                    : `fort${slot.fortificationId}`;
-                const label = `slot ${slot.slotId} [${fortTag} p${prio} t${slot.fortTier}] `
-                    + `(${slot.isTitan ? 'titan' : 'hero'}, ${slot.defenderName}, pwr ${slot.power}, alive ${slot.aliveCount})`;
+                let slotEntry = candidates[i];
+                const myPower = slotEntry.isTitan ? myTitanPower : myHeroPower;
+                const prio = this.getFortPriorityRank(slotEntry, warState);
+                const fortTag = slotEntry.isBridge ? 'BRIDGE'
+                    : slotEntry.isBastionUnlock ? `BASTION fort${slotEntry.fortificationId}${anyBastionBeaten ? ' low' : ''}`
+                    : slotEntry.isCitadel ? `CITADEL${anyBastionBeaten ? '' : ' locked'}`
+                    : `fort${slotEntry.fortificationId}`;
+                const label = `slot ${slotEntry.slotId} [${fortTag} p${prio} t${slotEntry.fortTier}] `
+                    + `(${slotEntry.isTitan ? 'titan' : 'hero'}, ${slotEntry.defenderName}, pwr ${slotEntry.power}, alive ${slotEntry.aliveCount})`;
 
                 // Hopeless by power — skip expensive sim (slightly looser with AutoFix)
                 const powerFloor = useAutoFix ? 0.3 : 0.4;
-                if (myPower > 0 && slot.power > 0 && myPower < slot.power * powerFloor) {
+                if (myPower > 0 && slotEntry.power > 0 && myPower < slotEntry.power * powerFloor) {
                     console.log(`[GUILD_WAR] Skip ${label}: power too low (mine ${myPower})`);
                     continue;
                 }
 
                 // Partial defenses (<5): demo teams are unreliable — accept if we clearly outgun remnants
-                if (slot.unitIds.length < 5) {
+                if (slotEntry.unitIds.length < 5) {
                     const partialRatio = useAutoFix ? 0.6 : 0.75;
-                    if (myPower > 0 && slot.power > 0 && myPower >= slot.power * partialRatio) {
-                        beatable.push({ ...slot, winRate: 85 });
+                    if (myPower > 0 && slotEntry.power > 0 && myPower >= slotEntry.power * partialRatio) {
+                        beatable.push({ ...slotEntry, winRate: 85 });
                         console.log(`[GUILD_WAR] ✓ Partial defense outgunned — queued (${beatable.length}/${limit}) ${label}`);
                         continue;
                     }
@@ -6151,37 +6355,54 @@
 
                 try {
                     let sim;
-                    if (slot.isTitan) {
+                    if (slotEntry.isTitan) {
                         if (!titanTeam?.titans || titanTeam.titans.length < 5) {
-                            console.warn('[GUILD_WAR] No titan team — skip titan slot', slot.slotId);
+                            console.warn('[GUILD_WAR] No titan team — skip titan slot', slotEntry.slotId);
                             continue;
                         }
-                        sim = await this.simulateGuildWarTitanBattle(
+                        const pickedTitan = await this.pickBestGuildWarTitanCounterTeam(
                             titanTeam,
-                            { titans: slot.unitIds.slice(0, 5), units: slot.units },
-                            CONSTANTS.SIMULATION_COUNT
+                            slotEntry,
+                            winThreshold,
+                            label
                         );
+                        if (!pickedTitan) {
+                            console.log(`[GUILD_WAR] ✗ No titan counter above ${winThreshold}% — skip`);
+                            continue;
+                        }
+                        sim = pickedTitan.simulationResult;
+                        slotEntry = {
+                            ...slotEntry,
+                            titanTeam: pickedTitan.team,
+                            titanTeamLabel: pickedTitan.label,
+                        };
                     } else {
                         if (!heroTeam?.heroes || heroTeam.heroes.length < 5) {
-                            console.warn('[GUILD_WAR] No hero team — skip hero slot', slot.slotId);
+                            console.warn('[GUILD_WAR] No hero team — skip hero slot', slotEntry.slotId);
                             continue;
                         }
-                        sim = await this.simulateGuildWarHeroBattle(
+                        const oppTeam = this.buildGuildWarHeroOpponentTeam(slotEntry);
+                        const picked = await this.pickBestGuildWarHeroCounterTeam(
                             heroTeam,
-                            {
-                                heroes: slot.unitIds.slice(0, 5),
-                                pet: CONSTANTS.DEFAULT_PET_ID,
-                                favor: {},
-                                banner: 1,
-                            },
-                            CONSTANTS.SIMULATION_COUNT
+                            oppTeam,
+                            winThreshold,
+                            label
                         );
+                        if (!picked) {
+                            console.log(`[GUILD_WAR] ✗ No hero counter above ${winThreshold}% — skip`);
+                            continue;
+                        }
+                        sim = picked.simulationResult;
+                        slotEntry = { ...slotEntry, heroTeam: picked.team, heroTeamLabel: picked.label };
                     }
 
                     console.log(`[GUILD_WAR] ${label}: ${sim.wins}W/${sim.losses}L (${sim.winRate.toFixed(1)}%)`);
                     if (sim.winRate > winThreshold) {
-                        beatable.push({ ...slot, winRate: sim.winRate });
-                        console.log(`[GUILD_WAR] ✓ Beatable — queued (${beatable.length}/${limit})`);
+                        beatable.push({ ...slotEntry, winRate: sim.winRate });
+                        const teamNote = slotEntry.heroTeamLabel
+                            ? ` [${slotEntry.heroTeamLabel}]`
+                            : (slotEntry.titanTeamLabel ? ` [${slotEntry.titanTeamLabel}]` : '');
+                        console.log(`[GUILD_WAR] ✓ Beatable${teamNote} — queued (${beatable.length}/${limit})`);
                     } else {
                         console.log(`[GUILD_WAR] ✗ Below ${winThreshold}% — skip`);
                     }
@@ -6264,8 +6485,8 @@
                     );
                     const outcome = await this.attackSlot(target.slotId, {
                         skipSim: true,
-                        heroTeam,
-                        titanTeam,
+                        heroTeam: target.heroTeam || heroTeam,
+                        titanTeam: target.titanTeam || titanTeam,
                         useAutoFix,
                     });
                     if (outcome?.win !== false) {
@@ -6404,29 +6625,32 @@
                 if (myPower > 0 && oppPower > 0 && myPower < (oppPower * 0.5)) {
                     throw new Error(`Skipped: Power check failed (my ${myPower} vs enemy ${oppPower})`);
                 }
-                if (isTitanBattle) {
-                    const oppTeam = {
-                        titans: (slotMeta?.unitIds || []).slice(0, 5),
-                        units: slotMeta?.units,
-                    };
-                    if (oppTeam.titans.length >= 5) {
-                        const sim = await this.simulateGuildWarTitanBattle(teamConfig, oppTeam, CONSTANTS.SIMULATION_COUNT);
-                        if (sim.winRate <= winThreshold) {
-                            throw new Error(`Skipped: Win rate ${sim.winRate.toFixed(2)}% below threshold`);
-                        }
+                if (isTitanBattle && slotMeta) {
+                    const baseTitanTeam = options.titanTeam || this.getTitanTeamConfiguration();
+                    const pickedTitan = await this.pickBestGuildWarTitanCounterTeam(
+                        baseTitanTeam,
+                        slotMeta,
+                        winThreshold,
+                        `slot ${slotId}`
+                    );
+                    if (!pickedTitan) {
+                        throw new Error(`Skipped: No titan counter above ${winThreshold}% win rate`);
                     }
-                } else {
-                    const oppTeam = {
-                        heroes: (slotMeta?.unitIds || []).slice(0, 5),
-                        pet: CONSTANTS.DEFAULT_PET_ID,
-                        favor: {},
-                        banner: 1,
-                    };
+                    teamConfig = pickedTitan.team;
+                } else if (slotMeta) {
+                    const baseHeroTeam = options.heroTeam || this.getHeroTeamConfiguration();
+                    const oppTeam = this.buildGuildWarHeroOpponentTeam(slotMeta);
                     if (oppTeam.heroes.length >= 5) {
-                        const sim = await this.simulateGuildWarHeroBattle(teamConfig, oppTeam, CONSTANTS.SIMULATION_COUNT);
-                        if (sim.winRate <= winThreshold) {
-                            throw new Error(`Skipped: Win rate ${sim.winRate.toFixed(2)}% below threshold`);
+                        const picked = await this.pickBestGuildWarHeroCounterTeam(
+                            baseHeroTeam,
+                            oppTeam,
+                            winThreshold,
+                            `slot ${slotId}`
+                        );
+                        if (!picked) {
+                            throw new Error(`Skipped: No hero counter above ${winThreshold}% win rate`);
                         }
+                        teamConfig = picked.team;
                     }
                 }
             }
@@ -6512,6 +6736,120 @@
             }
             console.log(`Slot ${slotId} attack completed (${ended.win ? 'WIN' : 'LOSS/unknown'})`);
             return { win: ended.win || battleResult.win, result: ended.response, calc: battleResult };
+        }
+
+        this.buildGuildWarHeroOpponentTeam = function(slot) {
+            const heroes = (slot?.unitIds || []).slice(0, 5);
+            let pet = Number.isFinite(Number(slot?.petId)) && Number(slot.petId) >= CONSTANTS.PET_ID_RANGE_MIN
+                ? Number(slot.petId)
+                : CONSTANTS.DEFAULT_PET_ID;
+            if (pet === CONSTANTS.DEFAULT_PET_ID) {
+                for (const u of slot?.units || []) {
+                    const t = u.type || this.inferUnitType(u);
+                    if (t === 'pet') {
+                        pet = Number(u.id);
+                        break;
+                    }
+                }
+            }
+            const banner = Number.isFinite(Number(slot?.bannerId)) && Number(slot.bannerId) > 0
+                ? Number(slot.bannerId)
+                : 1;
+            return {
+                heroes,
+                pet,
+                favor: {},
+                banner,
+                bannerStones: {},
+            };
+        }
+
+        this.buildGuildWarTitanOpponentTeam = function(slotEntry) {
+            const titans = (slotEntry?.unitIds || []).slice(0, 5).map(Number).filter((id) => id >= 4000);
+            return {
+                titans,
+                units: slotEntry?.units,
+            };
+        }
+
+        /**
+         * ToE-style titan counter: Arena Training my-power counter (90%+), else elemental pre-flight teams.
+         */
+        this.pickBestGuildWarTitanCounterTeam = async function(baseTitanTeam, slotEntry, winThreshold, opponentLabel = '') {
+            if (!baseTitanTeam?.titans?.length) return null;
+            const oppTeam = this.buildGuildWarTitanOpponentTeam(slotEntry);
+            if (oppTeam.titans.length < 5) return null;
+
+            const simulate = (myTeam, opponent) => this.simulateGuildWarTitanBattle(
+                myTeam,
+                opponent,
+                CONSTANTS.SIMULATION_COUNT
+            );
+            const progressPrefix = I18N('GUILD_WAR');
+            const features = getArenaTrainingFeatures();
+
+            if (typeof features.resolveGuildWarTitanAttackLineup === 'function') {
+                try {
+                    setProgress(`${progressPrefix}: Arena Training titan counter…`);
+                    const atPick = await features.resolveGuildWarTitanAttackLineup({
+                        defenseTitans: oppTeam.titans,
+                        minWinRate: 90,
+                        runTraining: true,
+                        label: opponentLabel || 'Guild War slot',
+                        logContext: opponentLabel,
+                    });
+                    if (atPick?.titans?.length === 5) {
+                        const sim = await simulate({ titans: atPick.titans }, oppTeam);
+                        console.log(
+                            `[GUILD_WAR] Arena Training ${atPick.label} (${Number(atPick.winRate).toFixed(0)}% stored): ` +
+                            `${sim.wins}W/${sim.losses}L (${sim.winRate.toFixed(1)}% GW sim)`
+                        );
+                        if (sim.winRate > winThreshold) {
+                            return {
+                                team: { titans: atPick.titans.map(Number) },
+                                simulationResult: sim,
+                                label: atPick.label || 'My power counter',
+                            };
+                        }
+                        console.log(
+                            `[GUILD_WAR] Arena Training counter below ${winThreshold}% in GW sim — trying pre-flight teams`
+                        );
+                    } else {
+                        console.log('[GUILD_WAR] No Arena Training my-power counter (90%+) — trying pre-flight teams');
+                    }
+                } catch (error) {
+                    console.warn('[GUILD_WAR] Arena Training titan counter lookup failed:', error);
+                }
+            }
+
+            return pickBestGuildWarTitanPreFightTeam({
+                teamInfo: this.teamInfo,
+                baseTitans: baseTitanTeam.titans,
+                opponentTeam: oppTeam,
+                winThreshold,
+                progressPrefix,
+                opponentLabel,
+                simulateFn: simulate,
+            });
+        }
+
+        /** Same counter selection as Arena daily (candidates + SimLab + demo sim). */
+        this.pickBestGuildWarHeroCounterTeam = async function(baseHeroTeam, opponentTeam, winThreshold, opponentLabel = '') {
+            if (!baseHeroTeam?.heroes?.length) return null;
+            if (!opponentTeam?.heroes?.length) return null;
+            return pickBestHeroPreFightTeam({
+                teamInfo: this.teamInfo,
+                baseTeamConfig: baseHeroTeam,
+                opponentTeamConfig: opponentTeam,
+                winThreshold,
+                progressPrefix: I18N('GUILD_WAR'),
+                opponentLabel,
+                simulateFn: (candidate, opponent) => this.simulateGuildWarHeroBattle(
+                    candidate,
+                    opponent,
+                    CONSTANTS.SIMULATION_COUNT
+                ),
+            });
         }
 
         /** Guild War hero attack team; falls back to Arena. */
@@ -7404,7 +7742,6 @@
                         return;
                     }
                     
-                    const endResults = {};
                     let isAllWin = true;
                     for (let r of results) {
                         if (!r || !r.result) {
@@ -8268,29 +8605,14 @@
         let allTitans = [];
         let triedTeamsByRival = {};
         let triedTeamsListByRival = {};
-        /** Best predicted enemy-damage loss per rival (team key → score) for AutoFix target selection. */
-        let bestLossByRival = {};
-        /** After re-starting the max-damage counter team, skip further switches and AutoFix that battle. */
-        let autoFixBestTeamPending = false;
         let currentRival = 0;
-        let attempts = 0;
         let isCheckCurrentTier = false;
         let currTier = 0;
-        let countRivalsTier = 0;
         /** Saved team plus one trained retry. A later pass will not attack this rival again. */
         const TOE_MAX_FAILS_PER_RIVAL = 2;
         let toeRivalFails = {};
         let toeEnded = false;
         let toeModeOpened = false;
-
-        const TOE_COUNTER_ELEMENT = {
-            water: 'earth',
-            fire: 'water',
-            earth: 'fire',
-            dark: 'light',
-            light: 'dark',
-            distortion: 'water',
-        };
 
         const callsStart = {
             calls: [{
@@ -8387,223 +8709,6 @@
 
         function startAgain() {
             send(callsStart, startTitanArena);
-        }
-
-        function toeTitanElement(id) {
-            id = Number(id);
-            if (id < 4010) return 'water';
-            if (id < 4020) return 'fire';
-            if (id < 4030) return 'earth';
-            if (id < 4040) return 'dark';
-            if (id < 4050) return 'light';
-            if (id < 4060) return 'distortion';
-            return 'unknown';
-        }
-
-        function toeTeamKey(team) {
-            return (team || []).map(Number).filter(Boolean).sort((a, b) => a - b).join(',');
-        }
-
-        function toeGetDefenderIds(battle) {
-            const raw = battle?.defenders?.[0] ?? battle?.defenders ?? {};
-            const ids = [];
-            const pushId = (v) => {
-                const id = Number(v?.id ?? v);
-                if (id >= 4000 && id < 5000) ids.push(id);
-            };
-            if (Array.isArray(raw)) {
-                for (const entry of raw) {
-                    if (entry && typeof entry === 'object' && !Array.isArray(entry) && entry.id == null) {
-                        Object.values(entry).forEach(pushId);
-                    } else {
-                        pushId(entry);
-                    }
-                }
-            } else if (raw && typeof raw === 'object') {
-                Object.values(raw).forEach(pushId);
-            }
-            return ids;
-        }
-
-        function toeDominantElement(ids) {
-            const counts = {};
-            for (const id of ids) {
-                const el = toeTitanElement(id);
-                if (el === 'unknown') continue;
-                counts[el] = (counts[el] || 0) + 1;
-            }
-            let best = null;
-            let bestCount = 0;
-            for (const [el, count] of Object.entries(counts)) {
-                if (count > bestCount) {
-                    best = el;
-                    bestCount = count;
-                }
-            }
-            return best;
-        }
-
-        function toeBuildElementTeam(element) {
-            if (!allTitans.length) return null;
-            const pool = allTitans
-                .filter((t) => toeTitanElement(t.id) === element)
-                .sort((a, b) => (b.power || 0) - (a.power || 0));
-            if (!pool.length) return null;
-            const team = pool.slice(0, 5).map((t) => Number(t.id));
-            if (team.length < 5) {
-                const used = new Set(team);
-                const rest = allTitans
-                    .filter((t) => !used.has(Number(t.id)))
-                    .sort((a, b) => (b.power || 0) - (a.power || 0));
-                for (const t of rest) {
-                    if (team.length >= 5) break;
-                    team.push(Number(t.id));
-                }
-            }
-            return team;
-        }
-
-        function toeCounterTeamCandidates(enemyElement) {
-            const candidates = [];
-            const seen = new Set();
-            const push = (element, team) => {
-                if (!team?.length) return;
-                const key = toeTeamKey(team);
-                if (seen.has(key)) return;
-                seen.add(key);
-                candidates.push({ element, team });
-            };
-
-            const primary = TOE_COUNTER_ELEMENT[enemyElement];
-            if (primary) {
-                push(primary, toeBuildElementTeam(primary));
-            }
-
-            let fallback;
-            if (enemyElement === 'distortion') {
-                fallback = ['fire', 'earth', 'water', 'light', 'dark'];
-            } else if (enemyElement === 'unknown' || !enemyElement) {
-                fallback = ['earth', 'water', 'fire', 'light', 'dark', 'distortion'];
-            } else {
-                fallback = ['water', 'fire', 'earth', 'light', 'dark', 'distortion'];
-            }
-            for (const el of fallback) {
-                if (el === primary) continue;
-                const pureCount = allTitans.filter((t) => toeTitanElement(t.id) === el).length;
-                if (pureCount < 3) continue;
-                push(el, toeBuildElementTeam(el));
-            }
-
-            const strongest = [...allTitans]
-                .sort((a, b) => (b.power || 0) - (a.power || 0))
-                .slice(0, 5)
-                .map((t) => Number(t.id));
-            push('strongest', strongest);
-            return candidates;
-        }
-
-        /** Higher = more damage to enemy (same idea as HWHAutoFixBattleExt BestOrWin). Wins score highest. */
-        function toeEnemyDamageScore(calcResult) {
-            if (calcResult?.result?.win) return 1e6;
-            const battle = calcResult?.battleData || calcResult;
-            const beforeRaw = battle?.defenders?.[0] ?? battle?.defenders ?? {};
-            const afterRaw = calcResult?.progress?.[0]?.defenders?.heroes
-                ?? calcResult?.progress?.[0]?.defenders
-                ?? {};
-            const beforeTeam = beforeRaw && typeof beforeRaw === 'object' && !Array.isArray(beforeRaw)
-                ? beforeRaw
-                : {};
-            const afterTeam = afterRaw && typeof afterRaw === 'object' && !Array.isArray(afterRaw)
-                ? afterRaw
-                : {};
-            const beforeKeys = Object.keys(beforeTeam);
-            if (!beforeKeys.length) return 0;
-
-            let beforeSum = 0;
-            let afterSum = 0;
-            for (const id of beforeKeys) {
-                const before = beforeTeam[id];
-                let beforeFactor = 1;
-                const state = before?.state;
-                if (state && state.hp > 0) {
-                    beforeFactor = (state.hp / before.hp) + (state.energy / 1e3) * 0.05;
-                }
-                beforeSum += beforeFactor;
-
-                const after = afterTeam[id];
-                let afterFactor = 0;
-                if (after && after.hp > 0) {
-                    const baseHp = before?.hp || after.hp;
-                    afterFactor = (after.hp / baseHp) + ((after.energy || 0) / 1e3) * 0.05;
-                }
-                afterSum += afterFactor;
-            }
-            if (!(beforeSum > 0)) return 0;
-            return 100 - Math.floor((afterSum / beforeSum) * 1e4) / 100;
-        }
-
-        function toeRecordLossCandidate(calcResult) {
-            if (!isHwhAutoFixEnabled() || !calcResult) return;
-            const rivalId = String(currentRival);
-            const score = toeEnemyDamageScore(calcResult);
-            const prev = bestLossByRival[rivalId];
-            if (prev && !(score > prev.score)) {
-                console.log('[ToE] Loss candidate score', score, '<= best', prev.score, titan_arena);
-                return;
-            }
-            bestLossByRival[rivalId] = {
-                score,
-                team: (titan_arena || []).map(Number),
-                element: prev?.element || 'tracked',
-            };
-            console.log('[ToE] Best enemy-damage candidate', score, '% team', titan_arena);
-        }
-
-        function trySwitchTitanTeam(battleResult) {
-            if (!allTitans.length) return false;
-            const rivalId = String(currentRival);
-            if (!triedTeamsByRival[rivalId]) {
-                triedTeamsByRival[rivalId] = new Set();
-            }
-            const tried = triedTeamsByRival[rivalId];
-            tried.add(toeTeamKey(titan_arena));
-
-            const battle = battleResult?.battleData || battleResult;
-            const defenderIds = toeGetDefenderIds(battle);
-            const enemyElement = toeDominantElement(defenderIds);
-            console.log('[ToE] Stuck — current team', titan_arena, 'vs', enemyElement || 'unknown', defenderIds);
-
-            const candidates = toeCounterTeamCandidates(enemyElement || 'unknown');
-            for (const { element, team } of candidates) {
-                const key = toeTeamKey(team);
-                if (tried.has(key)) continue;
-                tried.add(key);
-                titan_arena = team;
-                setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>⇄ ${element}`);
-                console.log('[ToE] Switching attack team to', element, team);
-                attempts = +currentRival;
-                titanArenaStartBattle(currentRival);
-                return true;
-            }
-            console.log('[ToE] No more counter teams to try for rival', rivalId);
-            return false;
-        }
-
-        /** Re-start the max-damage counter (if not current) so AutoFix salvages that snapshot, not the last try. */
-        function toeRestartBestDamageTeamForAutoFix() {
-            if (!isHwhAutoFixEnabled()) return false;
-            const rivalId = String(currentRival);
-            const best = bestLossByRival[rivalId];
-            if (!best?.team?.length) return false;
-            if (toeTeamKey(best.team) === toeTeamKey(titan_arena)) return false;
-
-            titan_arena = best.team.map(Number);
-            autoFixBestTeamPending = true;
-            setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>⇄ best dmg ${best.score}%`);
-            console.log('[ToE] Re-starting max-damage team for AutoFix', best.score, titan_arena);
-            attempts = +currentRival;
-            titanArenaStartBattle(currentRival);
-            return true;
         }
 
         function startTitanArena(data) {
@@ -8720,7 +8825,6 @@
                 titanArenaGetStatus();
                 return;
             }
-            countRivalsTier = finishListBattle.length;
             roundRivals();
         }
 
@@ -8738,9 +8842,6 @@
                 roundRivals();
                 return;
             }
-            attempts = +currentRival;
-            autoFixBestTeamPending = false;
-            delete bestLossByRival[String(currentRival)];
             titanArenaStartBattle(currentRival);
         }
 
@@ -8770,7 +8871,7 @@
         function recordToeTriedTeam(rivalId, team) {
             const ids = toeAttackIds(team);
             if (ids.length !== 5) return;
-            const key = toeTeamKey(ids);
+            const key = titanTeamKey(ids);
             const set = getToeTriedSet(rivalId);
             if (!set.has(key)) {
                 set.add(key);
@@ -8802,7 +8903,7 @@
             const enqueue = (item) => {
                 const ids = toeAttackIds(item?.titans);
                 if (ids.length !== 5) return;
-                const key = toeTeamKey(ids);
+                const key = titanTeamKey(ids);
                 if (!key || queuedKeys.has(key)) return;
                 queuedKeys.add(key);
                 queue.push({
@@ -8864,8 +8965,8 @@
 
             // Append local elemental counter teams as final fallback strategies.
             if (allTitans.length) {
-                const enemyElement = defenseTitans.length ? toeDominantElement(defenseTitans) : 'unknown';
-                for (const { element, team } of toeCounterTeamCandidates(enemyElement || 'unknown')) {
+                const enemyElement = defenseTitans.length ? dominantTitanElement(defenseTitans) : 'unknown';
+                for (const { element, team } of listElementalTitanTeams(allTitans, enemyElement || 'unknown')) {
                     enqueue({
                         titans: team,
                         strategy: 'element-counter',
@@ -8994,7 +9095,7 @@
                 });
                 const picked = toeAttackIds(plan?.titans);
                 if (picked.length !== 5) return { titans: savedTeam, plan: null };
-                const switched = toeTeamKey(picked) !== toeTeamKey(savedTeam);
+                const switched = titanTeamKey(picked) !== titanTeamKey(savedTeam);
                 if (switched && (plan.reason === 'max-suggest-cached' || plan.reason === 'max-suggest-train' || plan.reason === 'max-suggest')) {
                     const gapText = Number.isFinite(plan.gap) ? `Δ${plan.gap.toFixed(0)}pp` : '';
                     const label = plan.label ? ` · ${plan.label}` : '';
@@ -9023,7 +9124,7 @@
             try {
                 setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>feasibility…`);
                 const { titans: attackTeam, switched } = await pickToeAttackTitans(rivalId, savedTeam);
-                const initialKey = toeTeamKey(attackTeam);
+                const initialKey = titanTeamKey(attackTeam);
 
                 if (triedSet.has(initialKey)) {
                     console.log('[ToE] initial team already failed this rival — going straight to counter strategies', {
@@ -9096,137 +9197,6 @@
                 if (toeRecordBattleFailure(rivalId, error?.message || 'attack failed')) return;
                 roundRivals();
             });
-        }
-
-        function calcResult(data) {
-            if (!data?.results?.[0]?.result?.response?.battle) {
-                console.error('[ToE] calcResult missing battle', data);
-                roundRivals();
-                return;
-            }
-            const battlesInfo = data.results[0].result.response.battle;
-            if (attempts == currentRival) {
-                preCalcBattle(battlesInfo);
-                return;
-            }
-            if (attempts > 0) {
-                attempts--;
-                if (hasUltReseed(battlesInfo)) {
-                    const rival = battlesInfo.typeId ?? currentRival;
-                    console.log('[ToE] ultReseed — new start instead of local recalc, attempts left', attempts);
-                    titanArenaStartBattle(rival);
-                    return;
-                }
-                calcBattleResult(battlesInfo).then(resultCalcBattle);
-                return;
-            }
-            roundRivals();
-        }
-
-        async function resultCalcBattle(resultBattle) {
-            if (resultBattle.result.win || !attempts) {
-                let { progress, result } = resultBattle;
-                const battleData = resultBattle.battleData;
-                if (isHwhAutoFixEnabled() && !result?.win && battleData) {
-                    const salvaged = await salvageWithHwhFixBattle(battleData, {
-                        mode: 'pvp',
-                        label: 'ToE',
-                        durationMs: 120000,
-                        maxCount: 500,
-                    });
-                    if (salvaged?.win) {
-                        result = salvaged.result;
-                        progress = salvaged.progress;
-                    }
-                }
-                const endArgs = finalizeToeEndBattleArgs(battleData, { progress, result });
-                if (!endArgs.rivalId) {
-                    endArgs.rivalId = String(currentRival);
-                }
-                titanArenaEndBattle(endArgs);
-                return;
-            }
-            titanArenaStartBattle(resultBattle.battleData.typeId);
-        }
-
-        function getBattleInfo(battle, isRandSeed) {
-            return runToeBattleCalc(BattleCalc, battle, {
-                randomizeSeed: !!isRandSeed,
-                requireReseedProof: false,
-            });
-        }
-
-        function preCalcBattle(battle) {
-            const actions = [getBattleInfo(battle, false)];
-            const countTestBattle = getInput('countTestBattle');
-            for (let i = 0; i < countTestBattle; i++) {
-                actions.push(getBattleInfo(battle, true));
-            }
-            Promise.all(actions).then(resultPreCalcBattle);
-        }
-
-        function resultPreCalcBattle(e) {
-            const wins = e.map((n) => n.result.win);
-            const firstBattle = e.shift();
-            const countWin = wins.reduce((w, s) => w + s, 0);
-            const countTestBattle = getInput('countTestBattle');
-            console.log('[ToE] resultPreCalcBattle', `${countWin}/${countTestBattle}`);
-            if (countWin > 0) {
-                autoFixBestTeamPending = false;
-                attempts = getInput('countAutoBattle');
-                resultCalcBattle(firstBattle);
-                return;
-            }
-
-            // Already re-started the max-damage counter — AutoFix this snapshot (do not switch again).
-            if (autoFixBestTeamPending) {
-                autoFixBestTeamPending = false;
-                toeRecordLossCandidate(firstBattle);
-                attempts = 0;
-                resultCalcBattle(firstBattle);
-                return;
-            }
-
-            // Track enemy-damage across counter tries so AutoFix targets the best combo, not the last.
-            toeRecordLossCandidate(firstBattle);
-
-            // 0 predicted wins → switch elemental attack team and retry same rival
-            if (trySwitchTitanTeam(firstBattle)) {
-                return;
-            }
-
-            // Counters exhausted: if a earlier combo did more damage, re-start that team before AutoFix.
-            if (toeRestartBestDamageTeamForAutoFix()) {
-                return;
-            }
-
-            attempts = 0;
-            resultCalcBattle(firstBattle);
-        }
-
-        function titanArenaEndBattle(args) {
-            send({
-                calls: [{
-                    name: 'titanArenaEndBattle',
-                    args,
-                    ident: 'body'
-                }]
-            }, resultTitanArenaEndBattle);
-        }
-
-        function resultTitanArenaEndBattle(e) {
-            const resp = e?.results?.[0]?.result?.response;
-            if (e?.error || !resp) {
-                console.warn('[ToE] endBattle failed or empty response', e?.error || e);
-                roundRivals();
-                return;
-            }
-            const attackScore = resp.attackScore ?? resp.attackScoreEarned ?? resp.scoreEarned;
-            const scoreLabel = attackScore != null ? attackScore : 'OK';
-            const numReval = countRivalsTier - finishListBattle.length;
-            setProgress(`${I18N('TITAN_ARENA')}: Level ${currTier} </br>Battles: ${numReval}/${countRivalsTier} - ${scoreLabel}`);
-            console.log('[ToE] endBattle', numReval + '/' + countRivalsTier, attempts, attackScore != null ? `score ${attackScore}` : '');
-            roundRivals();
         }
 
         function titanArenaGetStatus() {
@@ -9670,14 +9640,6 @@
             epicBrawlMode: (mode === 'hero' || mode === 'titan' || mode === 'auto') ? mode : defaults.epicBrawlMode,
             cosmicSalvageEnabled: state.cosmicSalvageEnabled !== false,
             guildWarSalvageEnabled: state.guildWarSalvageEnabled !== false,
-        };
-    }
-
-    function getDefaultToeSettingsState() {
-        return {
-            powerMaxGapPoints: DEFAULT_TOE_POWER_MAX_GAP,
-            trainCacheMaxAgeDays: 7,
-            trainMaxCacheMaxAgeDays: 30,
         };
     }
 
