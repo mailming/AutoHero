@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.134
+// @version      3.5.135
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -17,7 +17,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.134";
+    const EXTENSION_VERSION = "3.5.135";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -4039,6 +4039,7 @@
     async function resolveSimLabPreFightCandidateForOpponent(opponentTeamConfig) {
         const features = getArenaTrainingFeatures();
         if (typeof features.resolveSimLabArenaAttackLineup !== 'function') {
+            console.log('[Pre-fight] SimLab lookup skipped — Arena Training resolveSimLabArenaAttackLineup not available');
             return null;
         }
         try {
@@ -4053,7 +4054,8 @@
     }
 
     /**
-     * Try hero counter teams (SimLab first, then candidate list) until one passes winThreshold.
+     * Check SimLab first for a 90%+ my-power counter; if found, use it directly without pre-fight sims.
+     * Otherwise test all hero counter candidates and return the highest win rate above winThreshold.
      * simulateFn(candidate, opponentTeamConfig) → { winRate, wins, losses, ... }.
      */
     async function pickBestHeroPreFightTeam({
@@ -4065,18 +4067,40 @@
         progressPrefix = 'Arena',
         opponentLabel = '',
     }) {
-        let candidates = listHeroPreFightCandidates(teamInfo, baseTeamConfig);
-        if (!candidates.length) {
-            candidates.push(baseTeamConfig);
-        }
+        setProgress(`${progressPrefix}: checking SimLab…`);
         const simLabCandidate = await resolveSimLabPreFightCandidateForOpponent(opponentTeamConfig);
         if (simLabCandidate) {
-            candidates = [simLabCandidate, ...candidates];
+            const winRate = Number(simLabCandidate.simLabWinRate) || 90;
+            const wins = Number(simLabCandidate.wins) || 0;
+            const losses = Number(simLabCandidate.losses) || 0;
+            const label = simLabCandidate.label || `SimLab ${winRate.toFixed(0)}%`;
             console.log(
-                `[Pre-fight] SimLab ${simLabCandidate.simLabWinRate}% loadout prioritized` +
+                `[Pre-fight] Using ${label} loadout directly (skipping pre-fight tests)` +
                 (opponentLabel ? ` vs ${opponentLabel}` : '') +
                 ` (simId ${simLabCandidate.simId || 'n/a'})`
             );
+            setProgress(`${progressPrefix}: ${label}`);
+            return {
+                team: simLabCandidate,
+                simulationResult: {
+                    total: wins + losses,
+                    wins,
+                    losses,
+                    winRate,
+                    averageBattleTime: 0,
+                },
+                label,
+            };
+        }
+        console.log(
+            `[Pre-fight] SimLab: no 90%+ my-power match` +
+            (opponentLabel ? ` vs ${opponentLabel}` : '') +
+            ' — running pre-fight tests'
+        );
+
+        const candidates = listHeroPreFightCandidates(teamInfo, baseTeamConfig);
+        if (!candidates.length) {
+            candidates.push(baseTeamConfig);
         }
 
         console.log(
