@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.135
+// @version      3.5.136
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -17,7 +17,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.135";
+    const EXTENSION_VERSION = "3.5.136";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -4661,43 +4661,49 @@
         this.executeTopOpponent = async function() {
             const MAX_REFRESH = 6;
             let refreshes = 0;
-            let lastOpponentId = null;
+            /** Every opponent already pre-fight checked this run — never check the same player twice. */
+            const checkedOpponentIds = new Set();
             const arenaName = this.arenaType === 'grand' ? 'Grand Arena' : 'Arena';
             const findApi = this.arenaType === 'grand' ? 'grandFindEnemies' : 'arenaFindEnemies';
 
-            const rollAgain = async (reason, opponentId) => {
+            /** Highest-ranked opponent in the current list that has not been checked yet. */
+            const nextUncheckedOpponent = () => (this.opponents || []).find((o) => (
+                o?.opponent?.id != null && !checkedOpponentIds.has(String(o.opponent.id))
+            ));
+
+            /** Call the find API again (up to MAX_REFRESH times) to get a fresh opponent list. */
+            const refreshOpponents = async (reason) => {
                 if (refreshes >= MAX_REFRESH) {
-                    console.log(`[EXECUTE] Stopping ${arenaName} refresh after ${refreshes} (${reason}, ${opponentId || 'none'})`);
+                    console.log(`[EXECUTE] Stopping ${arenaName} refresh after ${refreshes} (${reason})`);
                     this.end(`No suitable opponent (refreshed ${refreshes})`);
                     return false;
                 }
                 refreshes++;
                 console.log(`[EXECUTE] ${reason} — ${findApi} ${refreshes}/${MAX_REFRESH}`);
                 setProgress(`${arenaName}: ${reason}, finding new opponents ${refreshes}/${MAX_REFRESH}`);
-                const next = await this.refreshArenaOpponents();
-                console.log('[EXECUTE] New lowest', next ? { id: next.opponent.id, place: next.rank, same: String(next.opponent.id) === String(opponentId) } : null);
+                await this.refreshArenaOpponents();
+                console.log('[EXECUTE] Refreshed list', {
+                    total: (this.opponents || []).length,
+                    unchecked: (this.opponents || []).filter((o) => !checkedOpponentIds.has(String(o?.opponent?.id))).length,
+                });
                 return true;
             };
 
             while (true) {
-                const opponent = this.opponents[0];
-                if (!opponent?.opponent?.id) {
-                    if (!(await rollAgain('no opponents', null))) return;
+                const opponent = nextUncheckedOpponent();
+                if (!opponent) {
+                    if (!(await refreshOpponents(
+                        checkedOpponentIds.size ? 'no unchecked opponents left' : 'no opponents'
+                    ))) return;
                     continue;
                 }
 
                 const opponentId = String(opponent.opponent.id);
                 const place = opponent.rank;
+                checkedOpponentIds.add(opponentId);
 
-                if (lastOpponentId && opponentId === lastOpponentId) {
-                    console.log(`[EXECUTE] ${findApi} returned the same player ${opponentId} again`);
-                    if (!(await rollAgain(`same player ${opponentId} again`, opponentId))) return;
-                    continue;
-                }
-
-                console.log(`[EXECUTE] ${arenaName} top place ${place} opponent ${opponentId} (refresh ${refreshes}/${MAX_REFRESH})`);
+                console.log(`[EXECUTE] ${arenaName} place ${place} opponent ${opponentId} (refresh ${refreshes}/${MAX_REFRESH})`);
                 setProgress(`${arenaName}: Checking rank ${place} (${opponentId})`);
-                lastOpponentId = opponentId;
 
                 let refreshReason = null;
                 try {
@@ -4721,7 +4727,7 @@
                     console.error(`[EXECUTE] ${arenaName} check failed for ${opponentId}:`, error);
                 }
 
-                if (!(await rollAgain(`rank ${place} ${opponentId} ${refreshReason}`, opponentId))) return;
+                if (!(await refreshOpponents(`rank ${place} ${opponentId} ${refreshReason}`))) return;
             }
         }
 
