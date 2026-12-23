@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.136
+// @version      3.5.137
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -17,7 +17,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.136";
+    const EXTENSION_VERSION = "3.5.137";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -4053,6 +4053,51 @@
         }
     }
 
+    /** % of the defenders' starting HP removed in one calculated battle (100 on a win), or null if unreadable. */
+    function getDefenderDamagePercent(calcResult, battleData) {
+        if (calcResult?.result?.win) return 100;
+        const side = battleData?.defenders?.[0];
+        const before = side?.heroes && typeof side.heroes === 'object' ? side.heroes : side;
+        const after = calcResult?.progress?.[0]?.defenders?.heroes;
+        if (!before || typeof before !== 'object' || !after || typeof after !== 'object') return null;
+        let startHp = 0;
+        let leftHp = 0;
+        let matched = 0;
+        for (const [key, unit] of Object.entries(before)) {
+            const hp = Number(unit?.state?.hp ?? unit?.hp);
+            if (!(hp > 0)) continue;
+            startHp += hp;
+            if (!after[key]) continue; // dead units can be left out of progress
+            matched++;
+            if (!after[key].isDead) leftHp += Math.min(hp, Math.max(0, Number(after[key].hp) || 0));
+        }
+        if (!startHp || !matched) return null;
+        return 100 * (1 - leftHp / startHp);
+    }
+
+    /** Average damage over the demo battles that could be read, or null when none could. */
+    function averageDamagePercent(simulations) {
+        const values = simulations.map((s) => s.damagePercent).filter((n) => Number.isFinite(n));
+        return values.length ? values.reduce((sum, n) => sum + n, 0) / values.length : null;
+    }
+
+    function formatDamagePercent(sample) {
+        return Number.isFinite(sample?.damagePercent) ? `, ${sample.damagePercent.toFixed(1)}% damage` : '';
+    }
+
+    /** Higher win rate first, then higher damage. */
+    function isBetterPreFightSample(sample, current) {
+        if (!current) return true;
+        if (sample.winRate !== current.winRate) return sample.winRate > current.winRate;
+        return (sample.damagePercent ?? -1) > (current.damagePercent ?? -1);
+    }
+
+    /** Below-threshold pick: highest damage. Samples with no readable damage never qualify. */
+    function isBetterDamageSample(sample, current) {
+        if (!Number.isFinite(sample?.damagePercent)) return false;
+        return !current || sample.damagePercent > current.damagePercent;
+    }
+
     /**
      * Check SimLab first for a 90%+ my-power counter; if found, use it directly without pre-fight sims.
      * Otherwise test all hero counter candidates and return the highest win rate above winThreshold.
@@ -4066,6 +4111,7 @@
         winThreshold,
         progressPrefix = 'Arena',
         opponentLabel = '',
+        allowBestDamage = false,
     }) {
         setProgress(`${progressPrefix}: checking SimLab…`);
         const simLabCandidate = await resolveSimLabPreFightCandidateForOpponent(opponentTeamConfig);
@@ -4109,21 +4155,28 @@
         );
 
         let best = null;
+        let bestDamage = null;
         for (let i = 0; i < candidates.length; i++) {
             const candidate = candidates[i];
             const label = candidate.label
                 || (candidate.index != null ? `Team ${candidate.index + 1}` : 'Hero team');
             setProgress(`${progressPrefix}: ${label} ${i + 1}/${candidates.length}`);
             const sample = await simulateFn(candidate, opponentTeamConfig);
-            console.log(`[Pre-fight] ${label}: ${sample.wins}W/${sample.losses}L (${sample.winRate.toFixed(1)}%)`);
-            if (sample.winRate > winThreshold && (!best || sample.winRate > best.simulationResult.winRate)) {
+            console.log(
+                `[Pre-fight] ${label}: ${sample.wins}W/${sample.losses}L ` +
+                `(${sample.winRate.toFixed(1)}%${formatDamagePercent(sample)})`
+            );
+            if (allowBestDamage && isBetterDamageSample(sample, bestDamage?.simulationResult)) {
+                bestDamage = { team: candidate, simulationResult: sample, label, belowThreshold: true };
+            }
+            if (sample.winRate > winThreshold && isBetterPreFightSample(sample, best?.simulationResult)) {
                 best = { team: candidate, simulationResult: sample, label };
                 if (sample.winRate >= 100) {
                     return best;
                 }
             }
         }
-        return best;
+        return best || bestDamage;
     }
 
     const TITAN_COUNTER_ELEMENT = {
@@ -4274,6 +4327,7 @@
         winThreshold,
         progressPrefix,
         opponentLabel,
+        measured = null,
     }) {
         const defenseTitans = opponentTeam?.titans || [];
         const candidates = listGuildWarTitanPreFightCandidates(teamInfo, baseTitans, defenseTitans);
@@ -4286,15 +4340,27 @@
             candidates.map((c) => `${c.label}=[${c.titans.join(',')}]`)
         );
         let best = null;
+        // `measured`: a team already simulated below the threshold (Arena Training pick).
+        let bestDamage = isBetterDamageSample(measured?.simulationResult, null)
+            ? { ...measured, belowThreshold: true }
+            : null;
         for (let i = 0; i < candidates.length; i++) {
             const candidate = candidates[i];
             setProgress(`${progressPrefix}: ${candidate.label} ${i + 1}/${candidates.length}`);
             const sample = await simulateFn({ titans: candidate.titans }, opponentTeam);
             console.log(
                 `[GUILD_WAR] Titan ${candidate.label}: ${sample.wins}W/${sample.losses}L ` +
-                `(${sample.winRate.toFixed(1)}%)`
+                `(${sample.winRate.toFixed(1)}%${formatDamagePercent(sample)})`
             );
-            if (sample.winRate > winThreshold && (!best || sample.winRate > best.simulationResult.winRate)) {
+            if (isBetterDamageSample(sample, bestDamage?.simulationResult)) {
+                bestDamage = {
+                    team: { titans: candidate.titans },
+                    simulationResult: sample,
+                    label: candidate.label,
+                    belowThreshold: true,
+                };
+            }
+            if (sample.winRate > winThreshold && isBetterPreFightSample(sample, best?.simulationResult)) {
                 best = {
                     team: { titans: candidate.titans },
                     simulationResult: sample,
@@ -4305,7 +4371,7 @@
                 }
             }
         }
-        return best;
+        return best || bestDamage;
     }
 
     // ========== EXECUTE ARENA CLASS ==========
@@ -6345,8 +6411,15 @@
             }
 
             const myHeroPower = this.getMyTeamPower(heroTeam, false);
-            const myTitanPower = this.getMyTeamPower(titanTeam, true);
+            // Counter teams can use any owned titans, so gate on the strongest five, not only the saved team.
+            const strongestTitans = gwOwnedTitansList(this.teamInfo?.titansById)
+                .sort((a, b) => b.power - a.power)
+                .slice(0, 5)
+                .reduce((sum, t) => sum + t.power, 0);
+            const myTitanPower = Math.max(this.getMyTeamPower(titanTeam, true), strongestTitans);
             const beatable = [];
+            /** Tested slots where no team passed; used for leftover attempts, best damage first. */
+            const bestDamageSlots = [];
             const limit = Math.max(1, maxTargets || 1);
 
             for (let i = 0; i < candidates.length; i++) {
@@ -6372,12 +6445,29 @@
                 if (slotEntry.unitIds.length < 5) {
                     const partialRatio = useAutoFix ? 0.6 : 0.75;
                     if (myPower > 0 && slotEntry.power > 0 && myPower >= slotEntry.power * partialRatio) {
-                        beatable.push({ ...slotEntry, winRate: 85 });
+                        let picked = null;
+                        if (slotEntry.isTitan && titanTeam?.titans?.length >= 5) {
+                            try {
+                                picked = await this.pickBestGuildWarTitanCounterTeam(titanTeam, slotEntry, winThreshold, label);
+                            } catch (err) {
+                                console.warn(`[GUILD_WAR] Titan team tests failed for ${label}:`, err);
+                            }
+                            console.log(picked
+                                ? `[GUILD_WAR] Partial titan defense — using ${picked.label} [${picked.team.titans.join(',')}]`
+                                : '[GUILD_WAR] Partial titan defense could not be tested — using the saved titan team');
+                        }
+                        beatable.push({
+                            ...slotEntry,
+                            winRate: 85,
+                            ...(picked ? { titanTeam: picked.team, titanTeamLabel: picked.label } : {}),
+                        });
                         console.log(`[GUILD_WAR] ✓ Partial defense outgunned — queued (${beatable.length}/${limit}) ${label}`);
                         continue;
                     }
-                    console.log(`[GUILD_WAR] Skip ${label}: partial defense, power not decisive (mine ${myPower})`);
-                    continue;
+                    if (!slotEntry.isTitan) {
+                        console.log(`[GUILD_WAR] Skip ${label}: partial defense, power not decisive (mine ${myPower})`);
+                        continue;
+                    }
                 }
 
                 setProgress(`${I18N('GUILD_WAR')}: Sim ${i + 1}/${candidates.length} ${label}`);
@@ -6385,6 +6475,7 @@
 
                 try {
                     let sim;
+                    let belowThreshold = false;
                     if (slotEntry.isTitan) {
                         if (!titanTeam?.titans || titanTeam.titans.length < 5) {
                             console.warn('[GUILD_WAR] No titan team — skip titan slot', slotEntry.slotId);
@@ -6397,10 +6488,11 @@
                             label
                         );
                         if (!pickedTitan) {
-                            console.log(`[GUILD_WAR] ✗ No titan counter above ${winThreshold}% — skip`);
+                            console.log('[GUILD_WAR] ✗ No titan team could be tested — skip');
                             continue;
                         }
                         sim = pickedTitan.simulationResult;
+                        belowThreshold = !!pickedTitan.belowThreshold;
                         slotEntry = {
                             ...slotEntry,
                             titanTeam: pickedTitan.team,
@@ -6419,15 +6511,22 @@
                             label
                         );
                         if (!picked) {
-                            console.log(`[GUILD_WAR] ✗ No hero counter above ${winThreshold}% — skip`);
+                            console.log('[GUILD_WAR] ✗ No hero team could be tested — skip');
                             continue;
                         }
                         sim = picked.simulationResult;
+                        belowThreshold = !!picked.belowThreshold;
                         slotEntry = { ...slotEntry, heroTeam: picked.team, heroTeamLabel: picked.label };
                     }
 
-                    console.log(`[GUILD_WAR] ${label}: ${sim.wins}W/${sim.losses}L (${sim.winRate.toFixed(1)}%)`);
-                    if (sim.winRate > winThreshold) {
+                    console.log(`[GUILD_WAR] ${label}: ${sim.wins}W/${sim.losses}L (${sim.winRate.toFixed(1)}%${formatDamagePercent(sim)})`);
+                    if (belowThreshold) {
+                        bestDamageSlots.push({ ...slotEntry, winRate: sim.winRate, damagePercent: sim.damagePercent, bestDamage: true });
+                        console.log(
+                            `[GUILD_WAR] No team above ${winThreshold}% — best damage is ` +
+                            `${slotEntry.titanTeamLabel || slotEntry.heroTeamLabel} (${sim.damagePercent.toFixed(1)}%)`
+                        );
+                    } else if (sim.winRate > winThreshold) {
                         beatable.push({ ...slotEntry, winRate: sim.winRate });
                         const teamNote = slotEntry.heroTeamLabel
                             ? ` [${slotEntry.heroTeamLabel}]`
@@ -6441,6 +6540,15 @@
                 }
             }
 
+            if (beatable.length < limit && bestDamageSlots.length) {
+                bestDamageSlots.sort((a, b) => b.damagePercent - a.damagePercent);
+                const extra = bestDamageSlots.slice(0, limit - beatable.length);
+                console.log(
+                    `[GUILD_WAR] ${beatable.length}/${limit} beatable — using best-damage teams for the rest:`,
+                    extra.map((t) => `#${t.slotId} ${t.titanTeamLabel || t.heroTeamLabel} ${t.damagePercent.toFixed(1)}%`)
+                );
+                beatable.push(...extra);
+            }
             return beatable;
         }
 
@@ -6489,7 +6597,7 @@
                 if (!readyCount) {
                     this.end('No attackable Guild War slots left (all cleared, busy, or locked)');
                 } else {
-                    this.end('No beatable Guild War slots found (sim win rate too low)');
+                    this.end('No Guild War slot could be tested (power too low or demo battles failed)');
                 }
                 return;
             }
@@ -6506,18 +6614,25 @@
                 }
 
                 const label = `slot ${target.slotId} (${target.isTitan ? 'titan' : 'hero'}, ${target.defenderName})`;
+                const teamLabel = (target.isTitan ? target.titanTeamLabel : target.heroTeamLabel) || 'saved team';
+                const units = target.isTitan ? (target.titanTeam || titanTeam)?.titans : (target.heroTeam || heroTeam)?.heroes;
                 try {
+                    console.log(
+                        `[GUILD_WAR] Team for ${label}: ${teamLabel} [${(units || []).join(',')}]` +
+                        (target.bestDamage ? ` (best damage ${target.damagePercent.toFixed(1)}%)` : '')
+                    );
                     console.log(`[GUILD_WAR] Attacking ${label}... (${this.myTries} tries, sim ${target.winRate.toFixed(0)}%)`);
                     setProgress(
                         useAutoFix
-                            ? `${I18N('GUILD_WAR')}: Attacking ${label} (AutoFix, ${this.myTries} tries)`
-                            : `${I18N('GUILD_WAR')}: Attacking ${label} (${this.myTries} tries)`
+                            ? `${I18N('GUILD_WAR')}: Attacking ${label} with ${teamLabel} (AutoFix, ${this.myTries} tries)`
+                            : `${I18N('GUILD_WAR')}: Attacking ${label} with ${teamLabel} (${this.myTries} tries)`
                     );
                     const outcome = await this.attackSlot(target.slotId, {
                         skipSim: true,
                         heroTeam: target.heroTeam || heroTeam,
                         titanTeam: target.titanTeam || titanTeam,
                         useAutoFix,
+                        submitResult: !!target.bestDamage,
                     });
                     if (outcome?.win !== false) {
                         this.victories++;
@@ -6730,20 +6845,21 @@
                 throw new Error('Invalid attack response - no result data');
             }
 
-            if (!useAutoFix) {
+            // Expected losses must still be submitted so their damage counts.
+            if (!useAutoFix && !options.submitResult) {
                 console.log(`Slot ${slotId} attack completed successfully`);
                 return { win: true, result };
             }
 
             const battleData = this.extractGuildWarBattle(response);
             if (!battleData?.attackers || battleData.seed == null) {
-                throw new Error('clanWarAttack did not return a usable battle snapshot for AutoFix endBattle');
+                throw new Error('clanWarAttack did not return a usable battle snapshot for clanWarEndBattle');
             }
 
             let battleResult = await this.calculateGuildWarBattleResult(battleData, isTitanBattle);
             console.log(`[GUILD_WAR] Slot ${slotId} Calc: ${battleResult.win ? 'WIN' : 'LOSS'}`);
 
-            if (!battleResult.win) {
+            if (useAutoFix && !battleResult.win) {
                 const salvaged = await salvageWithHwhFixBattle(battleData, {
                     mode: 'pvp',
                     label: 'GUILD_WAR',
@@ -6760,7 +6876,7 @@
                 }
             }
 
-            const ended = await this.endGuildWarBattle(battleResult, true);
+            const ended = await this.endGuildWarBattle(battleResult, useAutoFix);
             if (!ended.win) {
                 dismissBlockingUi('guild war loss end');
             }
@@ -6808,7 +6924,7 @@
         this.pickBestGuildWarTitanCounterTeam = async function(baseTitanTeam, slotEntry, winThreshold, opponentLabel = '') {
             if (!baseTitanTeam?.titans?.length) return null;
             const oppTeam = this.buildGuildWarTitanOpponentTeam(slotEntry);
-            if (oppTeam.titans.length < 5) return null;
+            if (!oppTeam.titans.length) return null;
 
             const simulate = (myTeam, opponent) => this.simulateGuildWarTitanBattle(
                 myTeam,
@@ -6817,8 +6933,10 @@
             );
             const progressPrefix = I18N('GUILD_WAR');
             const features = getArenaTrainingFeatures();
+            let measured = null;
 
-            if (typeof features.resolveGuildWarTitanAttackLineup === 'function') {
+            // Arena Training counters are stored per full five-titan defense.
+            if (oppTeam.titans.length === 5 && typeof features.resolveGuildWarTitanAttackLineup === 'function') {
                 try {
                     setProgress(`${progressPrefix}: Arena Training titan counter…`);
                     const atPick = await features.resolveGuildWarTitanAttackLineup({
@@ -6834,12 +6952,13 @@
                             `[GUILD_WAR] Arena Training ${atPick.label} (${Number(atPick.winRate).toFixed(0)}% stored): ` +
                             `${sim.wins}W/${sim.losses}L (${sim.winRate.toFixed(1)}% GW sim)`
                         );
+                        measured = {
+                            team: { titans: atPick.titans.map(Number) },
+                            simulationResult: sim,
+                            label: atPick.label || 'My power counter',
+                        };
                         if (sim.winRate > winThreshold) {
-                            return {
-                                team: { titans: atPick.titans.map(Number) },
-                                simulationResult: sim,
-                                label: atPick.label || 'My power counter',
-                            };
+                            return measured;
                         }
                         console.log(
                             `[GUILD_WAR] Arena Training counter below ${winThreshold}% in GW sim — trying pre-flight teams`
@@ -6860,6 +6979,7 @@
                 progressPrefix,
                 opponentLabel,
                 simulateFn: simulate,
+                measured,
             });
         }
 
@@ -6874,6 +6994,7 @@
                 winThreshold,
                 progressPrefix: I18N('GUILD_WAR'),
                 opponentLabel,
+                allowBestDamage: true,
                 simulateFn: (candidate, opponent) => this.simulateGuildWarHeroBattle(
                     candidate,
                     opponent,
@@ -7130,6 +7251,7 @@
                 wins,
                 losses,
                 winRate,
+                damagePercent: averageDamagePercent(simulations),
                 simulations,
             };
         }
@@ -7198,6 +7320,7 @@
                                     }
                                     const win = !!calcResult.result.win;
                                     const battleTime = calcResult.battleTime || 0;
+                                    const damagePercent = getDefenderDamagePercent(calcResult, battleData);
                                     self.endGuildWarTitanDemoBattle(calcResult, battleData)
                                         .then((endBattleResult) => {
                                             const battleId = endBattleResult?.battleId;
@@ -7205,9 +7328,9 @@
                                             if (parentId === 0 && battleId) nextParentId = battleId;
                                             else if (parentId !== 0) nextParentId = parentId;
                                             else if (endBattleResult?.parentId) nextParentId = endBattleResult.parentId;
-                                            resolve({ win, battleTime, result: calcResult, parentId: nextParentId, battleId });
+                                            resolve({ win, battleTime, damagePercent, result: calcResult, parentId: nextParentId, battleId });
                                         })
-                                        .catch(() => resolve({ win, battleTime, result: calcResult, parentId, battleId: null }));
+                                        .catch(() => resolve({ win, battleTime, damagePercent, result: calcResult, parentId, battleId: null }));
                                 })
                                 .catch(reject);
                         })
@@ -7262,6 +7385,7 @@
                 wins: wins,
                 losses: losses,
                 winRate: winRate,
+                damagePercent: averageDamagePercent(simulations),
                 averageBattleTime: averageBattleTime,
                 simulations: simulations
             };
@@ -7369,6 +7493,7 @@
 
                                     const battleTime = calcResult.battleTime || 0;
                                     const win = !!calcResult.result.win;
+                                    const damagePercent = getDefenderDamagePercent(calcResult, battleData);
 
                                     this.endGuildWarTitanDemoBattle(calcResult, battleData)
                                         .then(endBattleResult => {
@@ -7387,6 +7512,7 @@
                                             resolve({
                                                 win: win,
                                                 battleTime: battleTime,
+                                                damagePercent,
                                                 result: calcResult,
                                                 parentId: nextParentId,
                                                 battleId: battleId
@@ -7397,6 +7523,7 @@
                                             resolve({
                                                 win: win,
                                                 battleTime: battleTime,
+                                                damagePercent,
                                                 result: calcResult,
                                                 parentId: parentId,
                                                 battleId: null
