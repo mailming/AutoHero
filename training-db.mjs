@@ -2628,7 +2628,8 @@ export async function getSimLabRounds({
                        OVER (PARTITION BY group_id) AS group_tested_at,
                    ROW_NUMBER() OVER (
                        PARTITION BY group_id
-                       ORDER BY filtered.best_win_rate DESC NULLS LAST,
+                       ORDER BY (CASE WHEN COALESCE(filtered.payload->>'simLabPhase', '') ILIKE 'favor%' THEN 1 ELSE 0 END) DESC,
+                                filtered.best_win_rate DESC NULLS LAST,
                                 COALESCE(filtered.completed_at, filtered.started_at) DESC NULLS LAST
                    ) AS rn
             FROM filtered
@@ -2840,7 +2841,8 @@ export async function getSimLabOptionsForCombo({
                        OVER (PARTITION BY group_id) AS group_tested_at,
                    ROW_NUMBER() OVER (
                        PARTITION BY group_id
-                       ORDER BY filtered.best_win_rate DESC NULLS LAST,
+                       ORDER BY (CASE WHEN COALESCE(filtered.payload->>'simLabPhase', '') ILIKE 'favor%' THEN 1 ELSE 0 END) DESC,
+                                filtered.best_win_rate DESC NULLS LAST,
                                 COALESCE(filtered.completed_at, filtered.started_at) DESC NULLS LAST
                    ) AS rn
             FROM filtered

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.37.16
+// @version      1.37.17
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.37.16';
+    const EXTENSION_VERSION = '1.37.17';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -10132,7 +10132,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         : (defenceOverride ? 'simlab-after-attack' : 'simlab-gather'),
                 };
 
-                const runOne = async (pet, banner, bannerStones, favorMap, phaseLabel, { save = false } = {}) => {
+                const runOne = async (pet, banner, bannerStones, favorMap, phaseLabel) => {
                     if (trainingStopRequested()) {
                         return null;
                     }
@@ -10152,7 +10152,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                             : (attackMaxUpgrade ? 'simlab-counter-max' : 'simlab-counter'),
                         maxUpgrade: attackMaxUpgrade,
                         simulationsPerCombo: SIMLAB_SIMULATIONS,
-                        saveToBridge: save,
+                        saveToBridge: true,
                         simLabGroupId,
                         simLabPhase: phaseLabel,
                         myTeam: {
@@ -10187,7 +10187,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 };
 
                 // 1) Pet sweep (no flag/patterns, empty favor) → highest win-rate pet.
-                // Steps 1–3 only choose the pet, flag and patterns; they are not saved or offered as final.
+                // Steps 1–3 save to DB for history but only choose pet, flag and patterns; step 4 decides final.
                 console.log(`[${EXTENSION_NAME}] SimLab ${powerLabel} pet sweep`, {
                     pets,
                     basePet,
@@ -10303,8 +10303,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         bestBanner,
                         bestSlotStones,
                         favorMap,
-                        `favor ${i + 1}/${favorVariants.length}`,
-                        { save: true }
+                        `favor ${i + 1}/${favorVariants.length}`
                     );
                     // A stop can end a test before any battle ran.
                     if (result && result.wins + result.losses > 0) consider(result);
