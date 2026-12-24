@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Arena Training HwH Ext
 // @namespace    HeroWarsHelper.ArenaTraining
-// @version      1.37.13
+// @version      1.37.16
 // @description  Arena training + Counter Suggest + Titan Arena demo training (HWDaily defenses)
 // @author       AutoHero
 // @match        https://www.hero-wars.com/*
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXTENSION_NAME = 'Arena Training Extension';
-    const EXTENSION_VERSION = '1.37.13';
+    const EXTENSION_VERSION = '1.37.16';
     const BRIDGE_URL = 'http://127.0.0.1:9876';
     const EXTENSION_AUTHOR = 'AutoHero';
     const AUTO_START_CHECKBOX = 'autoArenaTraining';
@@ -738,7 +738,7 @@
                 units: myTeam.heroes,
                 pet: myTeam.pet || defaultPetId,
             },
-            banner: myTeam.banners?.[0] || 1,
+            banner: myTeam.banners?.[0] ?? 1,
             bannerStones: myTeam.bannerStones || {},
             favor: myTeam.favor || {},
         };
@@ -8846,6 +8846,27 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             return favor;
         }
 
+        /** Give every hero a favor pet when a full compatible set exists, moving already assigned pets if needed. */
+        function completeSimLabFavor(favor, heroIds, petIds, petLib = {}) {
+            const heroByPet = new Map(Object.entries(favor).map(([heroId, petId]) => [Number(petId), Number(heroId)]));
+            const assign = (heroId, visited) => {
+                for (const petId of petIds) {
+                    if (visited.has(petId) || !canPetFavorHero(petId, heroId, petLib)) continue;
+                    visited.add(petId);
+                    const holder = heroByPet.get(petId);
+                    if (holder == null || assign(holder, visited)) {
+                        heroByPet.set(petId, heroId);
+                        return true;
+                    }
+                }
+                return false;
+            };
+            for (const heroId of heroIds) {
+                if (favor[String(heroId)] == null) assign(heroId, new Set());
+            }
+            return Object.fromEntries([...heroByPet].map(([petId, heroId]) => [String(heroId), petId]));
+        }
+
         /** Distinct favor maps via hero-order / pet-order shuffles (compatible pets only). */
         function buildSimLabFavorVariants(heroIds, ownedPetIds, opts = {}, limit = SIMLAB_FAVOR_VARIANT_LIMIT) {
             const heroes = (Array.isArray(heroIds) ? heroIds : [])
@@ -8858,8 +8879,10 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
             const variants = [];
             const seen = new Set();
             const favorKey = (favor) => heroes.map((id) => `${id}:${favor[String(id)] || 0}`).join('|');
-            const push = (favor) => {
-                if (!favor || typeof favor !== 'object') return;
+            const petLib = opts.petLib || (typeof lib?.getData === 'function' ? (lib.getData('pet') || {}) : {});
+            const push = (partial) => {
+                if (!partial || typeof partial !== 'object') return;
+                const favor = completeSimLabFavor(partial, heroes, petsPower, petLib);
                 if (Object.keys(favor).length < Math.min(heroes.length, 1)) return;
                 const key = favorKey(favor);
                 if (seen.has(key)) return;
@@ -9062,40 +9085,6 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 console.warn(`[${EXTENSION_NAME}] listOwnedBannerLoadouts client scan failed:`, error);
             }
 
-            return loadouts;
-        }
-
-        /**
-         * SimLab flag candidates.
-         * max→max (`allFlags`): every war flag 1…SIMLAB_BANNER_ID_MAX.
-         * power→max: owned flags only.
-         * Owned loadouts keep their slots; filled-in flags reuse fallbackStones.
-         */
-        function listSimLabBannerLoadouts(
-            userInfo,
-            preferredBanner = null,
-            fallbackStones = {},
-            { allFlags = false } = {}
-        ) {
-            const owned = listOwnedBannerLoadouts(userInfo, preferredBanner);
-            if (!allFlags) return owned;
-
-            const byId = new Map(owned.map((entry) => [Number(entry.banner), entry]));
-            const stonesFallback = hasBannerStones(fallbackStones)
-                ? normalizeBannerStones(fallbackStones)
-                : (owned.find((entry) => hasBannerStones(entry.bannerStones))?.bannerStones || {});
-            const loadouts = [];
-            for (let id = 1; id <= SIMLAB_BANNER_ID_MAX; id++) {
-                const existing = byId.get(id);
-                if (existing) {
-                    loadouts.push(existing);
-                    continue;
-                }
-                loadouts.push({
-                    banner: id,
-                    bannerStones: { ...stonesFallback },
-                });
-            }
             return loadouts;
         }
 
@@ -10143,7 +10132,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         : (defenceOverride ? 'simlab-after-attack' : 'simlab-gather'),
                 };
 
-                const runOne = async (pet, banner, bannerStones, favorMap, phaseLabel) => {
+                const runOne = async (pet, banner, bannerStones, favorMap, phaseLabel, { save = false } = {}) => {
                     if (trainingStopRequested()) {
                         return null;
                     }
@@ -10151,7 +10140,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     const favorCount = favorMap && typeof favorMap === 'object'
                         ? Object.keys(favorMap).length
                         : 0;
-                    panelState.message = `SimLab ${powerLabel} ${phaseLabel}: ${petName} · B${banner} · favor ${favorCount}`;
+                    panelState.message = `SimLab ${powerLabel} ${phaseLabel}: ${petName} · ${banner ? `B${banner}` : 'no flag'} · favor ${favorCount}`;
                     panelController?.render();
                     HWHFuncs.setProgress?.(
                         `${EXTENSION_NAME}: SimLab ${powerLabel} ${phaseLabel} · ${petName}`,
@@ -10163,7 +10152,7 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                             : (attackMaxUpgrade ? 'simlab-counter-max' : 'simlab-counter'),
                         maxUpgrade: attackMaxUpgrade,
                         simulationsPerCombo: SIMLAB_SIMULATIONS,
-                        saveToBridge: true,
+                        saveToBridge: save,
                         simLabGroupId,
                         simLabPhase: phaseLabel,
                         myTeam: {
@@ -10197,7 +10186,8 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     if (!best || result.winRate > best.winRate) best = result;
                 };
 
-                // 1) Pet sweep (empty favor, base flag/slots) → highest win-rate pet
+                // 1) Pet sweep (no flag/patterns, empty favor) → highest win-rate pet.
+                // Steps 1–3 only choose the pet, flag and patterns; they are not saved or offered as final.
                 console.log(`[${EXTENSION_NAME}] SimLab ${powerLabel} pet sweep`, {
                     pets,
                     basePet,
@@ -10210,12 +10200,11 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     const pet = pets[i];
                     const result = await runOne(
                         pet,
-                        baseBanner,
-                        baseBannerStones,
+                        0,
+                        {},
                         {},
                         `pet ${i + 1}/${pets.length}`
                     );
-                    consider(result);
                     if (!bestPetResult || result.winRate > bestPetResult.winRate) {
                         bestPetResult = result;
                         bestPet = pet;
@@ -10223,37 +10212,29 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                 }
 
                 // 2) Flag sweep with locked best pet (still no favor).
-                // max→max: all 11 war flags; power→max: owned only.
-                const banners = listSimLabBannerLoadouts(
-                    support.userInfo,
-                    baseBanner,
-                    baseBannerStones,
-                    { allFlags: attackMaxUpgrade }
-                );
-                const flagsToRun = banners.filter(
-                    (loadout) => Number(loadout.banner) !== Number(baseBanner)
-                );
+                // power→max: owned flags with the user's own patterns.
+                // max→max: all 11 war flags with empty patterns (patterns are tested in step 3).
+                const banners = attackMaxUpgrade
+                    ? Array.from({ length: SIMLAB_BANNER_ID_MAX }, (_, i) => ({ banner: i + 1, bannerStones: {} }))
+                    : listOwnedBannerLoadouts(support.userInfo, baseBanner);
                 console.log(`[${EXTENSION_NAME}] SimLab ${powerLabel} flag sweep`, {
                     count: banners.length,
-                    allFlags: attackMaxUpgrade,
+                    patterns: attackMaxUpgrade ? 'empty' : 'user',
                     banners: banners.map((b) => b.banner),
-                    skipBase: baseBanner,
-                    remaining: flagsToRun.length,
                     pet: bestPet,
                 });
-                let bestBanner = Number(bestPetResult?.banner) || baseBanner;
-                let bestBannerStones = bestPetResult?.bannerStones || baseBannerStones;
-                let bestFlagWinRate = Number(bestPetResult?.winRate) || -1;
-                for (let i = 0; i < flagsToRun.length; i++) {
+                let bestBanner = baseBanner;
+                let bestBannerStones = baseBannerStones;
+                let bestFlagWinRate = -1;
+                for (let i = 0; i < banners.length; i++) {
                     if (trainingStopRequested()) break;
-                    const loadout = flagsToRun[i];
-                    // Pet phase already covered base flag + bestPet.
+                    const loadout = banners[i];
                     const result = await runOne(
                         bestPet,
                         loadout.banner,
                         loadout.bannerStones,
                         {},
-                        `flag ${i + 1}/${flagsToRun.length}`
+                        `flag ${i + 1}/${banners.length}`
                     );
                     consider(result);
                     if (result.winRate > bestFlagWinRate) {
@@ -10263,36 +10244,35 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     }
                 }
 
-                // 3) Flag-slot sweep: only Red+6 patterns (12,24,36,…); unordered 3-slot combos
-                const slotCombos = listRedPlus6SlotCombos(SIMLAB_MAX_SLOT_COMBOS);
-                console.log(`[${EXTENSION_NAME}] SimLab ${powerLabel} Red+6 slot sweep`, {
-                    combos: slotCombos.length,
-                    pet: bestPet,
-                    banner: bestBanner,
-                });
-                let bestSlotStones = bestBannerStones;
+                // 3) max→max only: best flag with every Red+6 pattern triple (12,24,36,…).
+                // power→max skips this: the user's patterns are fixed.
+                const slotCombos = attackMaxUpgrade ? listRedPlus6SlotCombos(SIMLAB_MAX_SLOT_COMBOS) : [];
+                if (slotCombos.length) {
+                    console.log(`[${EXTENSION_NAME}] SimLab ${powerLabel} Red+6 slot sweep`, {
+                        combos: slotCombos.length,
+                        pet: bestPet,
+                        banner: bestBanner,
+                    });
+                }
+                let bestSlotResult = null;
                 for (let i = 0; i < slotCombos.length; i++) {
                     if (trainingStopRequested()) break;
-                    const stones = slotCombos[i];
                     const result = await runOne(
                         bestPet,
                         bestBanner,
-                        stones,
+                        slotCombos[i],
                         {},
                         `slot ${i + 1}/${slotCombos.length}`
                     );
-                    consider(result);
-                    if (result.winRate >= (best?.winRate || 0)) {
-                        bestSlotStones = stones;
-                    }
+                    if (!bestSlotResult || result.winRate > bestSlotResult.winRate) bestSlotResult = result;
                 }
-                if (best) {
-                    bestSlotStones = best.bannerStones || bestSlotStones;
-                    bestBanner = Number(best.banner) || bestBanner;
-                    bestPet = Number(best.pet) || bestPet;
-                }
+                // On a tie, prefer the team with patterns over the empty-pattern flag result.
+                if (bestSlotResult && (!best || bestSlotResult.winRate >= best.winRate)) best = bestSlotResult;
+                const bestSlotStones = best?.bannerStones || bestBannerStones;
 
-                // 4) Favor fill + shuffle (compatible pets only) → pick highest
+                // 4) Favor fill + shuffle (compatible pets only). Always decides the final result, even
+                // when an earlier no-favor test won more: the final team must have favors, and a bad
+                // favor set can lower the win rate.
                 const favorOpts = {
                     heroes: support.heroes,
                     existingFavor,
@@ -10312,7 +10292,9 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                     pet: bestPet,
                     banner: bestBanner,
                     stones: bestSlotStones,
+                    beforeFavorWinRate: best?.winRate ?? null,
                 });
+                best = null;
                 for (let i = 0; i < favorVariants.length; i++) {
                     if (trainingStopRequested()) break;
                     const favorMap = favorVariants[i] || {};
@@ -10321,16 +10303,18 @@ const HWDAILY_TITAN_COUNTER_LIST = [{"id":"hwd-0","label":"Meta \u00b7 E+L","tit
                         bestBanner,
                         bestSlotStones,
                         favorMap,
-                        `favor ${i + 1}/${favorVariants.length}`
+                        `favor ${i + 1}/${favorVariants.length}`,
+                        { save: true }
                     );
-                    consider(result);
+                    // A stop can end a test before any battle ran.
+                    if (result && result.wins + result.losses > 0) consider(result);
                 }
 
                 if (!best) {
                     if (trainingStopRequested()) {
-                        panelState.message = 'SimLab stopped';
+                        panelState.message = 'SimLab stopped before a favor test finished — no result';
                         panelState.status = 'ready';
-                        HWHFuncs.setProgress?.(`${EXTENSION_NAME}: SimLab stopped`, false);
+                        HWHFuncs.setProgress?.(`${EXTENSION_NAME}: ${panelState.message}`, false);
                         return;
                     }
                     throw new Error('SimLab produced no results');

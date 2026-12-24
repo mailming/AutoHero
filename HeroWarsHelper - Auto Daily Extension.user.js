@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.137
+// @version      3.5.141
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -17,7 +17,7 @@
 
     // --- CONFIGURATION ---
     const EXTENSION_NAME = "Auto Daily Extension";
-    const EXTENSION_VERSION = "3.5.137";
+    const EXTENSION_VERSION = "3.5.141";
     const EXTENSION_AUTHOR = "You";
     const AUTO_DAILY_STYLE_ID = 'auto-daily-popup-styles';
 
@@ -10309,6 +10309,10 @@
                     </label>
                     <span class="auto-daily-event-meta">Built-in AutoFix for Guild War only (abGuildWar)</span>
                 </div>
+                <div class="auto-daily-event-row" title="Arena reward time (9 hours before daily reset)">
+                    <span class="event-enable"><strong>Reward Time:</strong> <span id="auto-daily-reward-time-value">…</span></span>
+                    <span class="auto-daily-event-meta" id="auto-daily-reward-time-meta">Checking…</span>
+                </div>
             </div>
             <div class="auto-daily-events-section">
                 <h2>TOE</h2>
@@ -10486,7 +10490,30 @@
             toeMaxCacheDaysInput.addEventListener('blur', applyToeMaxCacheDays);
         }
         refreshEpicBrawlStatusUI();
+        refreshRewardTimeUI();
         updateQuestStatus();
+    }
+
+    /** Display the account's Arena reward time (9h before userGetInfo.nextDayTs). */
+    async function refreshRewardTimeUI() {
+        const valueEl = document.getElementById('auto-daily-reward-time-value');
+        const meta = document.getElementById('auto-daily-reward-time-meta');
+        if (!valueEl || !meta) return;
+        try {
+            const response = await window.Send(JSON.stringify({
+                calls: [{ name: 'userGetInfo', args: {}, context: { actionTs: Math.floor(performance.now()) }, ident: 'body' }]
+            }));
+            const nextDayTs = Number(response?.results?.[0]?.result?.response?.nextDayTs);
+            if (!(nextDayTs > 0)) throw new Error('userGetInfo has no nextDayTs');
+            const rewardDate = new Date((nextDayTs - 9 * 3600) * 1000);
+            const resetDate = new Date(nextDayTs * 1000);
+            valueEl.textContent = rewardDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+            meta.textContent = `9h before daily reset (${resetDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })})`;
+        } catch (error) {
+            console.warn('[Auto Daily] Could not read the daily reset time:', error);
+            valueEl.textContent = '—';
+            meta.textContent = 'Could not detect reward time';
+        }
     }
 
     async function refreshEpicBrawlStatusUI() {
