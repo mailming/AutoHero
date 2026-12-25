@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         HeroWarsHelper - Auto Daily Extension
 // @namespace    http://tampermonkey.net/
-// @version      3.5.141
+// @version      3.5.142
 // @description  Auto Daily panel plus merged AutoBattle options (Arena, Grand Arena, ToE, Guild War, Guild Raid, Clash of the World).
 // @author       Your Name & Coding Partner
 // @match        https://www.hero-wars.com/*
@@ -8477,8 +8477,12 @@
                         throw new Error(`Slot ${slotId} is not available for attack (status: ${enemySlot.status}, attackerId: ${enemySlot.attackerId})`);
                     }
                     const teamValues = Object.values(enemySlot.team || {});
-                    if (teamValues.some(unit => unit?.state?.isDead === true)) {
-                        throw new Error(`Slot ${slotId} has dead units - skipping`);
+                    const aliveDefenders = teamValues.filter(
+                        (u) => !u?.state || u.state.isDead !== true
+                    );
+                    // Partially cleared slots still have living defenders — attack assigned targets anyway
+                    if (teamValues.length > 0 && aliveDefenders.length === 0) {
+                        throw new Error(`Slot ${slotId} has no living defenders - skipping`);
                     }
                 }
 
